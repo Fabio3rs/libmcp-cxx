@@ -117,6 +117,29 @@ schemas aninhados. Codecs customizados podem implementar
 `schema(SchemaDirection)` para declarar contratos diferentes; a
 assinatura `schema()` continua disponível para codecs existentes.
 
+## Readers e Writers de valores
+
+`mcp::read_value<T>(reader)` e `mcp::write_value(writer, value)` acionam
+um `codec<T>` com suporte ao backend informado. Os Concepts
+`Decodable<T, Reader>` e `Encodable<T, Writer>` verificam os tipos de
+retorno e as operações necessárias. O contrato fica em
+`<mcp/value_io.hpp>`, que pode ser incluído sem headers JSON.
+
+Para valores escalares, os codecs usam as operações
+`read_boolean()`, `read_integer<T>()`, `read_number<T>()` e
+`read_string()` e as operações correspondentes de escrita. O reader
+de texto devolve uma `std::string` própria. O writer recebe uma
+`std::string_view` válida durante a chamada.
+
+O backend JSON continua aplicando as regras numéricas, os caminhos de
+erro e a representação da API anterior. Um codec customizado pode
+implementar `decode(Reader&)` e `encode(Writer&, const T&)`. As funções
+JSON `mcp::decode` e `mcp::encode` usam esse contrato quando o codec
+oferece apenas a interface por backend. As sobrecargas antigas que recebem
+e devolvem `mcp::Json` continuam disponíveis. A geração de schema é
+detectada separadamente por `SchemaProvider<T>`. As operações de navegação
+para containers e objetos refletidos ainda usam o DOM JSON.
+
 ## Política de conversão
 
 | C++ | Schema | Regra de leitura |

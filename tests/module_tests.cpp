@@ -50,7 +50,17 @@ static_assert(mcp::expected_traits<std::expected<int, Failure>>::value);
 static_assert(mcp::ToolContract<ExpectedTool>);
 #endif
 
+struct IntegerWriter {
+    int written = 0;
+    void write_integer(int value) { written = value; }
+};
+
+static_assert(mcp::Encodable<int, IntegerWriter>);
+
 int main() {
+    IntegerWriter writer;
+    mcp::write_value(writer, 21);
+    if (writer.written != 21) return 1;
     mcp::Server server{"module-test", "1"};
     server.add_tool<Input>("project", "Project the input onto the output contract",
         [](Input input) { return input; });

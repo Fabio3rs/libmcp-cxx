@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mcp/detail/json_value_io.hpp>
 #include <mcp/reflection.hpp>
 #include <mcp/types.hpp>
 
@@ -20,15 +21,15 @@ namespace mcp {
 
 enum class SchemaDirection { Input, Output };
 
-// Extension point. A specialization must implement all three functions and
-// enforce the same contract in schema(), decode() and encode().
-template<class T, class = void>
-struct codec;
+// JSON schema, reading, and writing are independently detectable.
+template<class T>
+concept SchemaProvider = requires {
+    { codec<std::remove_cvref_t<T>>::schema(SchemaDirection::Input) } -> std::same_as<Json>;
+} || requires {
+    { codec<std::remove_cvref_t<T>>::schema() } -> std::same_as<Json>;
+};
 
 namespace detail {
-
-template<class>
-inline constexpr bool dependent_false_v = false;
 
 template<class T>
 inline constexpr char schema_type_token = 0;
@@ -63,145 +64,70 @@ inline std::string member_path(const std::string& parent, std::string_view membe
 
 } // namespace detail
 
-template<class T>
+template<SchemaProvider T>
 [[nodiscard]] Json schema(SchemaDirection direction) {
     using U = std::remove_cvref_t<T>;
     detail::schema_guard guard(&detail::schema_type_token<U>, direction);
-    if constexpr (requires { codec<U>::schema(direction); }) {
+    if constexpr (requires { { codec<U>::schema(direction) } -> std::same_as<Json>; }) {
         return codec<U>::schema(direction);
     } else {
         return codec<U>::schema();
     }
 }
 
-template<class T>
+template<SchemaProvider T>
 [[nodiscard]] Json schema() {
     return mcp::schema<T>(detail::active_schema_direction);
 }
 
 template<class T>
 [[nodiscard]] std::remove_cvref_t<T> decode(const Json& value, std::string path = "$") {
-    return codec<std::remove_cvref_t<T>>::decode(value, std::move(path));
+    using U = std::remove_cvref_t<T>;
+    if constexpr (requires { codec<U>::decode(value, std::move(path)); }) {
+        return codec<U>::decode(value, std::move(path));
+    } else {
+        detail::JsonValueReader reader(value, std::move(path));
+        return mcp::read_value<U>(reader);
+    }
 }
 
 template<class T>
 [[nodiscard]] Json encode(const T& value) {
-    return codec<std::remove_cvref_t<T>>::encode(value);
+    using U = std::remove_cvref_t<T>;
+    if constexpr (requires { codec<U>::encode(value); }) {
+        return codec<U>::encode(value);
+    } else {
+        Json result;
+        detail::JsonValueWriter writer(result);
+        mcp::write_value(writer, value);
+        return result;
+    }
 }
 
-template<class T, class>
-struct codec {
-    static Json schema() {
-        static_assert(detail::dependent_false_v<T>, "No mcp::codec<T> specialization or mcp::reflect<T> metadata");
-        return {};
-    }
-    static T decode(const Json&, std::string) {
-        static_assert(detail::dependent_false_v<T>, "No mcp::codec<T> specialization or mcp::reflect<T> metadata");
-    }
-    static Json encode(const T&) {
-        static_assert(detail::dependent_false_v<T>, "No mcp::codec<T> specialization or mcp::reflect<T> metadata");
-        return {};
-    }
-};
-
 template<>
-struct codec<bool> {
+struct codec<bool> : detail::json_scalar_codec<bool> {
     static Json schema() { return {{"type", "boolean"}}; }
-    static bool decode(const Json& value, std::string path) {
-        if (!value.is_boolean()) throw ValidationError(std::move(path), "expected boolean");
-        return value.get<bool>();
-    }
-    static Json encode(bool value) { return value; }
 };
 
 template<std::integral T> requires (!std::same_as<T, bool>)
-struct codec<T> {
-    // make_signed/make_unsigned also normalize char/wchar_t for std::in_range.
-    using checked_type = std::conditional_t<std::is_signed_v<T>, std::make_signed_t<T>, std::make_unsigned_t<T>>;
-
+struct codec<T> : detail::json_scalar_codec<T> {
     static Json schema() {
         return {{"type", "integer"}, {"minimum", std::numeric_limits<T>::lowest()},
                 {"maximum", std::numeric_limits<T>::max()}};
     }
-    static T decode(const Json& value, std::string path) {
-        if (value.is_number_unsigned()) {
-            const auto number = value.get<std::uint64_t>();
-            if (!std::in_range<checked_type>(number)) {
-                throw ValidationError(std::move(path), "integer is out of range");
-            }
-            return static_cast<T>(number);
-        }
-        if (value.is_number_integer()) {
-            const auto number = value.get<std::int64_t>();
-            if (!std::in_range<checked_type>(number)) {
-                throw ValidationError(std::move(path), "integer is out of range");
-            }
-            return static_cast<T>(number);
-        }
-        if (value.is_number_float()) {
-            const auto number = value.get<long double>();
-            // JSON Schema's integer type includes mathematical integers such
-            // as 2.0. The exclusive power-of-two upper bound is essential:
-            // converting INT64_MAX/UINT64_MAX to double can round it upward.
-            const auto upper = std::ldexp(static_cast<long double>(1), std::numeric_limits<T>::digits);
-            const auto lower = std::is_signed_v<T> ? -upper : static_cast<long double>(0);
-            if (!std::isfinite(number) || std::trunc(number) != number) {
-                throw ValidationError(std::move(path), "expected a finite integer without a fractional part");
-            }
-            if (number < lower || number >= upper) {
-                throw ValidationError(std::move(path), "integer is out of range");
-            }
-            return static_cast<T>(number);
-        }
-        throw ValidationError(std::move(path), "expected integer (no string or boolean coercion)");
-    }
-    static Json encode(T value) {
-        if constexpr (std::is_signed_v<T>) return static_cast<std::int64_t>(value);
-        else return static_cast<std::uint64_t>(value);
-    }
 };
 
 template<std::floating_point T>
-struct codec<T> {
-    using json_float = Json::number_float_t;
-
-    static long double upper_bound() {
-        return std::min(static_cast<long double>(std::numeric_limits<T>::max()),
-                        static_cast<long double>(std::numeric_limits<json_float>::max()));
-    }
+struct codec<T> : detail::json_scalar_codec<T> {
     static Json schema() {
-        const auto bound = static_cast<json_float>(upper_bound());
+        const auto bound = static_cast<Json::number_float_t>(detail::json_number_bound<T>());
         return {{"type", "number"}, {"minimum", -bound}, {"maximum", bound}};
-    }
-    static T decode(const Json& value, std::string path) {
-        if (!value.is_number()) throw ValidationError(std::move(path), "expected number");
-        const auto wide = value.get<long double>();
-        if (!std::isfinite(wide) || wide < -upper_bound() || wide > upper_bound()) {
-            throw ValidationError(std::move(path), "number is non-finite or out of range");
-        }
-        const auto result = static_cast<T>(wide);
-        if (wide != 0 && result == 0) throw ValidationError(std::move(path), "number underflows the destination type");
-        return result;
-    }
-    static Json encode(T value) {
-        const auto wide = static_cast<long double>(value);
-        if (!std::isfinite(wide) || wide < -upper_bound() || wide > upper_bound()) {
-            throw ValidationError("$", "output number is non-finite or out of JSON range");
-        }
-        const auto result = static_cast<json_float>(value);
-        if (value != 0 && result == 0) throw ValidationError("$", "output number underflows the JSON number type");
-        return result;
     }
 };
 
 template<>
-struct codec<std::string> {
+struct codec<std::string> : detail::json_scalar_codec<std::string> {
     static Json schema() { return {{"type", "string"}}; }
-    static std::string decode(const Json& value, std::string path) {
-        if (!value.is_string()) throw ValidationError(std::move(path), "expected string");
-        return value.get<std::string>();
-    }
-    static Json encode(const std::string& value) { return value; }
 };
 
 template<class T>

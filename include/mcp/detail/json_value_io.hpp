@@ -1,0 +1,133 @@
+#pragma once
+
+#include <mcp/types.hpp>
+#include <mcp/value_io.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <utility>
+
+namespace mcp::detail {
+
+template<std::floating_point T>
+long double json_number_bound() {
+    return std::min(static_cast<long double>(std::numeric_limits<T>::max()),
+                    static_cast<long double>(std::numeric_limits<Json::number_float_t>::max()));
+}
+
+class JsonValueReader {
+public:
+    JsonValueReader(const Json& value, std::string path) : value_(value), path_(std::move(path)) {}
+
+    bool read_boolean() const {
+        if (!value_.is_boolean()) throw ValidationError(path_, "expected boolean");
+        return value_.get<bool>();
+    }
+
+    std::string read_string() const {
+        if (!value_.is_string()) throw ValidationError(path_, "expected string");
+        return value_.get<std::string>();
+    }
+
+    template<std::integral T> requires (!std::same_as<T, bool>)
+    T read_integer() const {
+        // Normalize char and wchar_t for std::in_range.
+        using checked_type = std::conditional_t<std::is_signed_v<T>, std::make_signed_t<T>, std::make_unsigned_t<T>>;
+        if (value_.is_number_unsigned()) {
+            const auto number = value_.get<std::uint64_t>();
+            if (!std::in_range<checked_type>(number)) {
+                throw ValidationError(path_, "integer is out of range");
+            }
+            return static_cast<T>(number);
+        }
+        if (value_.is_number_integer()) {
+            const auto number = value_.get<std::int64_t>();
+            if (!std::in_range<checked_type>(number)) {
+                throw ValidationError(path_, "integer is out of range");
+            }
+            return static_cast<T>(number);
+        }
+        if (value_.is_number_float()) {
+            const auto number = value_.get<long double>();
+            // JSON Schema's integer type includes mathematical integers such
+            // as 2.0. The exclusive power-of-two upper bound is essential:
+            // converting INT64_MAX/UINT64_MAX to double can round it upward.
+            const auto upper = std::ldexp(static_cast<long double>(1), std::numeric_limits<T>::digits);
+            const auto lower = std::is_signed_v<T> ? -upper : static_cast<long double>(0);
+            if (!std::isfinite(number) || std::trunc(number) != number) {
+                throw ValidationError(path_, "expected a finite integer without a fractional part");
+            }
+            if (number < lower || number >= upper) {
+                throw ValidationError(path_, "integer is out of range");
+            }
+            return static_cast<T>(number);
+        }
+        throw ValidationError(path_, "expected integer (no string or boolean coercion)");
+    }
+
+    template<std::floating_point T>
+    T read_number() const {
+        if (!value_.is_number()) throw ValidationError(path_, "expected number");
+        const auto wide = value_.get<long double>();
+        if (!std::isfinite(wide) || wide < -json_number_bound<T>() || wide > json_number_bound<T>()) {
+            throw ValidationError(path_, "number is non-finite or out of range");
+        }
+        const auto result = static_cast<T>(wide);
+        if (wide != 0 && result == 0) throw ValidationError(path_, "number underflows the destination type");
+        return result;
+    }
+
+private:
+    const Json& value_;
+    std::string path_;
+};
+
+class JsonValueWriter {
+public:
+    explicit JsonValueWriter(Json& output) : output_(output) {}
+
+    void write_boolean(bool value) { output_ = value; }
+    void write_string(std::string_view value) { output_ = value; }
+
+    template<std::integral T> requires (!std::same_as<T, bool>)
+    void write_integer(T value) {
+        if constexpr (std::is_signed_v<T>) output_ = static_cast<std::int64_t>(value);
+        else output_ = static_cast<std::uint64_t>(value);
+    }
+
+    template<std::floating_point T>
+    void write_number(T value) {
+        const auto wide = static_cast<long double>(value);
+        if (!std::isfinite(wide) || wide < -json_number_bound<T>() || wide > json_number_bound<T>()) {
+            throw ValidationError("$", "output number is non-finite or out of JSON range");
+        }
+        const auto result = static_cast<Json::number_float_t>(value);
+        if (value != 0 && result == 0) throw ValidationError("$", "output number underflows the JSON number type");
+        output_ = result;
+    }
+
+private:
+    Json& output_;
+};
+
+template<class T>
+struct json_scalar_codec : scalar_codec<T> {
+    using scalar_codec<T>::decode;
+    using scalar_codec<T>::encode;
+
+    static T decode(const Json& value, std::string path) {
+        JsonValueReader reader(value, std::move(path));
+        return scalar_codec<T>::decode(reader);
+    }
+
+    static Json encode(const T& value) {
+        Json result;
+        JsonValueWriter writer(result);
+        scalar_codec<T>::encode(writer, value);
+        return result;
+    }
+};
+
+} // namespace mcp::detail

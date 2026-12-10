@@ -47,6 +47,11 @@ using ::mcp::find_field_index;
 
 using ::mcp::SchemaDirection;
 using ::mcp::codec;
+using ::mcp::Decodable;
+using ::mcp::Encodable;
+using ::mcp::SchemaProvider;
+using ::mcp::read_value;
+using ::mcp::write_value;
 using ::mcp::schema;
 using ::mcp::decode;
 using ::mcp::encode;

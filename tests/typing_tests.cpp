@@ -34,6 +34,21 @@ void rejects(Fn&& fn, std::string_view expected = {}) {
     throw std::runtime_error("expected rejection");
 }
 
+struct NumericId {
+    int value;
+};
+
+struct IntegerChannel {
+    int value = 0;
+
+    template<std::same_as<int> T>
+    T read_integer() const { return value; }
+
+    void write_integer(int next) { value = next; }
+};
+
+struct UnsupportedCodec {};
+
 struct HiddenValue { std::unique_ptr<int> secret = std::make_unique<int>(73); };
 
 struct Patch {
@@ -86,6 +101,29 @@ struct Recursive {
 };
 
 } // namespace
+
+template<>
+struct mcp::codec<NumericId> {
+    static mcp::Json schema() { return mcp::schema<int>(); }
+
+    template<class Reader> requires mcp::Decodable<int, Reader>
+    static NumericId decode(Reader& reader) {
+        return {mcp::read_value<int>(reader)};
+    }
+
+    template<class Writer> requires mcp::Encodable<int, Writer>
+    static void encode(Writer& writer, const NumericId& id) {
+        mcp::write_value(writer, id.value);
+    }
+};
+
+static_assert(mcp::Decodable<int, IntegerChannel>);
+static_assert(mcp::Encodable<NumericId, IntegerChannel>);
+static_assert(!mcp::Decodable<bool, IntegerChannel>);
+static_assert(!mcp::Decodable<double, IntegerChannel>);
+static_assert(!mcp::Decodable<UnsupportedCodec, IntegerChannel>);
+static_assert(!mcp::Encodable<UnsupportedCodec, IntegerChannel>);
+static_assert(!mcp::SchemaProvider<UnsupportedCodec>);
 
 template<>
 struct mcp::reflect<Address> {
@@ -207,6 +245,13 @@ struct mcp::codec<Port> {
 int main() {
     try {
         using mcp::Json;
+        IntegerChannel channel;
+        mcp::write_value(channel, NumericId{42});
+        check(channel.value == 42 && mcp::read_value<NumericId>(channel).value == 42,
+              "scalar codecs use the value reader and writer without a JSON value");
+        check(mcp::encode(NumericId{42}) == 42 && mcp::decode<NumericId>(Json(42)).value == 42,
+              "generic custom codecs work on the existing JSON facade");
+        rejects([] { (void)mcp::decode<NumericId>(Json(false), "$.id"); }, "$.id");
         const auto input_contract = mcp::schema<Projected>();
         const auto output_contract = mcp::schema<Projected>(mcp::SchemaDirection::Output);
         check(input_contract["properties"]["label"]["minLength"] == 1, "input constraint follows wire name");
