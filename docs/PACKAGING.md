@@ -258,9 +258,14 @@ para Linux x86_64 e CPython 3.12.
 .venv/bin/python -m pip check
 ```
 
-Atualize as versões e os hashes em PRs revisáveis. Baixe os wheels da
-plataforma alvo, calcule seus hashes com `python -m pip hash` e valide
-a instalação em um ambiente limpo antes de atualizar a matriz.
+O Dependabot propõe atualizações das GitHub Actions em PRs semanais.
+Para o lock Python, use um PR dedicado. Selecione as versões diretas
+que precisam mudar e revise as alterações transitivas no diff do lock.
+Baixe os wheels para Linux x86_64 com CPython 3.12 e calcule os hashes
+com `python -m pip hash`. Se a versão de `mcp` mudar, atualize também
+`SDK_VERSION` em `tests/python_sdk.py`. Antes de mesclar, valide a
+instalação com hashes e `pip check` em um ambiente limpo e rode a
+matriz de stdio e HTTP usando esse ambiente.
 
 ```sh
 cmake --preset http -DMCP_TEST_PYTHON_SDK=ON -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
