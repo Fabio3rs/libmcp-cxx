@@ -241,11 +241,14 @@ e ThreadSanitizer no Native Lab. O TSan foi aplicado ao teste de protocolo
 em processo.
 
 Um servidor de teste dedicado amplia a matriz Python em ambos os transportes.
-Ele ecoa uma struct com `float`, enum, tupla, vetor, mapa, array fixo,
-optional e variante com tag. O Hypothesis gera valores válidos e mutações
+Ele ecoa uma struct com `float`, enum, tupla, vetor, mapa ordenado,
+mapa não ordenado, par, array fixo, optional e variantes com e sem tag.
+O Hypothesis gera valores válidos e mutações
 com tipo, aridade, tag ou faixa incorretos. Um validador Draft 2020-12
 confere os schemas anunciados, e o teste compara a saída com a entrada.
-Casos explícitos verificam arredondamento para `float`, overflow e underflow.
+Casos explícitos verificam arredondamento para `float`, overflow,
+underflow e a fronteira de `uint64_t`. Com ASan e UBSan, o fixture
+passou no perfil normal nos dois transportes com a semente 20261218.
 
 ### Módulo instalado e launcher
 

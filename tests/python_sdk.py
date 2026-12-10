@@ -17,6 +17,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
+UINT64_MAX = 2**64 - 1
 SDK_VERSION = "2.3.0"
 PROFILES = {"quick": 100, "normal": 1_000, "extended": 10_000, "release": 10_000}
 CATALOG = ("CMake", "Conan", "cpp-httplib", "cxx_execute", "GambiarraORM", "pkg-config")
@@ -199,8 +200,13 @@ def compound_arguments(draw):
                                          st.lists(optional_unsigned, min_size=2, max_size=2), max_size=4)),
         "detail": draw(st.one_of(st.integers(0, 2**32 - 1).map(lambda value: ["number", value]),
                                  st.text(max_size=16).map(lambda value: ["text", value]))),
+        "flags": draw(st.dictionaries(st.text(max_size=8),
+                                      st.tuples(signed, st.booleans()).map(list), max_size=4)),
+        "selector": draw(st.one_of(st.integers(0, UINT64_MAX), st.booleans())),
     }
-    mutation = draw(st.sampled_from((None, None, "enum", "signed", "array", "unsigned", "tag", "float-bool")))
+    mutation = draw(st.sampled_from(
+        (None, None, "enum", "signed", "array", "unsigned", "tag", "float-bool", "pair", "selector"),
+    ))
     if mutation == "enum":
         values["position"][0] = "unknown"
     elif mutation == "signed":
@@ -213,6 +219,10 @@ def compound_arguments(draw):
         values["detail"] = draw(st.sampled_from((["missing", 1], ["number", 2**32], ["text", 1])))
     elif mutation == "float-bool":
         values["amplitude"] = False
+    elif mutation == "pair":
+        values["flags"]["test"] = draw(st.sampled_from(([1], [1, 0], [1, True, False])))
+    elif mutation == "selector":
+        values["selector"] = draw(st.sampled_from((-1, UINT64_MAX + 1, None, "true")))
     return values, mutation is None
 
 
@@ -230,10 +240,14 @@ def fuzz_compound_codecs(connect, hypothesis_settings, run_seed):
 
     async def check_float_boundaries(session):
         arguments = {"amplitude": 0.1, "position": ["exact", [-32768, 32767]],
-                     "channels": {"λ\x00": [None, 65535]}, "detail": ["number", 2**32 - 1]}
+                     "channels": {"λ\x00": [None, 65535]}, "detail": ["number", 2**32 - 1],
+                     "flags": {"max": [32767, True]}, "selector": UINT64_MAX}
         rounded, = struct.unpack("f", struct.pack("f", arguments["amplitude"]))
         result = await call(session, "echo_values", arguments)
         assert not result.is_error and result.structured_content == (arguments | {"amplitude": rounded})
+        overflow = arguments | {"selector": UINT64_MAX + 1}
+        assert not input_schema.is_valid(overflow)
+        assert (await call(session, "echo_values", overflow)).is_error
         assert (await call(session, "echo_values", arguments | {"amplitude": 1e39})).is_error
         # A finite value that underflows float still satisfies the numeric schema.
         underflow = arguments | {"amplitude": 1e-50}

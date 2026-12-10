@@ -13,6 +13,8 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -24,6 +26,8 @@ struct Values {
     std::tuple<Mode, std::vector<std::int16_t>> position;
     std::map<std::string, std::array<std::optional<std::uint16_t>, 2>> channels;
     Detail detail;
+    std::unordered_map<std::string, std::pair<std::int16_t, bool>> flags;
+    mcp::untagged_variant<std::uint64_t, bool> selector;
 };
 
 template<>
@@ -45,6 +49,8 @@ struct mcp::reflect<Values> {
         mcp::field<&Values::position>("position"),
         mcp::field<&Values::channels>("channels"),
         mcp::field<&Values::detail>("detail"),
+        mcp::field<&Values::flags>("flags"),
+        mcp::field<&Values::selector>("selector"),
     };
 };
 
