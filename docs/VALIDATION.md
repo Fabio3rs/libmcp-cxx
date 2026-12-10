@@ -191,3 +191,40 @@ O teste do launcher também passou com o pacote compartilhado após
 relocação, usando o diretório lib no caminho do carregador. O build com
 GCC 14.2 configurou e compilou a interface, mas a TU consumidora falhou ao
 instanciar comparações de arrays de nlohmann/json 3.12 pelo módulo.
+
+### Fuzzing nativo com libFuzzer
+
+`MCP_BUILD_FUZZERS=ON` adiciona três executáveis de teste. Eles usam uma
+compilação separada da implementação com instrumentação de cobertura,
+AddressSanitizer e UndefinedBehaviorSanitizer.
+
+| Target | Exercício e oráculo |
+| --- | --- |
+| `mcp_fuzz_jsonrpc` | Parser limitado e despacho nas fases da sessão. JSON aceito deve sobreviver ao round trip, e respostas devem preservar o envelope JSON-RPC. |
+| `mcp_fuzz_stdio` | Framing de entradas válidas, inválidas e acima do limite. Um ping anexado deve ser processado após a recuperação da leitura. |
+| `mcp_fuzz_codec_schema` | Decoder de compostos, equivalência entre writers e leitura do resultado tipado. A comparação dos schemas também recebe documentos arbitrários, e um schema nunca deve ser considerado incompatível consigo mesmo. |
+
+```sh
+cmake --preset stdio -B build/fuzz -DCMAKE_CXX_COMPILER=clang++-18 \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMCP_BUILD_FUZZERS=ON \
+  -DMCP_BUILD_EXAMPLES=OFF -DMCP_INSTALL=OFF
+cmake --build build/fuzz --target mcp_fuzz_jsonrpc mcp_fuzz_stdio mcp_fuzz_codec_schema
+ctest --test-dir build/fuzz -L fuzz --output-on-failure
+```
+
+O CTest faz 2.000 execuções por target com semente fixa em CI. Os corpora
+iniciais estão em `tests/fuzz/seeds`, e os casos de regressão em
+`tests/fuzz/regression`. O primeiro diretório passado ao libFuzzer é gravável
+e fica no build. Para uma sessão local mais longa, reutilize os dois
+diretórios de entrada sem gravar mutações no checkout:
+
+```sh
+build/fuzz/mcp_fuzz_jsonrpc -max_total_time=60 -max_len=4096 \
+  -artifact_prefix=build/fuzz/fuzz/jsonrpc/artifacts/ \
+  build/fuzz/fuzz/jsonrpc/corpus tests/fuzz/seeds/jsonrpc tests/fuzz/regression/jsonrpc
+```
+
+No Native Lab, Clang 18 executou os três testes CTest e mais 50.000 entradas
+por target com ASan/UBSan, semente 20251216 e limite de 4.096 bytes por entrada.
+Foram cerca de 6 segundos no JSON-RPC, 53 segundos no stdio e 5 segundos nos
+codecs e schemas. Nenhum target gerou artefato de falha nessa execução.

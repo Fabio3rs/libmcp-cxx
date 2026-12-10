@@ -116,9 +116,9 @@ jobs:
           sudo apt-get install -y clang-18 libclang-rt-18-dev
           python -m pip install --require-hashes --only-binary=:all: -r tests/requirements-sdk.txt
           python -m pip check
-      - name: Run tests with ASan and UBSan
+      - name: Run tests and native fuzz smoke tests with ASan and UBSan
         run: |
-          cmake --preset http -B build/ci-sanitizers -DMCP_INSTALL=OFF -DMCP_TEST_PYTHON_SDK=ON -DPython3_EXECUTABLE="$(command -v python)"
+          cmake --preset http -B build/ci-sanitizers -DMCP_INSTALL=OFF -DMCP_BUILD_FUZZERS=ON -DMCP_TEST_PYTHON_SDK=ON -DPython3_EXECUTABLE="$(command -v python)"
           cmake --build build/ci-sanitizers --parallel 2
           ctest --test-dir build/ci-sanitizers --output-on-failure
 

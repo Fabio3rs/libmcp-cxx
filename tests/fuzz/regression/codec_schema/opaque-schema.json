@@ -1,0 +1,1 @@
+[{"type":"integer","allOf":[{"maximum":100}]},{"type":"integer","maximum":200}]
