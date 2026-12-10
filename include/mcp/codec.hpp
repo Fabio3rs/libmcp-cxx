@@ -324,10 +324,16 @@ Json object_schema(const Tuple& descriptors, SchemaDirection direction = SchemaD
                 if (!descriptor.description.empty()) property["description"] = descriptor.description;
                 if constexpr (accepts_input_v<D>) {
                     if (direction == SchemaDirection::Input && descriptor.default_value_storage) {
-                        auto value = mcp::encode(*descriptor.default_value_storage);
-                        const auto path = member_path("$default", descriptor.name);
-                        validate_descriptor_value(descriptor, mcp::decode<V>(value, path), path);
-                        property["default"] = std::move(value);
+                        if constexpr (Encodable<V, JsonValueWriter> && Decodable<V, JsonValueReader>
+                                      && std::constructible_from<std::remove_cvref_t<V>, const V&>) {
+                            auto value = mcp::encode(*descriptor.default_value_storage);
+                            const auto path = member_path("$default", descriptor.name);
+                            validate_descriptor_value(descriptor, mcp::decode<V>(value, path), path);
+                            property["default"] = std::move(value);
+                        } else {
+                            throw std::logic_error("default value must be copyable and support JSON for property "
+                                                   + descriptor.name);
+                        }
                     }
                 }
                 const auto aliases = direction == SchemaDirection::Input

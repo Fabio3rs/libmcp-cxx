@@ -145,8 +145,11 @@ concept ObjectWriter = requires(Writer& writer, std::string_view name) {
     { writer.property_path(name) } -> std::same_as<std::string>;
 };
 
+template<class D>
+using decoded_member_t = std::remove_cvref_t<typename D::value_type>;
+
 template<class D, class Reader>
-typename D::value_type read_descriptor_value(const D& descriptor, Reader& reader) {
+decoded_member_t<D> read_descriptor_value(const D& descriptor, Reader& reader) {
     std::optional<long double> wire_number;
     if constexpr (BoundedDescriptor<D>) {
         if constexpr (std::floating_point<typename D::constraint_type>
@@ -166,11 +169,15 @@ typename D::value_type read_descriptor_value(const D& descriptor, Reader& reader
 }
 
 template<class D>
-typename D::value_type read_missing_member(const D& descriptor, const std::string& path) {
-    using T = typename D::value_type;
+decoded_member_t<D> read_missing_member(const D& descriptor, const std::string& path) {
+    using T = decoded_member_t<D>;
     if (descriptor.default_value_storage) {
-        validate_descriptor_value(descriptor, *descriptor.default_value_storage, path);
-        return *descriptor.default_value_storage;
+        if constexpr (std::constructible_from<T, const typename D::value_type&>) {
+            validate_descriptor_value(descriptor, *descriptor.default_value_storage, path);
+            return *descriptor.default_value_storage;
+        } else {
+            throw std::logic_error("default value must be copyable for property " + descriptor.name);
+        }
     }
     if constexpr (is_optional_v<T>) {
         if (descriptor.allow_omission) return std::nullopt;
@@ -224,6 +231,58 @@ void read_object(Reader& reader, const Tuple& descriptors, Store&& store) {
     }(std::make_index_sequence<count>{});
 }
 
+template<class Tuple, std::size_t I>
+using object_descriptor_t = std::remove_cvref_t<std::tuple_element_t<I, Tuple>>;
+
+template<class Tuple>
+inline constexpr auto input_indices = []<std::size_t... I>(std::index_sequence<I...>) {
+    constexpr auto count = (std::size_t{0} + ... + accepts_input_v<object_descriptor_t<Tuple, I>>);
+    std::array<std::size_t, count> indices{};
+    std::size_t next = 0;
+    ((accepts_input_v<object_descriptor_t<Tuple, I>> ? void(indices[next++] = I) : void()), ...);
+    return indices;
+}(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+
+template<class Tuple, std::size_t... I>
+auto select_input_indices(std::index_sequence<I...>) -> std::index_sequence<input_indices<Tuple>[I]...>;
+
+template<class Tuple>
+using input_indices_t = decltype(select_input_indices<Tuple>(std::make_index_sequence<input_indices<Tuple>.size()>{}));
+
+template<class D>
+using input_slot_t = std::conditional_t<accepts_input_v<D>, std::optional<decoded_member_t<D>>, std::tuple<>>;
+
+template<ObjectReader Reader, class Tuple>
+auto read_object_values(Reader& reader, const Tuple& descriptors) {
+    auto values = []<std::size_t... I>(std::index_sequence<I...>) {
+        return std::tuple<input_slot_t<object_descriptor_t<Tuple, I>>...>{};
+    }(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+    read_object(reader, descriptors, [&]<std::size_t I>(auto&& value) {
+        std::get<I>(values).emplace(std::forward<decltype(value)>(value));
+    });
+    return values;
+}
+
+template<class T>
+using reflected_input_indices_t = input_indices_t<typename mcp::reflected_type_traits<T>::tuple_type>;
+
+template<class T, std::size_t... I>
+consteval bool has_reflected_factory(std::index_sequence<I...>) {
+    return requires(decoded_member_t<mcp::field_t<T, I>>&&... values) {
+        { mcp::reflect<T>::construct(std::move(values)...) } -> std::same_as<T>;
+    };
+}
+
+template<class T, std::size_t... I>
+consteval bool reflected_fields_assignable(std::index_sequence<I...>) {
+    return (std::is_assignable_v<decltype(mcp::get_field<I>(std::declval<T&>())),
+                                decoded_member_t<mcp::field_t<T, I>>> && ...);
+}
+
+template<class T>
+concept ReflectedInput = has_reflected_factory<T>(reflected_input_indices_t<T>{})
+    || (std::default_initializable<T> && reflected_fields_assignable<T>(reflected_input_indices_t<T>{}));
+
 template<class Map, class... Policies>
 struct string_map_codec {
     using V = typename Map::mapped_type;
@@ -259,13 +318,21 @@ struct string_map_codec {
 
 template<class T>
 struct reflected_codec {
-    template<ObjectReader Reader> requires std::default_initializable<T>
+    template<ObjectReader Reader> requires ReflectedInput<T>
     static T decode(Reader& reader) {
-        T result{};
-        read_object(reader, mcp::describe<T>(), [&]<std::size_t I>(auto&& value) {
-            mcp::get_field<I>(result) = std::forward<decltype(value)>(value);
-        });
-        return result;
+        using Indices = reflected_input_indices_t<T>;
+        if constexpr (has_reflected_factory<T>(Indices{})) {
+            auto values = read_object_values(reader, mcp::describe<T>());
+            return [&]<std::size_t... I>(std::index_sequence<I...>) {
+                return mcp::reflect<T>::construct(std::move(*std::get<I>(values))...);
+            }(Indices{});
+        } else {
+            T result{};
+            read_object(reader, mcp::describe<T>(), [&]<std::size_t I>(auto&& value) {
+                mcp::get_field<I>(result) = std::forward<decltype(value)>(value);
+            });
+            return result;
+        }
     }
 
     template<ObjectWriter Writer>

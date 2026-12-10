@@ -73,7 +73,19 @@ struct mcp::variant_tags<Option> {
     inline static constexpr std::array<std::string_view, 2> names{"number", "mode"};
 };
 
+struct Constructed {
+    const int value;
+    explicit Constructed(int number) : value(number) {}
+};
+
+template<>
+struct mcp::reflect<Constructed> {
+    inline static const auto fields = std::tuple{mcp::field<&Constructed::value>("value")};
+    static Constructed construct(int number) { return Constructed(number); }
+};
+
 int main() {
+    if (mcp::decode<Constructed>(mcp::encode(Constructed(19))).value != 19) return 1;
     IntegerWriter writer;
     mcp::write_value(writer, 21);
     if (writer.written != 21) return 1;

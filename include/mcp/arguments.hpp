@@ -38,10 +38,7 @@ struct argument_pack {
     template<detail::ObjectReader Reader>
         requires (Decodable<typename Descriptors::value_type, Reader> && ...)
     [[nodiscard]] tuple_type decode(Reader& reader) const {
-        std::tuple<std::optional<typename Descriptors::value_type>...> values;
-        detail::read_object(reader, descriptors, [&]<std::size_t I>(auto&& value) {
-            std::get<I>(values).emplace(std::forward<decltype(value)>(value));
-        });
+        auto values = detail::read_object_values(reader, descriptors);
         return std::apply([](auto&... value) {
             return tuple_type{std::move(*value)...};
         }, values);

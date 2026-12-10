@@ -59,6 +59,39 @@ qualificações e a categoria de valor do objeto. Uma tupla vazia descreve
 um objeto com zero campos. Um descritor que aponta para um membro
 incompatível com o objeto é rejeitado pelo Concept `Reflected`.
 
+### Construção explícita de objetos
+
+Uma struct refletida pode definir `reflect<T>::construct(...)` para
+construir um objeto imutável ou sem construtor padrão. A factory recebe
+os valores dos campos de entrada na ordem dos descritores. Campos
+`.output_only()` e `.ignored()` ficam fora da assinatura. O Reader
+valida os valores, resolve aliases e aplica defaults antes de invocar
+a factory. Ela pode validar invariantes entre campos com
+`mcp::ValidationError`.
+
+```cpp
+struct Range {
+    const int start;
+    const int stop;
+    explicit Range(int first, int last) : start(first), stop(last) {}
+};
+
+template<> struct mcp::reflect<Range> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&Range::start>("start"),
+        mcp::field<&Range::stop>("stop"),
+    };
+    static Range construct(int start, int stop) {
+        if (start > stop) throw mcp::ValidationError("start must not exceed stop");
+        return Range(start, stop);
+    }
+};
+```
+
+Sem uma factory compatível, a leitura usa construção padrão seguida
+de atribuição dos campos de entrada. A escrita continua disponível
+para tipos refletidos que só podem ser usados como saída.
+
 ### Restrições de campos e argumentos
 
 `mcp::field` e `mcp::arg` compartilham metadados de nome, descrição,

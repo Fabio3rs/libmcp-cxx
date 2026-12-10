@@ -187,6 +187,28 @@ struct TokenWriter {
     void write_integer(int value) { output.at(index) = value; }
 };
 
+struct ImmutableRange {
+    const int start;
+    const int stop;
+    const int width;
+
+    explicit ImmutableRange(int first, int last) : start(first), stop(last), width(last - first) {}
+};
+
+struct ReadOnlyWithoutFactory {
+    const int value = 1;
+};
+
+struct MoveOnlyNumber {
+    explicit MoveOnlyNumber(int number) : value(std::make_unique<int>(number)) {}
+    std::unique_ptr<int> value;
+};
+
+struct OwnedRecord {
+    MoveOnlyNumber id;
+    explicit OwnedRecord(MoveOnlyNumber number) : id(std::move(number)) {}
+};
+
 struct UnsupportedCodec {};
 
 struct HiddenValue { std::unique_ptr<int> secret = std::make_unique<int>(73); };
@@ -300,6 +322,54 @@ static_assert(mcp::Encodable<std::array<std::optional<int>, 2>, ArrayWriter>);
 static_assert(!mcp::Decodable<std::vector<int>, IntegerChannel>);
 static_assert(!mcp::Decodable<std::vector<double>, ArrayReader>);
 static_assert(!mcp::SchemaProvider<std::vector<UnsupportedCodec>>);
+
+template<>
+struct mcp::reflect<ImmutableRange> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&ImmutableRange::width>("width").output_only(),
+        mcp::field<&ImmutableRange::start>("start").alias("first").minimum(0),
+        mcp::field<&ImmutableRange::stop>("stop").minimum(0).default_value(12),
+    };
+    inline static int constructions = 0;
+
+    static ImmutableRange construct(int start, int stop) {
+        if (start > stop) throw mcp::ValidationError("start must not exceed stop");
+        ++constructions;
+        return ImmutableRange(start, stop);
+    }
+};
+
+template<>
+struct mcp::reflect<ReadOnlyWithoutFactory> {
+    inline static const auto fields = std::tuple{mcp::field<&ReadOnlyWithoutFactory::value>("value")};
+};
+
+template<>
+struct mcp::codec<MoveOnlyNumber> {
+    static mcp::Json schema() { return mcp::schema<int>(); }
+
+    template<class Reader> requires mcp::Decodable<int, Reader>
+    static MoveOnlyNumber decode(Reader& reader) {
+        return MoveOnlyNumber(mcp::read_value<int>(reader));
+    }
+
+    template<class Writer> requires mcp::Encodable<int, Writer>
+    static void encode(Writer& writer, const MoveOnlyNumber& number) {
+        mcp::write_value(writer, *number.value);
+    }
+};
+
+template<>
+struct mcp::reflect<OwnedRecord> {
+    inline static const auto fields = std::tuple{mcp::field<&OwnedRecord::id>("id")};
+    static OwnedRecord construct(MoveOnlyNumber id) { return OwnedRecord(std::move(id)); }
+};
+
+static_assert(!std::default_initializable<ImmutableRange>);
+static_assert(mcp::Decodable<ImmutableRange, ObjectReader>);
+static_assert(mcp::Decodable<OwnedRecord, ObjectReader>);
+static_assert(!mcp::Decodable<ReadOnlyWithoutFactory, ObjectReader>);
+static_assert(mcp::Encodable<ReadOnlyWithoutFactory, ObjectWriter>);
 
 template<>
 struct mcp::reflect<RecordIo> {
@@ -435,6 +505,28 @@ struct mcp::codec<Port> {
 int main(int argc, char** argv) {
     try {
         using mcp::Json;
+        const auto range = mcp::decode<ImmutableRange>(Json{{"first", 3}});
+        check(range.start == 3 && range.stop == 12 && range.width == 9,
+              "factory receives input fields only, in declaration order");
+        const Entries range_fields{{"stop", 9}, {"start", 2}};
+        ObjectReader range_reader{range_fields};
+        check(mcp::read_value<ImmutableRange>(range_reader).width == 7,
+              "non-default construction works without a JSON backend");
+        check(mcp::encode(range) == Json{{"start", 3}, {"stop", 12}, {"width", 9}},
+              "immutable fields encode normally");
+        const auto constructed = mcp::reflect<ImmutableRange>::constructions;
+        rejects([] { (void)mcp::decode<ImmutableRange>(Json{{"start", 1}, {"stop", -1}}); }, "minimum");
+        rejects([] { (void)mcp::decode<ImmutableRange>(Json{{"start", 1}, {"first", 1}}); }, "multiple names");
+        rejects([] { (void)mcp::decode<ImmutableRange>(Json::object()); }, "required property");
+        rejects([] { (void)mcp::decode<ImmutableRange>(Json{{"start", 3}, {"stop", 2}}); }, "start must not exceed stop");
+        check(mcp::reflect<ImmutableRange>::constructions == constructed,
+              "invalid input never constructs the object");
+        const auto owned = mcp::decode<OwnedRecord>(Json{{"id", 8}});
+        check(*owned.id.value == 8 && mcp::encode(owned) == Json{{"id", 8}},
+              "move-only decoded input reaches the factory");
+        check(mcp::schema<OwnedRecord>()["properties"]["id"]["type"] == "integer",
+              "move-only fields retain their schema");
+        rejects([] { (void)mcp::decode<OwnedRecord>(Json::object()); }, "required property");
         if (argc == 2 && std::string_view(argv[1]) == "--codec-schemas") {
             std::cout << Json{
                 {"tuple", mcp::schema<std::tuple<int, std::string, std::optional<int>>>()},
