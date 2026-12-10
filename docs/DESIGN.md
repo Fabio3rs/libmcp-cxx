@@ -219,6 +219,43 @@ que precisa preservar a instância enquanto puder haver chamadas.
 Use o registro explícito com `add_tool` para assinaturas genéricas ou
 argumentos com metadados adicionais.
 
+### Contratos autônomos e erros de domínio
+
+Uma struct pode declarar `Input`, `Output`, `Error`, `name` e
+`description` e ser registrada com `server.add_tool(MyTool{})`.
+`Input = void` representa uma tool sem parâmetros. Use `Error = void`
+quando o callback retorna `Output` diretamente. Um tipo de erro
+declarado exige um retorno `std::expected<Output, Error>`. O Concept
+`mcp::ToolContract` confere o vínculo entre os tipos e o callback.
+`mcp::make_tool(MyTool{})` também permite adicionar metadados ou compor
+um grupo antes de publicar a tool.
+
+```cpp
+struct CheckQuota {
+    using Input = QuotaRequest;
+    using Output = QuotaInfo;
+    using Error = mcp::ToolError;
+
+    static constexpr auto name = "check_quota";
+    static constexpr auto description = "Check available quota";
+
+    std::expected<Output, Error> operator()(const Input& input) const;
+};
+
+server.add_tool(CheckQuota{});
+```
+
+`outputSchema` descreve o caso de sucesso. Um erro esperado retorna
+o resultado MCP com `isError: true`. O conteúdo de `ToolError` é
+explícito para o cliente. Para outro tipo de erro, especialize
+`mcp::tool_error_traits<Error>::message(const Error&)` apenas com mensagens
+públicas. Por padrão, o SDK envia a mensagem genérica de falha. O sucesso
+de `std::expected<void, E>` produz um objeto vazio.
+
+O suporte a `std::expected` depende de sua disponibilidade na biblioteca
+padrão selecionada. As tools com retorno direto podem ser usadas também
+com toolchains cujo `<expected>` não exponha o tipo.
+
 ### Metadados e grupos
 
 `mcp::make_tool` prepara uma definição move-only que contém os schemas,

@@ -48,6 +48,12 @@ public:
     Server& add_tool(ToolDefinition tool);
     Server& add_tools(ToolGroup group);
 
+    template<class T>
+        requires ToolContract<std::decay_t<T>> && std::constructible_from<std::decay_t<T>, T>
+    Server& add_tool(T&& tool) {
+        return add_tool(mcp::make_tool(std::forward<T>(tool)));
+    }
+
     template<class Args, class F>
         requires std::invocable<std::decay_t<F>&, Args>
     Server& add_tool(std::string name, std::string description, F&& callback) {
@@ -91,8 +97,11 @@ public:
             if (receiver == nullptr) throw std::invalid_argument("tool receiver must not be null");
         }
         auto inferred = detail::inferred_arguments<function_traits<Member>>(names, std::make_index_sequence<N>{});
-        return add_tool(std::move(name), std::move(description), std::move(inferred),
-                        std::bind_front(member, std::forward<Object>(receiver)));
+        auto bound = [owner = std::decay_t<Object>(std::forward<Object>(receiver)), member]
+                     <class... A>(A&&... args) mutable -> decltype(auto) {
+            return std::invoke(member, owner, std::forward<A>(args)...);
+        };
+        return add_tool(std::move(name), std::move(description), std::move(inferred), std::move(bound));
     }
 
     // Registration freezes at the first dispatch. Session is caller-owned and

@@ -74,6 +74,23 @@ inline SearchResult search(const SearchArgs& args) {
     return result;
 }
 
+struct CountCalls {
+    using Input = void;
+    using Output = std::uint64_t;
+    using Error = void;
+
+    static constexpr auto name = "count_calls";
+    static constexpr auto description = "Demonstrate an owned move-only callback";
+
+    Output operator()() {
+        if (*counter == std::numeric_limits<Output>::max()) throw mcp::ToolError("Counter exhausted");
+        return ++*counter;
+    }
+
+private:
+    std::unique_ptr<Output> counter = std::make_unique<Output>(0);
+};
+
 inline void register_tools(mcp::Server& server) {
     // Prototype 1: argument names are explicit; types/schema/decoder are shared.
     server.add_tool(mcp::make_tool("sum", mcp::args("a", "b"),
@@ -102,12 +119,7 @@ inline void register_tools(mcp::Server& server) {
             return mcp::ToolResult::text(args["message"].get<std::string>());
         });
 
-    // Move-only captures are accepted. Counter is server-wide, across sessions.
-    server.tool("count_calls", "Demonstrate an owned move-only callback",
-        mcp::args(), [counter = std::make_unique<std::uint64_t>(0)]() mutable {
-            if (*counter == std::numeric_limits<std::uint64_t>::max())
-                throw mcp::ToolError("Counter exhausted");
-            return ++*counter;
-        });
+    // Counter is server-wide, across sessions.
+    server.add_tool(CountCalls{});
 }
 }

@@ -3,11 +3,13 @@
 #include <mcp/api.hpp>
 #include <mcp/arguments.hpp>
 #include <mcp/callable.hpp>
+#include <mcp/expected_traits.hpp>
 
 #include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -19,6 +21,15 @@ namespace mcp {
 class ToolError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+};
+
+// Specialize only to publish a message intended for the MCP client.
+template<class E>
+struct tool_error_traits {};
+
+template<>
+struct tool_error_traits<ToolError> {
+    static std::string message(const ToolError& error) { return error.what(); }
 };
 
 class MCP_CORE_API ToolResult {
@@ -131,7 +142,9 @@ struct ResultContract {
 template<class R>
 ResultContract result_contract() {
     using Value = std::remove_cvref_t<R>;
-    if constexpr (std::is_same_v<Value, ToolResult>) {
+    if constexpr (expected_traits<Value>::value) {
+        return result_contract<typename expected_traits<Value>::value_type>();
+    } else if constexpr (std::is_same_v<Value, ToolResult>) {
         return {};
     } else if constexpr (std::is_void_v<Value>) {
         return {Json{{"type", "object"}, {"properties", Json::object()},
@@ -147,7 +160,22 @@ ResultContract result_contract() {
 template<class R>
 ToolResult make_result(R&& result, bool wrap) {
     using Value = std::remove_cvref_t<R>;
-    if constexpr (std::is_same_v<Value, ToolResult>) {
+    if constexpr (expected_traits<Value>::value) {
+        if (!result.has_value()) {
+            using Error = typename expected_traits<Value>::error_type;
+            const auto& error = result.error();
+            if constexpr (requires { std::string(tool_error_traits<Error>::message(error)); }) {
+                return ToolResult::error(std::string(tool_error_traits<Error>::message(error)));
+            } else {
+                return ToolResult::error("Tool execution failed");
+            }
+        }
+        if constexpr (std::is_void_v<typename expected_traits<Value>::value_type>) {
+            return ToolResult::structured(Json::object());
+        } else {
+            return make_result(*std::forward<R>(result), wrap);
+        }
+    } else if constexpr (std::is_same_v<Value, ToolResult>) {
         return std::forward<R>(result);
     } else {
         Json output = mcp::encode<Value>(result);
@@ -156,7 +184,32 @@ ToolResult make_result(R&& result, bool wrap) {
     }
 }
 
+template<class Tool, class... Args>
+consteval bool matches_tool_signature(type_list<Args...>) {
+    if constexpr (std::invocable<Tool&, Args...>) {
+        using Result = std::remove_cvref_t<std::invoke_result_t<Tool&, Args...>>;
+        if constexpr (std::is_void_v<typename Tool::Error>) {
+            return std::same_as<Result, typename Tool::Output>;
+        } else if constexpr (expected_traits<Result>::value) {
+            return std::same_as<typename expected_traits<Result>::value_type, typename Tool::Output>
+                && std::same_as<typename expected_traits<Result>::error_type, typename Tool::Error>;
+        }
+    }
+    return false;
+}
+
 } // namespace detail
+
+template<class T>
+concept ToolContract = requires {
+    typename T::Input;
+    typename T::Output;
+    typename T::Error;
+    std::string_view{T::name};
+    std::string_view{T::description};
+} && std::same_as<typename T::Input, std::remove_cvref_t<typename T::Input>>
+  && (detail::matches_tool_signature<T>(std::conditional_t<std::is_void_v<typename T::Input>,
+          type_list<>, type_list<typename T::Input>>{}));
 
 template<class Args, class F>
     requires std::invocable<std::decay_t<F>&, Args>
@@ -205,6 +258,21 @@ template<std::size_t N, class F>
     }
     auto inferred = detail::inferred_arguments<callable_traits<F>>(names, std::make_index_sequence<N>{});
     return mcp::make_tool(std::move(name), std::move(inferred), std::forward<F>(callback));
+}
+
+template<class T>
+    requires ToolContract<std::decay_t<T>> && std::constructible_from<std::decay_t<T>, T>
+[[nodiscard]] ToolDefinition make_tool(T&& tool) {
+    using Contract = std::decay_t<T>;
+    auto name = std::string(std::string_view(Contract::name));
+    auto description = std::string(std::string_view(Contract::description));
+    if constexpr (std::is_void_v<typename Contract::Input>) {
+        return mcp::make_tool(std::move(name), mcp::arguments(), std::forward<T>(tool))
+            .description(std::move(description));
+    } else {
+        return mcp::make_tool<typename Contract::Input>(std::move(name), std::forward<T>(tool))
+            .description(std::move(description));
+    }
 }
 
 } // namespace mcp

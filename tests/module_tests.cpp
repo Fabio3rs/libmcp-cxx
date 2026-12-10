@@ -1,3 +1,6 @@
+#if __has_include(<expected>)
+#include <expected>
+#endif
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -21,10 +24,40 @@ static_assert(mcp::field_count_v<const Input&> == 2);
 static_assert(mcp::find_field_index<Input, &Input::value>() == 0);
 static_assert(mcp::type_list_contains_v<mcp::field_list_t<Input>, mcp::field_t<Input, 0>>);
 
+struct NoArguments {
+    using Input = void;
+    using Output = int;
+    using Error = void;
+
+    static constexpr auto name = "z_counter";
+    static constexpr auto description = "Register a reusable contract";
+    Output operator()() const { return 1; }
+};
+static_assert(mcp::ToolContract<NoArguments>);
+
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+enum class Failure { unavailable };
+template<>
+struct mcp::tool_error_traits<Failure> {
+    static const char* message(Failure) { return "Unavailable"; }
+};
+struct ExpectedTool : NoArguments {
+    using Error = Failure;
+    static constexpr auto name = "z_expected";
+    std::expected<int, Error> operator()() const { return std::unexpected(Error::unavailable); }
+};
+static_assert(mcp::expected_traits<std::expected<int, Failure>>::value);
+static_assert(mcp::ToolContract<ExpectedTool>);
+#endif
+
 int main() {
     mcp::Server server{"module-test", "1"};
     server.add_tool<Input>("project", "Project the input onto the output contract",
         [](Input input) { return input; });
+    server.add_tool(NoArguments{});
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+    server.add_tool(ExpectedTool{});
+#endif
     mcp::ToolGroup group;
     group.add(mcp::make_tool("z_sum", mcp::args("a", "b"), [](int a, int b) { return a + b; }).read_only());
     server.add_tools(std::move(group));

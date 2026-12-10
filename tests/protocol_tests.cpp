@@ -5,6 +5,27 @@
 #include <limits>
 #include <sstream>
 
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+
+namespace {
+struct CheckedInput {
+    int value;
+};
+enum class ArithmeticError { negative };
+}
+
+template<>
+struct mcp::reflect<CheckedInput> {
+    inline static const auto fields = std::tuple{mcp::field<&CheckedInput::value>("value")};
+};
+
+template<>
+struct mcp::tool_error_traits<ArithmeticError> {
+    static std::string_view message(ArithmeticError) { return "Use a nonnegative value"; }
+};
+
+#endif
+
 namespace {
 int checks = 0;
 void check(bool value, const char* message) {
@@ -146,12 +167,118 @@ void test_tool_groups() {
     check(sealed && server.list_tools()["tools"].size() == 3, "sealed registry rejects group");
 }
 
+
+struct StandaloneCounter {
+    using Input = void;
+    using Output = int;
+    using Error = void;
+
+    static constexpr auto name = "standalone";
+    static constexpr auto description = "Own a stateful tool";
+    std::unique_ptr<int> count = std::make_unique<int>(0);
+
+    Output operator()() { return ++*count; }
+};
+
+struct InvalidContract : StandaloneCounter {
+    using Output = bool;
+};
+
+static_assert(mcp::ToolContract<StandaloneCounter>);
+static_assert(!mcp::ToolContract<InvalidContract>);
+static_assert(!mcp::ToolContract<int>);
+static_assert(!mcp::expected_traits<int>::value);
+
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+
+struct CheckedTool {
+    using Input = CheckedInput;
+    using Output = int;
+    using Error = ArithmeticError;
+
+    static constexpr auto name = "checked";
+    static constexpr auto description = "Check that an integer is nonnegative";
+
+    std::expected<Output, Error> operator()(const Input& input) const {
+        if (input.value < 0) return std::unexpected(ArithmeticError::negative);
+        if (input.value == 17) throw std::logic_error("private token");
+        return input.value;
+    }
+};
+
+static_assert(mcp::ToolContract<CheckedTool>);
+static_assert(mcp::expected_traits<const std::expected<void, ArithmeticError>&>::value);
+
+void test_expected_tools() {
+    mcp::Server server{"expected", "1"};
+    server.add_tool(CheckedTool{});
+    server.tool("empty", mcp::args(), [first = true]() mutable -> std::expected<void, mcp::ToolError> {
+        if (std::exchange(first, false)) return {};
+        return std::unexpected(mcp::ToolError("Already completed"));
+    });
+    server.tool("private", mcp::args(), []() -> std::expected<int, std::string> {
+        return std::unexpected("private error text");
+    });
+    server.tool("raw", mcp::args(), []() -> std::expected<mcp::ToolResult, int> {
+        return mcp::ToolResult::text("plain text");
+    });
+
+    const auto tools = server.list_tools().at("tools");
+    check(tools.at(0)["description"] == CheckedTool::description, "autonomous description published");
+    check(tools.at(0)["outputSchema"]["properties"]["value"]["type"] == "integer",
+          "schema describes only expected success");
+    check(tools.at(1)["outputSchema"]["additionalProperties"] == false, "void success has empty object schema");
+    check(!tools.at(3).contains("outputSchema"), "custom tool result has no manufactured output schema");
+
+    mcp::Session session;
+    ready(server, session);
+    const auto invoke = [&](std::string_view name, mcp::Json arguments = mcp::Json::object()) {
+        return *server.dispatch(session, request("tools/call", {{"name", name}, {"arguments", std::move(arguments)}}));
+    };
+    check(invoke("checked", {{"value", 4}})["result"]["structuredContent"]["value"] == 4, "expected value encoded");
+    const auto failure = invoke("checked", {{"value", -1}});
+    check(failure.contains("result") && failure["result"]["isError"] == true
+          && failure["result"]["content"][0]["text"] == "Use a nonnegative value"
+          && !failure["result"].contains("structuredContent"), "domain error is an MCP tool result");
+    check(invoke("checked", {{"value", 17}})["result"]["content"][0]["text"] == "Tool execution failed",
+          "unexpected exception is sanitized");
+    check(invoke("empty")["result"]["structuredContent"] == mcp::Json::object(), "expected void success");
+    check(invoke("empty")["result"]["content"][0]["text"] == "Already completed", "expected void error");
+    check(invoke("private")["result"]["content"][0]["text"] == "Tool execution failed", "unknown error is sanitized");
+    check(invoke("raw")["result"]["content"][0]["text"] == "plain text", "expected ToolResult is passed through");
+}
+
+#endif
+
+void test_standalone_tool() {
+    mcp::Server server{"standalone", "1"};
+    server.add_tool(StandaloneCounter{});
+    mcp::ToolGroup group;
+    group.add(mcp::make_tool(StandaloneCounter{}));
+    bool rejected = false;
+    try { server.add_tools(std::move(group)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "autonomous tools share duplicate validation");
+
+    mcp::Session session;
+    ready(server, session);
+    const auto invoke = [&] {
+        return *server.dispatch(session, request("tools/call", {{"name", "standalone"}}));
+    };
+    check(invoke()["result"]["structuredContent"]["value"] == 1
+          && invoke()["result"]["structuredContent"]["value"] == 2, "autonomous callback owns move-only state");
+}
+
 }
 
 int main() {
     try {
         test_inferred_tools();
         test_tool_groups();
+        test_standalone_tool();
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+        test_expected_tools();
+#endif
         mcp::Server server{"test", "1"};
         int called = 0;
         server.add_tool("small", "bounded integer", mcp::arguments(mcp::arg<std::uint8_t>("n").maximum(240)),
