@@ -158,6 +158,23 @@ including scalars, and grows its buffer as it receives events. These
 measurements support keeping the existing DOM backend for protocol traffic.
 The tape reader remains an experiment compiled only with the benchmarks.
 
+A second experiment moves strings into a separate vector. Each event then
+stores only a scalar or an index, and vector growth copies smaller records.
+The same GCC 14 fixtures were timed in three alternating pairs of runs
+with ten samples per row. The table reports the median of the run p50s.
+
+| Workload | DOM p50 (µs) | Original tape p50 (µs) | Compact tape p50 (µs) | Tape requested bytes, original → compact |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 0.39 | 0.40 | 0.39 | 663 → 527 |
+| Small | 1.79 | 1.74 | 1.61 | 2,977 → 2,713 |
+| Medium | 32.29 | 30.86 | 26.17 | 74,215 → 57,823 |
+| Large | 527.36 | 661.81 | 397.98 | 1,177,255 → 915,103 |
+
+The compact tape improved large-payload decode p50 by about 25% compared
+with the DOM run. It still requested 2.3 times the DOM's cumulative bytes
+for that payload. These measurements cover typed payload decoding. They
+leave envelope dispatch and arbitrary JSON values on the existing path.
+
 ## Initial measurement
 
 Native Lab, AMD Ryzen 9 5900X (24 logical CPUs visible), x86-64 Linux

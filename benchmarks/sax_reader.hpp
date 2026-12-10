@@ -21,7 +21,8 @@ namespace benchmark_sax {
 
 struct Object {};
 struct Array {};
-using Value = std::variant<std::nullptr_t, bool, std::int64_t, std::uint64_t, double, std::string, Object, Array>;
+struct StringIndex { std::size_t value; };
+using Value = std::variant<std::nullptr_t, bool, std::int64_t, std::uint64_t, double, StringIndex, Object, Array>;
 
 struct Token {
     Value value;
@@ -34,13 +35,14 @@ struct Token {
 class Tape {
 public:
     std::vector<Token> tokens;
+    std::vector<std::string> strings;
 
     bool null() { return value(nullptr); }
     bool boolean(bool b) { return value(b); }
     bool number_integer(std::int64_t n) { return value(n); }
     bool number_unsigned(std::uint64_t n) { return value(n); }
     bool number_float(double n, const std::string&) { return value(n); }
-    bool string(std::string& text) { return value(std::move(text)); }
+    bool string(std::string& text) { return value(store_string(std::move(text))); }
     bool binary(mcp::Json::binary_t&) { return false; }
     bool start_object(std::size_t) { return start(Object{}); }
     bool start_array(std::size_t) { return start(Array{}); }
@@ -51,7 +53,7 @@ public:
     bool key(std::string& text) {
         check_depth();
         if (!frames_.back().keys.insert(text).second) throw mcp::ParseError("Duplicate JSON object key");
-        append(std::move(text));
+        append(store_string(std::move(text)));
         return true;
     }
 
@@ -67,6 +69,11 @@ private:
 
     void append(Value item) {
         tokens.push_back({std::move(item), tokens.size() + 1});
+    }
+
+    StringIndex store_string(std::string&& text) {
+        strings.push_back(std::move(text));
+        return {strings.size() - 1};
     }
 
     bool value(Value item) {
@@ -93,8 +100,8 @@ private:
 
 class Reader {
 public:
-    Reader(const std::vector<Token>& tokens, std::size_t index, std::string path)
-        : tokens_(tokens), index_(index), cursor_(index + 1), path_(std::move(path)) {}
+    Reader(const Tape& tape, std::size_t index, std::string path)
+        : tape_(tape), index_(index), cursor_(index + 1), path_(std::move(path)) {}
 
     const std::string& path() const { return path_; }
     std::string property_path(std::string_view name) const { return mcp::detail::member_path(path_, name); }
@@ -102,7 +109,7 @@ public:
     bool try_read_null() const { return std::holds_alternative<std::nullptr_t>(current().value); }
 
     std::string read_string() const {
-        if (const auto* text = std::get_if<std::string>(&current().value)) return *text;
+        if (const auto* text = std::get_if<StringIndex>(&current().value)) return tape_.strings[text->value];
         throw error("expected string");
     }
 
@@ -126,10 +133,11 @@ public:
 
     std::optional<std::pair<std::string_view, Reader>> next_member() {
         if (cursor_ == current().next) return std::nullopt;
-        const std::string_view key = std::get<std::string>(tokens_[cursor_++].value);
+        const auto key_index = std::get<StringIndex>(tape_.tokens[cursor_++].value);
+        const std::string_view key = tape_.strings[key_index.value];
         const auto child = cursor_;
-        cursor_ = tokens_[child].next;
-        return std::pair{key, Reader(tokens_, child, property_path(key))};
+        cursor_ = tape_.tokens[child].next;
+        return std::pair{key, Reader(tape_, child, property_path(key))};
     }
 
     std::optional<std::size_t> begin_array() {
@@ -142,12 +150,12 @@ public:
     std::optional<Reader> next_element() {
         if (cursor_ == current().next) return std::nullopt;
         const auto child = cursor_;
-        cursor_ = tokens_[child].next;
-        return Reader(tokens_, child, path_ + "[" + std::to_string(element_++) + "]");
+        cursor_ = tape_.tokens[child].next;
+        return Reader(tape_, child, path_ + "[" + std::to_string(element_++) + "]");
     }
 
 private:
-    const Token& current() const { return tokens_[index_]; }
+    const Token& current() const { return tape_.tokens[index_]; }
 
     template<class T, class N>
     T checked_integer(N value) const {
@@ -156,7 +164,7 @@ private:
         return static_cast<T>(value);
     }
 
-    const std::vector<Token>& tokens_;
+    const Tape& tape_;
     std::size_t index_;
     std::size_t cursor_;
     std::string path_;
@@ -167,7 +175,7 @@ template<mcp::Decodable<Reader> T>
 T decode(std::string_view bytes) {
     Tape tape;
     if (!mcp::Json::sax_parse(bytes.begin(), bytes.end(), &tape)) throw mcp::ParseError("Invalid JSON message");
-    Reader reader(tape.tokens, 0, "$");
+    Reader reader(tape, 0, "$");
     return mcp::read_value<T>(reader);
 }
 
