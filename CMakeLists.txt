@@ -1,0 +1,155 @@
+cmake_minimum_required(VERSION 3.24)
+project(mcp_cpp VERSION 0.1.0 LANGUAGES CXX)
+
+include(GNUInstallDirs)
+
+set(_mcp_shared_default OFF)
+if(DEFINED BUILD_SHARED_LIBS)
+  set(_mcp_shared_default "${BUILD_SHARED_LIBS}")
+endif()
+option(MCP_BUILD_SHARED "Build the MCP libraries as shared libraries" ${_mcp_shared_default})
+option(MCP_ENABLE_MODULES "Build the C++23 module import mcp" OFF)
+option(MCP_ENABLE_HTTP "Build the cpp-httplib HTTP transport" OFF)
+option(MCP_BUILD_EXAMPLES "Build the prototype examples" ${PROJECT_IS_TOP_LEVEL})
+option(MCP_BUILD_TESTS "Build the prototype tests" ${PROJECT_IS_TOP_LEVEL})
+option(MCP_TEST_PYTHON_SDK "Run interoperability tests with the official Python MCP SDK and Hypothesis" OFF)
+option(MCP_INSTALL "Generate installation and package rules" ${PROJECT_IS_TOP_LEVEL})
+option(MCP_FETCH_DEPENDENCIES "Allow downloading pinned dependencies if discovery fails" ON)
+set(MCP_JSON_SOURCE_DIR "" CACHE PATH "Explicit existing nlohmann/json source or header directory")
+set(MCP_HTTPLIB_SOURCE_DIR "" CACHE PATH "Explicit existing cpp-httplib source or header directory")
+
+if(PROJECT_IS_TOP_LEVEL AND NOT DEFINED CMAKE_EXPORT_COMPILE_COMMANDS)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+endif()
+
+include(cmake/McpDependencies.cmake)
+mcp_resolve_json()
+find_package(Threads REQUIRED)
+if(MCP_ENABLE_HTTP)
+  mcp_resolve_httplib()
+endif()
+
+set(_mcp_library_type STATIC)
+if(MCP_BUILD_SHARED)
+  set(_mcp_library_type SHARED)
+endif()
+
+function(mcp_configure_library target component)
+  set_target_properties(${target} PROPERTIES
+    EXPORT_NAME ${component}
+    VERSION ${PROJECT_VERSION}
+    SOVERSION ${PROJECT_VERSION_MAJOR}
+    POSITION_INDEPENDENT_CODE ON)
+  target_compile_features(${target} PUBLIC cxx_std_23)
+  target_include_directories(${target} PUBLIC
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+  string(TOUPPER "${component}" component_upper)
+  target_compile_definitions(${target} PRIVATE "MCP_${component_upper}_BUILD")
+  if(MCP_BUILD_SHARED)
+    target_compile_definitions(${target} PUBLIC "MCP_${component_upper}_SHARED")
+    if(NOT DEFINED CMAKE_INSTALL_RPATH)
+      if(APPLE)
+        set_target_properties(${target} PROPERTIES INSTALL_RPATH "@loader_path")
+      elseif(UNIX)
+        set_target_properties(${target} PROPERTIES INSTALL_RPATH "$ORIGIN")
+      endif()
+    endif()
+  endif()
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /permissive-)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_library(mcp::${component} ALIAS ${target})
+endfunction()
+
+add_library(mcp_core ${_mcp_library_type} src/server.cpp)
+mcp_configure_library(mcp_core core)
+target_link_libraries(mcp_core PUBLIC
+  "$<BUILD_INTERFACE:nlohmann_json::nlohmann_json>"
+  "$<INSTALL_INTERFACE:mcp_cpp_deps::json>"
+  Threads::Threads)
+
+if(MCP_ENABLE_MODULES)
+  if(CMAKE_VERSION VERSION_LESS 3.28)
+    message(FATAL_ERROR "MCP_ENABLE_MODULES requires CMake 3.28 or newer")
+  endif()
+  target_sources(mcp_core PUBLIC
+    FILE_SET CXX_MODULES BASE_DIRS modules FILES modules/mcp.cppm)
+endif()
+
+add_library(mcp_stdio ${_mcp_library_type} src/stdio.cpp)
+mcp_configure_library(mcp_stdio stdio)
+target_link_libraries(mcp_stdio PUBLIC mcp_core)
+
+if(MCP_ENABLE_HTTP)
+  add_library(mcp_http ${_mcp_library_type} src/http.cpp)
+  mcp_configure_library(mcp_http http)
+  target_link_libraries(mcp_http PUBLIC mcp_core
+    "$<BUILD_INTERFACE:httplib::httplib>"
+    "$<INSTALL_INTERFACE:mcp_cpp_deps::httplib>"
+    Threads::Threads)
+  if(WIN32)
+    target_link_libraries(mcp_http PRIVATE ws2_32)
+  endif()
+endif()
+
+if(MCP_BUILD_EXAMPLES)
+  add_executable(mcp_typed_stdio examples/typed_stdio.cpp)
+  target_link_libraries(mcp_typed_stdio PRIVATE mcp::stdio)
+  add_executable(mcp_schema_demo examples/schema_demo.cpp)
+  target_link_libraries(mcp_schema_demo PRIVATE mcp::core)
+  if(MCP_ENABLE_HTTP)
+    add_executable(mcp_http_server examples/http_server.cpp)
+    target_link_libraries(mcp_http_server PRIVATE mcp::http)
+  endif()
+endif()
+
+if(MCP_BUILD_TESTS)
+  enable_testing()
+  add_executable(mcp_typing_tests tests/typing_tests.cpp)
+  target_link_libraries(mcp_typing_tests PRIVATE mcp::core)
+  add_test(NAME typing COMMAND mcp_typing_tests)
+  if(MCP_ENABLE_MODULES)
+    add_executable(mcp_module_tests tests/module_tests.cpp)
+    set_property(TARGET mcp_module_tests PROPERTY CXX_SCAN_FOR_MODULES ON)
+    target_link_libraries(mcp_module_tests PRIVATE mcp::core)
+    add_test(NAME module_import COMMAND mcp_module_tests)
+  endif()
+  add_executable(mcp_protocol_tests tests/protocol_tests.cpp)
+  target_link_libraries(mcp_protocol_tests PRIVATE mcp::stdio)
+  add_test(NAME protocol COMMAND mcp_protocol_tests)
+
+  if(MCP_TEST_PYTHON_SDK)
+    if(NOT MCP_BUILD_EXAMPLES)
+      message(FATAL_ERROR "MCP_TEST_PYTHON_SDK requires MCP_BUILD_EXAMPLES")
+    endif()
+    find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME python_sdk_stdio COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" stdio $<TARGET_FILE:mcp_typed_stdio>)
+    set_tests_properties(python_sdk_stdio PROPERTIES LABELS python_sdk TIMEOUT 180)
+    if(MCP_ENABLE_HTTP)
+      add_test(NAME python_sdk_http COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" http $<TARGET_FILE:mcp_http_server>)
+      set_tests_properties(python_sdk_http PROPERTIES LABELS python_sdk TIMEOUT 180)
+    endif()
+  endif()
+
+  if(MCP_BUILD_EXAMPLES)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME stdio_smoke COMMAND ${Python3_EXECUTABLE}
+        ${PROJECT_SOURCE_DIR}/tests/stdio_smoke.py $<TARGET_FILE:mcp_typed_stdio>)
+      if(MCP_ENABLE_HTTP)
+        add_test(NAME http_smoke COMMAND ${Python3_EXECUTABLE}
+          ${PROJECT_SOURCE_DIR}/tests/http_smoke.py $<TARGET_FILE:mcp_http_server>)
+        set_tests_properties(http_smoke PROPERTIES TIMEOUT 30)
+      endif()
+    endif()
+  endif()
+endif()
+
+if(MCP_INSTALL)
+  include(cmake/McpInstall.cmake)
+endif()

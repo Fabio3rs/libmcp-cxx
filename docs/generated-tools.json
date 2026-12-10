@@ -1,0 +1,172 @@
+{
+  "tools": [
+    {
+      "description": "Demonstrate an owned move-only callback",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "count_calls",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "value": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Echo one string (manual schema and validation)",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "name": "echo"
+    },
+    {
+      "description": "Search the small in-memory package catalog",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "default": false,
+            "description": "Use ASCII case-sensitive matching",
+            "type": "boolean"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Maximum matches; omitted or null means no limit"
+          },
+          "query": {
+            "description": "Text to search in the example catalog",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "description": "Number of returned matches",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "matches": {
+            "description": "Matching names",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "matches",
+          "count"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Add two signed 32-bit integers without overflowing the result",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          },
+          "b": {
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      },
+      "name": "sum",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "value": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Validate and return a percentage",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "value": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
+      "name": "validate_percent",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "value": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}

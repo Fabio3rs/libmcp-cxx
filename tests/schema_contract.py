@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Independent Draft 2020-12 check of schemas and actual wire results.
+
+Optional dev dependency: jsonschema. It is not needed to build/use the C++ SDK.
+"""
+import json
+import subprocess
+import sys
+from jsonschema import Draft202012Validator
+
+
+def main():
+    definitions = json.loads(subprocess.check_output([sys.argv[1]], text=True))["tools"]
+    tools = {tool["name"]: tool for tool in definitions}
+    for tool in definitions:
+        Draft202012Validator.check_schema(tool["inputSchema"])
+        if "outputSchema" in tool:
+            Draft202012Validator.check_schema(tool["outputSchema"])
+    cases = [
+        ("sum", {"a": 20, "b": 22}, True),
+        ("sum", {"a": 2.0, "b": 3}, True),
+        ("sum", {"a": 2147483647, "b": 2147483647}, True),
+        ("sum", {"a": True, "b": 1}, False),
+        ("sum", {"a": 1.5, "b": 1}, False),
+        ("sum", {"a": 2147483648, "b": 0}, False),
+        ("sum", {"a": "2", "b": 1}, False),
+        ("search", {"query": "c"}, True),
+        ("search", {"query": "", "limit": None}, True),
+        ("search", {"query": "", "limit": 0}, True),
+        ("search", {"query": "C", "case_sensitive": True, "limit": 1}, True),
+        ("search", {"query": "", "limit": -1}, False),
+        ("search", {"query": "", "case_sensitive": None}, False),
+        ("search", {"limit": 1}, False),
+        ("search", {"query": "", "unknown": 1}, False),
+        ("validate_percent", {"value": 100}, True),
+        ("validate_percent", {"value": 100.0}, True),
+        ("validate_percent", {"value": 101}, False),
+        ("validate_percent", {"value": -1}, False),
+        ("echo", {"message": "hi"}, True),
+        ("echo", {"message": 7}, False),
+        ("count_calls", {}, True),
+    ]
+    messages = [
+        {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "schema-contract", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    ]
+    for i, (name, args, valid) in enumerate(cases, start=1):
+        accepted_by_schema = Draft202012Validator(tools[name]["inputSchema"]).is_valid(args)
+        assert accepted_by_schema == valid, (name, args, "input schema disagrees")
+        messages.append({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                         "params": {"name": name, "arguments": args}})
+    proc = subprocess.run([sys.argv[2]], input="".join(json.dumps(m) + "\n" for m in messages),
+                          text=True, capture_output=True, check=True, timeout=15)
+    responses = {r["id"]: r for r in map(json.loads, proc.stdout.splitlines())}
+    assert len(responses) == len(cases) + 1
+    for i, (name, args, valid) in enumerate(cases, start=1):
+        result = responses[i]["result"]
+        assert bool(result.get("isError", False)) == (not valid), (name, args, result)
+        if valid and "outputSchema" in tools[name]:
+            Draft202012Validator(tools[name]["outputSchema"]).validate(result["structuredContent"])
+            assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+    print(f"schema contract: {len(tools)} schemas and {len(cases)} wire cases passed")
+
+
+if __name__ == "__main__":
+    main()

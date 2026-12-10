@@ -1,0 +1,140 @@
+# Desenho e decisões dos protótipos
+
+## Separação entre tipos, protocolo e transporte
+
+`reflection.hpp` descreve os campos; `codec.hpp` gera schemas e converte valores;
+`arguments.hpp` oferece argumentos nomeados. `server.hpp` liga os tipos dos
+callbacks ao registro heterogêneo. `server.cpp` cuida do despacho JSON-RPC e do
+ciclo de inicialização. Stdio e HTTP ficam em componentes próprios.
+
+O core pode ser usado sem abrir socket nem tocar em stdin. A aplicação também
+pode fornecer os streams ao transporte stdio. O adaptador HTTP recebe um servidor
+cpp-httplib já criado e registra suas rotas, permitindo que o host controle
+endereços, escuta, threads, TLS e outras rotas.
+
+## Relação com os projetos existentes
+
+Do GambiarraORM, os padrões úteis são listas de tipos, identificação de
+`value_type`/modelo nos descritores, visita tipada e testes de faixa antes de
+conversão numérica. Aqui a referência a um campo usa `T Classe::*`. Os objetos
+são structs C++ comuns, e os nomes dos campos são strings próprias dos
+descritores. Isso evita lifetime de metadados temporários.
+
+O `type_list` e a iteração de tipos foram reexpressos como utilitários pequenos.
+A API de acesso não leva junto dirty flags, conexão SQLite, armazenamento do
+ORM, offsets para recuperar o objeto pai, regras de persistência ou gerador de
+models. Os membros que a aplicação quer expor são registrados explicitamente.
+
+Do etl2md-mcp, a separação conceitual aproveitada é protocolo comum separado de
+tools de domínio e transporte por linhas. Este protótipo escreve um núcleo
+pequeno para experimentar a API. Não extrai nem migra o código de ETL; não foi
+alterado nenhum dos repositórios de origem. Uma migração futura manteria captura,
+símbolos, consultas e artefatos dentro do etl2md e substituiria apenas sua camada
+genérica pelo SDK validado.
+
+De cpprequests/cxx_execute, a ideia de distribuição aproveitada é a possibilidade
+de um mesmo consumidor receber as flags por CMake ou pkg-config. O catálogo do
+initcpp poderia futuramente apontar para esse projeto com um alvo bem definido.
+Não foram adicionadas entradas ao initcpp nem alterado o resolver do cxx_execute.
+
+## Política de conversão
+
+| C++ | Schema | Regra de leitura |
+| --- | --- | --- |
+| `bool` | boolean | Apenas boolean JSON |
+| Inteiro signed/unsigned | integer, minimum, maximum | Faixa verificada antes do cast |
+| `float`, `double`, `long double` | number e limites | Apenas número finito dentro do alcance do destino e do backend |
+| `std::string` | string | Texto com ownership; sem coerção de números |
+| `std::optional<T>` | anyOf T/null | `nullopt` para null; ausência é política do campo |
+| `std::vector<T>` | array/items | Conversão de cada elemento com caminho do índice |
+| Struct registrada | object/properties/required | Campos desconhecidos rejeitados; somente descritores expostos |
+| `codec<T>` especializado | Definido pela aplicação | Schema, decode e encode devem cumprir o mesmo contrato |
+
+JSON Schema considera `2.0` um inteiro matemático. O decoder acompanha isso:
+aceita números de ponto flutuante finitos sem parte fracionária, desde que estejam
+na faixa segura do destino. Para evitar casts indefinidos em 64 bits, usa
+intervalos com limite superior exclusivo em potência de dois. Isso evita o erro
+de converter `UINT64_MAX` para double e obter, por arredondamento, `2^64`.
+
+Tokens inteiros de JSON que cabem em int64/uint64 preservam sua precisão no
+backend nlohmann. Frações/exponentes são armazenados como double; a biblioteca
+não reconstrói dígitos perdidos nessa representação. Clientes baseados em
+JavaScript também podem perder precisão além de `2^53-1`. Para IDs que precisem
+transitar sem perda entre clientes, um tipo customizado representado como string
+é uma decisão apropriada a avaliar por domínio.
+
+Float→float pode arredondar. A conversão rejeita overflow e underflow que zere um
+valor não nulo, mas não implementa decimal de precisão arbitrária. O schema
+`number` expressa faixa; não expressa toda limitação de representação da máquina.
+
+## Ausência, nullable e defaults
+
+Uma propriedade é required por padrão, inclusive quando seu tipo é optional.
+Um optional define a aceitação de null. `omittable()` define a aceitação de
+ausência; nesse caso ausência/null colapsam em `nullopt`. Um default explícito é
+aplicado apenas à ausência. Null não ativa default.
+
+Na escrita, um optional omittable vazio normalmente não é emitido. Havendo um
+default, null é emitido para preservar a semântica num round trip. Um campo
+optional required vazio é emitido com null. Campos internos não descritos ficam
+fora do schema e da serialização.
+
+O decoder monta um objeto temporário inteiro antes de chamar o callback. Se o
+último campo falhar, a operação da aplicação ainda não começou. Isso não oferece
+rollback das alterações feitas pelo callback depois de invocado: essa política
+pertence ao domínio da tool.
+
+## Saída e erros
+
+Retornos de structs cujo schema é object passam diretamente para
+`structuredContent`. Escalares, vetores e outros schemas são envolvidos em
+`{"value": ...}`, de modo que outputSchema e structuredContent tenham o mesmo
+objeto raiz. Há também conteúdo de texto com o JSON serializado. Retorno void
+vira objeto vazio. Retorno `ToolResult` é o caminho manual e não infere
+outputSchema.
+
+`ValidationError` e `ToolError` carregam mensagens destinadas ao cliente e viram
+`isError:true`. Exceções inesperadas recebem mensagem genérica. Erros de envelope,
+método desconhecido ou nome de tool desconhecido são erros JSON-RPC. Uma chamada
+de tool sem id não executa o callback.
+
+O caminho raw não executa um validador universal do inputSchema declarado.
+Quem o usa precisa validar sua entrada e saída; o exemplo `echo` faz isso de
+forma explícita. O mesmo contrato vale para codecs customizados.
+
+## Concorrência e limites de operação
+
+As definições são imutáveis depois do primeiro dispatch. A busca usa um lock
+compartilhado e cada callback tem um mutex para proteger seu estado mutável. O
+mutex do registro é liberado antes da invocação. A aplicação não deve chamar
+dispatch recursivamente de dentro de callbacks; isso pode formar ciclos de locks.
+
+O transporte stdio processa uma chamada por vez e só volta a ler após seu fim.
+Por isso não implementa cancelamento de uma execução em andamento. Essa parte
+do etl2md, que mantém leitura/controle separados, deverá ser discutida na extração
+real. Callbacks distintos via HTTP podem executar simultaneamente; o protótipo
+não protege automaticamente estado de domínio compartilhado entre eles.
+
+As mensagens stdio e corpos HTTP têm limite padrão de 1 MiB e a análise JSON
+limita a profundidade em 64. Chaves repetidas são rejeitadas antes do despacho.
+Não há limite geral de tamanho de resposta nem timeout de callback. São lacunas
+concretas para a próxima etapa do SDK.
+
+No HTTP, o estado vive em memória e as sessões podem expirar. Não há continuidade
+de sessão após reinício. IDs podem ser fornecidos por um gerador do host; o
+padrão usa random_device e recusa implementações que declarem entropia zero.
+Isso não constitui um contrato criptográfico portátil. O exemplo é local,
+sem autenticação. Para uso remoto, autenticação, política de acesso, TLS e limites
+por cliente precisam de implementação e testes próprios.
+
+## Próximas decisões antes da extração definitiva
+
+1. Consolidar a API de descritores e de erros com um consumidor real do etl2md.
+2. Definir executor, cancelamento, contexto de chamada e limites de resposta.
+3. Escolher se JSON continua na API pública ou recebe uma fronteira própria de ABI.
+4. Acrescentar resources/prompts apenas quando houver consumidores e testes.
+5. Escolher o contrato de módulos e manifests junto ao cxx_execute, distribuindo
+   fontes de interface quando suportadas e sem presumir BMIs portáveis.
+6. Montar CI Linux/Windows/macOS e a matriz das opções de backend.
+7. Definir nome, licença e canais de publicação finais; a receita local e os
+   arquivos CMake/pc servem de ponto de partida verificável.

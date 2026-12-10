@@ -1,0 +1,40 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": {"major": 3, "minor": 24, "patch": 0},
+  "configurePresets": [
+    {
+      "name": "stdio",
+      "displayName": "C++23 stdio",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/stdio",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MCP_ENABLE_HTTP": false
+      }
+    },
+    {
+      "name": "http",
+      "inherits": "stdio",
+      "displayName": "C++23 stdio and HTTP",
+      "binaryDir": "${sourceDir}/build/http",
+      "cacheVariables": {"MCP_ENABLE_HTTP": true}
+    },
+    {
+      "name": "shared",
+      "inherits": "http",
+      "displayName": "Shared libraries with both transports",
+      "binaryDir": "${sourceDir}/build/shared",
+      "cacheVariables": {"MCP_BUILD_SHARED": true}
+    }
+  ],
+  "buildPresets": [
+    {"name": "stdio", "configurePreset": "stdio"},
+    {"name": "http", "configurePreset": "http"},
+    {"name": "shared", "configurePreset": "shared"}
+  ],
+  "testPresets": [
+    {"name": "stdio", "configurePreset": "stdio", "output": {"outputOnFailure": true}},
+    {"name": "http", "configurePreset": "http", "output": {"outputOnFailure": true}},
+    {"name": "shared", "configurePreset": "shared", "output": {"outputOnFailure": true}}
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "date": "2026-12-09",
+  "platform": "Linux x86_64",
+  "compiler": "GCC 14.2.0",
+  "cxx_standard": 23,
+  "dependencies": {
+    "nlohmann_json": "3.12.0",
+    "cpp_httplib": "0.20.1"
+  },
+  "results": {
+    "static_ctest": {
+      "passed": 4,
+      "total": 4
+    },
+    "shared_ctest": {
+      "passed": 4,
+      "total": 4
+    },
+    "typing_checks": 70,
+    "protocol_checks": 31,
+    "independent_schema_tools": 5,
+    "independent_schema_cases": 22,
+    "typed_ubsan": "passed",
+    "installed_static_relocation": "passed",
+    "installed_shared_relocation": "passed",
+    "pkg_config_consumer": "passed",
+    "parent_canonical_targets": "passed",
+    "missing_dependency_offline_diagnostic": "passed",
+    "conan_create_http": "passed",
+    "conan_test_package": "passed",
+    "cpack_source_and_binary": "passed"
+  },
+  "not_executed": [
+    "Windows",
+    "macOS",
+    "Clang/libc++",
+    "cxx_execute launcher",
+    "third-party MCP client",
+    "load tests",
+    "TLS/compression backend matrix"
+  ],
+  "commands": [
+    "python3 scripts/verify.py --http",
+    "python3 scripts/verify.py --http --shared",
+    "conan create . -s compiler.cppstd=23 -o '&:with_http=True' --build=missing"
+  ]
+}

@@ -1,0 +1,10 @@
+build/
+build-*/
+_stage*/
+CMakeUserPresets.json
+__pycache__/
+*.pyc
+*.zip
+*.tar.gz
+.venv/
+.venv*/

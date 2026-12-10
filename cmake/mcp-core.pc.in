@@ -1,0 +1,12 @@
+prefix=${pcfiledir}/@MCP_PC_PREFIX_RELATIVE@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: mcp-core
+Description: C++23 typed tools and MCP JSON-RPC prototype core
+Version: @PROJECT_VERSION@
+Requires: @MCP_PC_JSON_REQUIRES@
+Libs: -L${libdir} -lmcp_core
+Libs.private: @MCP_PC_THREAD_LIBS@
+Cflags: -I${includedir}@MCP_PC_VENDOR_CFLAGS@ @MCP_PC_CORE_DEFINES@

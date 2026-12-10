@@ -1,0 +1,274 @@
+# Empacotamento e consumo
+
+Este protótipo usa CMake 3.24 ou superior e C++23. O nome provisório do pacote é
+`mcp_cpp`, versão `0.1.0`; os nomes públicos dos alvos são `mcp::core`,
+`mcp::stdio` e, quando habilitado, `mcp::http`.
+
+## Compilar com CMake
+
+O CMake procura nlohmann/json 3.12.0 e cpp-httplib 0.20.1 no ambiente.
+Use `MCP_FETCH_DEPENDENCIES=OFF` para exigir dependências locais em um build
+sem rede. Para compilar ambos os transportes:
+
+```sh
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DMCP_ENABLE_HTTP=ON
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure
+```
+
+O gerador Ninja é opcional: omita `-G Ninja` para usar o gerador padrão do seu
+ambiente. Também há presets `stdio`, `http` e `shared` para Ninja:
+
+```sh
+cmake --preset http
+cmake --build --preset http
+ctest --preset http
+```
+
+`MCP_BUILD_SHARED=ON` gera bibliotecas compartilhadas. O valor padrão acompanha
+`BUILD_SHARED_LIBS` quando o projeto consumidor o definiu; o SDK não altera essa
+variável global. Os símbolos exportados usam macros separadas para cada
+componente. RPATH relativo é configurado nos sistemas Unix quando o consumidor
+não forneceu `CMAKE_INSTALL_RPATH`.
+
+## Ordem de descoberta das dependências
+
+A resolução de cada dependência segue esta ordem:
+
+1. Alvo canônico já criado pelo projeto pai:
+   `nlohmann_json::nlohmann_json` ou `httplib::httplib`.
+2. Diretório local explicitamente indicado por `MCP_JSON_SOURCE_DIR` ou
+   `MCP_HTTPLIB_SOURCE_DIR`. Um projeto com CMake é incluído por
+   `add_subdirectory`; um diretório de headers recebe um alvo importado.
+3. `find_package` com a configuração instalada, respeitando
+   `CMAKE_PREFIX_PATH` e os caminhos de descoberta do CMake.
+4. `pkg-config` com os módulos `nlohmann_json` e `cpp-httplib`.
+5. `FetchContent` com SHA-256 fixo para os headers e, quando a instalação
+   está habilitada, suas licenças. O fallback é habilitado por padrão e
+   controlado por `MCP_FETCH_DEPENDENCIES`.
+
+Se todas as alternativas permitidas falharem, o configure termina com uma
+mensagem explícita. O SDK usa os caminhos de descoberta do CMake e guarda
+os downloads na árvore de build.
+`PATH` localiza executáveis como CMake e pkg-config; a descoberta de bibliotecas
+usa os alvos e caminhos acima.
+
+As versões são fixadas em nlohmann/json **3.12.0** e cpp-httplib **0.20.1**.
+JSON aparece na API pública e o servidor HTTP é alocado pelo consumidor. Por
+isso, SDK e consumidor precisam usar versões compatíveis na fronteira binária;
+os headers do protótipo verificam explicitamente essas versões. As macros de
+configuração de cpp-httplib também precisam coincidir. Consumir os alvos CMake
+exportados propaga os includes e as definições do backend selecionado.
+
+### Submódulo ou subdiretório
+
+```cmake
+# No projeto consumidor:
+add_subdirectory(external/json EXCLUDE_FROM_ALL)
+add_subdirectory(external/cpp-httplib EXCLUDE_FROM_ALL)
+
+set(MCP_ENABLE_HTTP ON CACHE BOOL "" FORCE)
+set(MCP_FETCH_DEPENDENCIES OFF CACHE BOOL "" FORCE)
+add_subdirectory(external/mcp-cpp-prototypes EXCLUDE_FROM_ALL)
+
+target_link_libraries(meu_servidor PRIVATE mcp::http)
+```
+
+Alternativamente, forneça `MCP_JSON_SOURCE_DIR` e `MCP_HTTPLIB_SOURCE_DIR`.
+Os alvos preexistentes têm prioridade, evitando adicionar a mesma dependência
+duas vezes. Quando incluído por outro projeto, testes, exemplos e instalação do
+SDK ficam desabilitados por padrão. Todas essas opções podem ser habilitadas
+explicitamente pelo consumidor.
+
+Os exports instalados usam pequenos alvos internos de dependência para preservar
+essa separação mesmo quando os alvos do projeto pai são alvos locais, e não
+importados. Esses alvos internos não fazem parte da API pública do SDK.
+
+## Instalar e consumir com CMake
+
+```sh
+cmake --install build --prefix "$PWD/_stage"
+
+cmake -S examples/consumer -B build-consumer -G Ninja \
+  -DCMAKE_PREFIX_PATH="$PWD/_stage" \
+  -DCONSUMER_WITH_HTTP=ON
+cmake --build build-consumer --parallel 2
+./build-consumer/mcp_consumer
+```
+
+No projeto que usa a instalação:
+
+```cmake
+find_package(mcp_cpp 0.1 CONFIG REQUIRED COMPONENTS stdio)
+target_link_libraries(meu_servidor PRIVATE mcp::stdio)
+```
+
+Use `COMPONENTS http` para importar o adaptador HTTP, ou `COMPONENTS stdio http`
+para os dois. `core` é sempre importado como dependência dos transportes. Uma
+chamada sem componentes importa apenas `mcp::core`. Os exports separados evitam
+exigir cpp-httplib de um consumidor que pediu somente stdio. Solicitar `http`
+de uma instalação construída sem esse componente produz erro de configuração.
+
+O pacote de desenvolvimento instala os headers, bibliotecas, configurações
+CMake e arquivos `.pc`. Exemplos são executáveis de demonstração construídos na
+árvore de build. Quando a compilação usou os headers incluídos no arquivo de
+fontes, esses headers são instalados sob `include/mcp_cpp/vendor`, com includes
+propagados pelos alvos. Quando usou pacotes externos, a configuração instalada
+localiza esses pacotes externos.
+
+Os arquivos instalados foram preparados para permitir mover o prefixo. A versão
+`0.1` tem API e ABI experimentais; a configuração aceita compatibilidade dentro
+da mesma versão menor. Estabilidade binária de versões futuras ainda não é um
+compromisso deste protótipo.
+
+## pkg-config e cxx_execute
+
+Há três módulos independentes: `mcp-core`, `mcp-stdio` e `mcp-http`.
+
+```sh
+export PKG_CONFIG_PATH="$PWD/_stage/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+pkg-config --cflags --libs --static mcp-stdio
+
+c++ -std=c++23 examples/consumer/main.cpp -o consumer \
+  $(pkg-config --cflags --libs --static mcp-stdio)
+./consumer
+```
+
+`lib` pode variar conforme `CMAKE_INSTALL_LIBDIR`, por exemplo em instalações
+multiarch. `Requires` preserva as dependências públicas; `Libs.private` inclui os
+flags de sistema necessários ao link estático. As definições de importação das
+bibliotecas compartilhadas também aparecem nos `Cflags`.
+
+Para a integração existente do cxx_execute com pkg-config:
+
+```sh
+cxx_execute --static --package=mcp-stdio examples/consumer/main.cpp
+```
+
+O consumo por pkg-config foi compilado e executado com o compilador diretamente.
+O comando acima documenta a integração esperada; cxx_execute não foi executado
+neste ambiente. O protótipo ainda não publica interfaces `.cppm`, manifests de
+módulos ou BMIs.
+
+## Conan 2
+
+A receita contém componentes `core`, `stdio` e `http`, as opções `shared`,
+`fPIC` e `with_http`, e um `test_package` que usa a instalação resultante.
+Conan usa os pacotes de dependências do seu próprio grafo; o build dessa receita
+desabilita headers incluídos no arquivo de fontes e o fallback FetchContent.
+
+```sh
+conan profile detect  # apenas se ainda não houver um perfil apropriado
+conan create . -s compiler.cppstd=23 -o '&:with_http=True' --build=missing
+```
+
+O suporte de HTTP é opcional:
+
+```sh
+conan create . -s compiler.cppstd=23 -o '&:with_http=False' --build=missing
+```
+
+Uma aplicação consumidora pode usar `CMakeDeps` e `CMakeToolchain` e continuar
+usando `find_package(mcp_cpp CONFIG REQUIRED COMPONENTS stdio)` e `mcp::stdio`.
+Os nomes de alvos correspondem aos da instalação CMake direta.
+
+A receita com HTTP habilitado foi criada e testada com Conan 2, GCC 14.2,
+nlohmann_json/3.12.0 e cpp-httplib/0.20.1 reais do ConanCenter. O consumidor
+executou um ping via stdio e também construiu o adaptador HTTP, montando-o em um
+`httplib::Server`. Os recursos opcionais de OpenSSL, zlib, Brotli e Zstandard
+permaneceram nos defaults desabilitados das dependências. Não houve publicação
+de pacote nem criação de entrada no ConanCenter.
+
+## CPack e verificação
+
+Para gerar arquivos binários a partir do build instalado:
+
+```sh
+cpack --config build/CPackConfig.cmake -G TGZ
+cpack --config build/CPackConfig.cmake -G ZIP
+```
+
+O CPack também recebe configuração de pacote de fontes. Builds, prefixos de
+staging, arquivos compactados, presets locais gerados e caches Python são
+excluídos dessa configuração.
+
+A validação de empacotamento incluiu:
+
+- Configuração e compilação das três bibliotecas estáticas.
+- Instalação em um prefixo e movimentação física para outro diretório.
+- Compilação e execução de um consumidor externo usando a instalação movida.
+- Compilação e execução de consumidor por `pkg-config --static`.
+- Reuso de alvos canônicos de um projeto pai, incluindo alvos locais, com
+  geração de exports habilitada.
+- Falha explícita de configure quando a dependência está ausente e todos os
+  fallbacks estão desabilitados.
+- Criação de pacote Conan e execução do `test_package` com dependências reais.
+
+Os resultados adicionais de build e protocolo estão em `VALIDATION.md`.
+
+## Publicação futura
+
+Nome definitivo, licença do código próprio, política de versões e repositório de
+publicação ainda precisam ser definidos para o projeto autônomo. As licenças
+MIT das dependências incluídas foram preservadas. O protótipo não escolhe a
+licença do novo projeto em seu nome.
+
+Receitas vcpkg, pacotes DEB/RPM, interfaces de módulos C++20, manifests para
+cxx_execute e publicação automatizada em registries ficam fora deste arquivo.
+A estrutura atual fornece os componentes e os pontos de instalação necessários
+para experimentar essas próximas etapas sem acoplar o protocolo ao transporte.
+
+## Interoperabilidade com o SDK Python
+
+Python, o SDK oficial e o Hypothesis são dependências de desenvolvimento
+para os testes de interoperabilidade. O build e o consumo das bibliotecas
+C++ funcionam sem Python.
+
+Com o SDK oficial e o Hypothesis já instalados no `.venv` nas versões de
+`tests/requirements-sdk.txt`, execute a matriz de stdio e HTTP assim. O
+arquivo registra as versões diretas e transitivas usadas pelo CI em Linux
+com Python 3.12.
+
+```sh
+cmake --preset http -DMCP_TEST_PYTHON_SDK=ON -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
+cmake --build --preset http
+ctest --preset http -L python_sdk
+```
+
+O CI também roda a verificação de instalação relocada via CMake e
+pkg-config, gera arquivos CPack e valida a receita Conan 2 com e sem HTTP.
+O preset `stdio` exercita somente stdio. Os testes negociam MCP 2025-11-25,
+consultam os schemas publicados, validam presença e limites e usam Hypothesis
+para gerar chamadas com valores fora do contrato e strings Unicode.
+
+## Módulo C++ `mcp`
+
+Configure a biblioteca com `-DMCP_ENABLE_MODULES=ON` para disponibilizar
+`import mcp;`. A opção requer CMake 3.28 ou mais recente, um gerador com
+suporte a módulos (por exemplo, Ninja) e um compilador C++23 com
+escaneamento de dependências de módulos. A instalação inclui a interface
+do módulo para o CMake compilar no ambiente do consumidor.
+
+```cmake
+cmake_minimum_required(VERSION 3.28)
+project(example LANGUAGES CXX)
+
+find_package(mcp_cpp CONFIG REQUIRED)
+add_executable(example main.cpp)
+target_link_libraries(example PRIVATE mcp::core)
+```
+
+```cpp
+import mcp;
+
+int main() {
+    mcp::Server server{"example", "1.0.0"};
+}
+```
+
+O módulo expõe a API do servidor e as APIs de codecs, reflexão e argumentos.
+Os adaptadores stdio e HTTP são acessados pelos seus headers. Em projetos
+que definem uma versão mínima do CMake anterior a 3.28, habilite
+`CXX_SCAN_FOR_MODULES` nos targets que contêm `import mcp;`.

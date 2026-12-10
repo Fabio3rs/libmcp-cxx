@@ -1,0 +1,50 @@
+#pragma once
+
+#include <mcp/api.hpp>
+#include <mcp/server.hpp>
+#include <httplib.h>
+
+#include <chrono>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace mcp {
+
+// The host allocates httplib::Server and passes it across the library boundary.
+// Use this exact header version AND the same cpp-httplib feature/configuration
+// macros in both builds. Linking the exported mcp::http target propagates the
+// selected dependency's include paths and interface compile definitions.
+static_assert(std::string_view(CPPHTTPLIB_VERSION) == "0.20.1",
+              "mcp::http prototype requires cpp-httplib 0.20.1 in SDK and host");
+
+struct HttpOptions {
+    // An absent Origin is permitted; a present Origin requires an exact match.
+    std::vector<std::string> allowed_origins;
+    std::size_t max_sessions = 128;
+    std::size_t max_body_bytes = 1024 * 1024;
+    std::chrono::seconds session_ttl{1800};
+    // Optional host-provided CSPRNG. IDs must be unique, unguessable visible ASCII.
+    // The prototype default uses std::random_device and rejects entropy()==0.
+    std::function<std::string()> session_id_generator;
+};
+
+// Stateful JSON-response subset of MCP Streamable HTTP (2025-11-25).
+// No SSE, OAuth, TLS, reverse-proxy trust, or remote deployment policy is supplied.
+// Register tools before mounting. Each installed handler retains shared ownership
+// of the RPC server and transport state, so destroying this handle is safe.
+class MCP_HTTP_API HttpTransport {
+public:
+    explicit HttpTransport(std::shared_ptr<const Server> server,
+                           HttpOptions options = {});
+    void mount(httplib::Server& http, const std::string& path = "/mcp") const;
+
+private:
+    struct State;
+    std::shared_ptr<State> state_;
+};
+
+} // namespace mcp

@@ -1,0 +1,227 @@
+#include <mcp/arguments.hpp>
+
+#include <cstdint>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+int checks = 0;
+
+void check(bool condition, const std::string& message) {
+    ++checks;
+    if (!condition) throw std::runtime_error(message);
+}
+
+template<class Exception = mcp::ValidationError, class Fn>
+void rejects(Fn&& fn, std::string_view expected = {}) {
+    ++checks;
+    try {
+        fn();
+    } catch (const Exception& error) {
+        if (!expected.empty() && std::string_view(error.what()).find(expected) == std::string_view::npos) {
+            throw std::runtime_error(std::string("unexpected error: ") + error.what());
+        }
+        return;
+    }
+    throw std::runtime_error("expected rejection");
+}
+
+struct HiddenValue { std::unique_ptr<int> secret = std::make_unique<int>(73); };
+
+struct Address {
+    std::string city;
+};
+
+struct Search {
+    std::string query;
+    std::optional<int> limit;
+    bool case_sensitive = true;
+    std::optional<std::string> tag;
+    Address address;
+    HiddenValue internal;
+};
+
+struct NullDefault {
+    std::optional<int> value = 9;
+};
+
+struct OptionalDefault {
+    std::optional<int> value;
+};
+
+struct Port { std::uint16_t value; };
+
+struct Recursive {
+    std::vector<Recursive> children;
+};
+
+} // namespace
+
+template<>
+struct mcp::reflect<Address> {
+    inline static const auto fields = std::tuple{mcp::field<&Address::city>("city")};
+};
+
+template<>
+struct mcp::reflect<Search> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&Search::query>("query", "Search text"),
+        mcp::field<&Search::limit>("limit"),
+        mcp::field<&Search::case_sensitive>("case_sensitive").default_value(false),
+        mcp::field<&Search::tag>("tag").omittable(),
+        mcp::field<&Search::address>("address")};
+};
+
+template<>
+struct mcp::reflect<NullDefault> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&NullDefault::value>("value").default_value(std::nullopt)};
+};
+
+template<>
+struct mcp::reflect<OptionalDefault> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&OptionalDefault::value>("value").default_value(7).omittable()};
+};
+
+template<>
+struct mcp::reflect<Recursive> {
+    inline static const auto fields = std::tuple{mcp::field<&Recursive::children>("children")};
+};
+
+template<>
+struct mcp::codec<Port> {
+    static mcp::Json schema() {
+        return {{"type", "integer"}, {"minimum", 1}, {"maximum", 65535}};
+    }
+    static Port decode(const mcp::Json& value, std::string path) {
+        const auto number = mcp::decode<std::uint16_t>(value, path);
+        if (number == 0) throw mcp::ValidationError(std::move(path), "port must be nonzero");
+        return {number};
+    }
+    static mcp::Json encode(Port value) {
+        if (value.value == 0) throw mcp::ValidationError("$", "port must be nonzero");
+        return mcp::encode(value.value);
+    }
+};
+
+int main() {
+    try {
+        using mcp::Json;
+        check(mcp::decode<std::uint8_t>(Json(255)) == 255, "uint8 upper boundary");
+        rejects([] { (void)mcp::decode<std::uint8_t>(Json(256)); }, "out of range");
+        rejects([] { (void)mcp::decode<unsigned>(Json(-1)); });
+        check(mcp::decode<std::int8_t>(Json(-128)) == -128, "int8 lower boundary");
+        rejects([] { (void)mcp::decode<std::int8_t>(Json(-129)); });
+        rejects([] { (void)mcp::decode<std::int64_t>(Json(std::numeric_limits<std::uint64_t>::max())); });
+        check(mcp::decode<std::uint64_t>(Json(std::numeric_limits<std::uint64_t>::max()))
+              == std::numeric_limits<std::uint64_t>::max(), "uint64 exact upper bound");
+        check(mcp::decode<char>(Json(42)) == 42, "character integer range helper");
+        rejects([] { (void)mcp::decode<int>(Json(1.5)); });
+        check(mcp::decode<int>(Json(2.0)) == 2, "mathematical integer float accepted");
+        check(mcp::decode<unsigned>(Json(-0.0)) == 0, "negative floating zero is an integer zero");
+        rejects([] { (void)mcp::decode<int>(Json(std::numeric_limits<double>::infinity())); });
+        rejects([] { (void)mcp::decode<int>(Json(std::numeric_limits<double>::quiet_NaN())); });
+        const auto signed_upper = std::ldexp(1.0, 63);
+        const auto unsigned_upper = std::ldexp(1.0, 64);
+        check(mcp::decode<std::int64_t>(Json(-signed_upper)) == std::numeric_limits<std::int64_t>::min(),
+              "exact signed floating lower boundary");
+        rejects([&] { (void)mcp::decode<std::int64_t>(Json(signed_upper)); }, "out of range");
+        rejects([&] { (void)mcp::decode<std::int64_t>(Json(std::nextafter(-signed_upper, -std::numeric_limits<double>::infinity()))); });
+        check(mcp::decode<std::int64_t>(Json(std::nextafter(signed_upper, 0.0))) == INT64_C(9223372036854774784),
+              "last representable double below signed upper bound");
+        rejects([&] { (void)mcp::decode<std::uint64_t>(Json(unsigned_upper)); }, "out of range");
+        rejects([] { (void)mcp::decode<std::uint64_t>(Json(-1.0)); });
+        check(mcp::decode<std::uint64_t>(Json(std::nextafter(unsigned_upper, 0.0))) == UINT64_C(18446744073709549568),
+              "last representable double below unsigned upper bound");
+        rejects([] { (void)mcp::decode<std::int64_t>(Json(static_cast<double>(std::numeric_limits<std::int64_t>::max()))); });
+        rejects([] { (void)mcp::decode<std::uint64_t>(Json(static_cast<double>(std::numeric_limits<std::uint64_t>::max()))); });
+        rejects([] { (void)mcp::decode<int>(Json("2")); });
+        rejects([] { (void)mcp::decode<int>(Json(true)); });
+        rejects([] { (void)mcp::decode<bool>(Json(1)); });
+        check(mcp::decode<bool>(Json(false)) == false, "boolean remains boolean");
+        rejects([] { (void)mcp::decode<float>(Json(1e100)); });
+        rejects([] { (void)mcp::decode<float>(Json(1e-100)); }, "underflows");
+        rejects([] { (void)mcp::decode<double>(Json(std::numeric_limits<double>::infinity())); });
+        rejects([] { (void)mcp::encode(std::numeric_limits<double>::quiet_NaN()); });
+        check(mcp::decode<double>(Json(2)) == 2.0, "integer JSON accepted as number");
+        check(mcp::schema<std::uint8_t>()["maximum"] == 255, "integer bounds in schema");
+
+        const auto schema = mcp::schema<Search>();
+        check(schema["required"] == Json::array({"query", "limit", "address"}), "required vs nullable vs default");
+        check(schema["properties"]["case_sensitive"]["default"] == false, "default in schema");
+        check(schema["additionalProperties"] == false, "closed object schema");
+        check(!schema["properties"].contains("internal"), "undescribed field has no codec or schema");
+        check(schema["properties"]["limit"]["anyOf"][1]["type"] == "null", "nullable schema");
+
+        Json input = {{"query", "hello"}, {"limit", nullptr}, {"address", {{"city", "Aparecida"}}}};
+        auto decoded = mcp::decode<Search>(input);
+        check(decoded.query == "hello" && !decoded.limit && !decoded.case_sensitive && !decoded.tag,
+              "typed decoding and defaults");
+        check(*decoded.internal.secret == 73, "undescribed C++ field retains its initializer");
+        auto output = mcp::encode(decoded);
+        check(output.contains("limit") && output["limit"].is_null(), "required optional emits null");
+        check(!output.contains("tag") && !output.contains("internal"), "omittable null and hidden type are omitted");
+        rejects([&] { auto copy = input; copy.erase("limit"); (void)mcp::decode<Search>(copy); }, "limit");
+        rejects([&] { auto copy = input; copy["case_sensitive"] = nullptr; (void)mcp::decode<Search>(copy); });
+        rejects([&] { auto copy = input; copy["internal"] = "secret"; (void)mcp::decode<Search>(copy); }, "unknown property");
+        rejects([&] { auto copy = input; copy["address"]["city"] = 8; (void)mcp::decode<Search>(copy); }, "$[\"address\"][\"city\"]");
+        input["tag"] = nullptr;
+        check(!mcp::decode<Search>(input).tag, "explicit null and missing collapse for omittable optional");
+        input["tag"] = "local";
+        check(mcp::decode<Search>(input).tag == "local", "present optional decoded");
+        check(mcp::decode<NullDefault>(Json::object()).value == std::nullopt, "explicit null default is engaged metadata");
+        check(mcp::schema<NullDefault>()["properties"]["value"]["default"].is_null(), "null default generated");
+        check(mcp::decode<OptionalDefault>(Json::object()).value == 7, "optional nonnull default applied");
+        check(mcp::encode(OptionalDefault{})["value"].is_null(), "explicit null survives an omittable field with nonnull default");
+
+        const auto named = mcp::arguments(mcp::arg<int>("a"), mcp::arg<int>("b").default_value(10));
+        static_assert(std::same_as<decltype(named)::tuple_type, std::tuple<int, int>>);
+        const auto args = named.decode(Json{{"a", 4}});
+        check(std::apply([](int a, int b) { return a + b; }, args) == 14, "named typed invocation");
+        check(named.schema()["required"] == Json::array({"a"}), "named argument schema");
+        rejects([&] { (void)named.decode(Json{{"a", 1}, {"extra", 3}}); });
+        rejects([&] { (void)named.decode(Json{{"a", "1"}}); });
+        auto dynamically_named = mcp::arguments(mcp::arg<int>(std::string("owned-name")));
+        check(std::get<0>(dynamically_named.decode(Json{{"owned-name", 3}})) == 3, "argument metadata owns names");
+        check(mcp::arguments().decode(Json::object()) == std::tuple{}, "zero-argument tool");
+        rejects([] { (void)mcp::arguments().decode(Json{{"unexpected", 1}}); });
+        rejects<std::logic_error>([] {
+            (void)mcp::arguments(mcp::arg<int>("a"), mcp::arg<int>("a")).schema();
+        }, "duplicate");
+
+        check(mcp::decode<Port>(Json(8080)).value == 8080, "custom codec decode");
+        check(mcp::encode(Port{8080}) == 8080, "custom codec encode");
+        rejects([] { (void)mcp::decode<Port>(Json(0)); });
+        rejects([] { (void)mcp::encode(Port{0}); });
+        rejects([] { (void)mcp::arguments(mcp::arg<Port>("port").default_value(Port{0})).schema(); });
+        rejects<std::logic_error>([] { (void)mcp::schema<Recursive>(); }, "$defs");
+        check(mcp::schema<int>()["type"] == "integer", "schema guard unwinds after recursion failure");
+
+        const std::vector<bool> booleans{true, false};
+        check(mcp::encode(booleans) == Json::array({true, false}), "vector<bool> serialization");
+        check(mcp::decode<std::vector<std::optional<int>>>(Json::array({1, nullptr, 3}))[1] == std::nullopt,
+              "nested containers");
+        rejects([] { (void)mcp::decode<std::vector<int>>(Json::array({1, "bad"})); }, "$[1]");
+
+        int visited = 0;
+        mcp::visit_fields(decoded, [token = std::make_unique<int>(1), &visited](const auto&, const auto&) {
+            visited += *token;
+        });
+        check(visited == 5, "typed visitor accepts move-only functor");
+
+        std::cout << "typing_tests: " << checks << " checks passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "typing_tests failed: " << error.what() << '\n';
+        return 1;
+    }
+}
