@@ -25,6 +25,17 @@ def verify_container_schemas(executable):
                     (["empty", None, 0], False), (["unknown", 1], False), (["right", True], False)],
         "untagged": [(1, True), ("example", True), (1.5, False), (True, False)],
         "untagged_overlap": [(1, False), (1.0, False), (1.5, True), (True, False)],
+        "recursive": [({"children": []}, True),
+                      ({"children": [{"children": [{"children": []}]}]}, True),
+                      ({"children": [{}]}, False)],
+        "mutual": [({"children": [{"parents": [{"children": []}]}]}, True),
+                   ({"children": [{"parents": [{"parents": []}]}]}, False)],
+        "forest": [({"primary": {"children": []}, "secondary": {"children": []}}, True),
+                   ({"primary": {"children": []}, "secondary": {"children": [{}]}}, False)],
+        "recursive_arguments": [({"root": {"children": [{"children": []}]}}, True),
+                                ({"root": {"children": [False]}}, False)],
+        "recursive_result": [({"value": [{"children": [{"children": []}]}]}, True),
+                             ({"value": [{"children": [{}]}]}, False)],
     }
     for name, values in cases.items():
         schema = schemas[name]

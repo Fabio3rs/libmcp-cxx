@@ -1,4 +1,5 @@
 #include <mcp/arguments.hpp>
+#include <mcp/server.hpp>
 
 #include "indexed_provider.hpp"
 
@@ -283,6 +284,21 @@ struct Recursive {
     std::vector<Recursive> children;
 };
 
+struct Forest {
+    Recursive primary;
+    Recursive secondary;
+};
+
+struct SchemaCollision {};
+
+struct RecursiveSecond;
+struct RecursiveFirst {
+    std::vector<RecursiveSecond> children;
+};
+struct RecursiveSecond {
+    std::vector<RecursiveFirst> parents;
+};
+
 } // namespace
 
 template<>
@@ -534,6 +550,32 @@ struct mcp::reflect<Recursive> {
 };
 
 template<>
+struct mcp::reflect<Forest> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&Forest::primary>("primary"), mcp::field<&Forest::secondary>("secondary"),
+    };
+};
+
+template<>
+struct mcp::reflect<RecursiveFirst> {
+    inline static const auto fields = std::tuple{mcp::field<&RecursiveFirst::children>("children")};
+};
+
+template<>
+struct mcp::reflect<RecursiveSecond> {
+    inline static const auto fields = std::tuple{mcp::field<&RecursiveSecond::parents>("parents")};
+};
+
+template<>
+struct mcp::codec<SchemaCollision> {
+    static mcp::Json schema() {
+        return {{"type", "object"}, {"properties", {{"node", mcp::schema<Recursive>()}}},
+                {"$defs", {{"mcp_type_0", {{"type", "string"}}}}}};
+    }
+};
+
+
+template<>
 struct mcp::codec<Port> {
     static mcp::Json schema() {
         return {{"type", "integer"}, {"minimum", 1}, {"maximum", 65535}};
@@ -607,6 +649,11 @@ int main(int argc, char** argv) {
                 {"variant", mcp::schema<Choice>()},
                 {"untagged", mcp::schema<UntaggedChoice>(mcp::SchemaDirection::Output)},
                 {"untagged_overlap", mcp::schema<OverlappingChoice>()},
+                {"recursive", mcp::schema<Recursive>()},
+                {"mutual", mcp::schema<RecursiveFirst>()},
+                {"forest", mcp::schema<Forest>()},
+                {"recursive_arguments", mcp::arguments(mcp::arg<Recursive>("root")).schema()},
+                {"recursive_result", *mcp::detail::result_contract<std::vector<Recursive>>().schema},
             }.dump() << '\n';
             return 0;
         }
@@ -984,7 +1031,30 @@ int main(int argc, char** argv) {
         rejects([] { (void)mcp::decode<Port>(Json(0)); });
         rejects([] { (void)mcp::encode(Port{0}); });
         rejects([] { (void)mcp::arguments(mcp::arg<Port>("port").default_value(Port{0})).schema(); });
-        rejects<std::logic_error>([] { (void)mcp::schema<Recursive>(); }, "$defs");
+        const auto recursive_schema = mcp::schema<Recursive>();
+        check(recursive_schema["type"] == "object"
+              && recursive_schema["properties"]["children"]["items"]["$ref"] == "#/$defs/mcp_type_0",
+              "recursive root is an object with a local reference");
+        check(recursive_schema["$defs"]["mcp_type_0"]["properties"]["children"]["items"]["$ref"]
+              == "#/$defs/mcp_type_0", "definition contains its self-reference");
+        const auto forest = mcp::schema<Forest>();
+        check(forest["$defs"].size() == 1 && forest["properties"]["secondary"]["$ref"] == "#/$defs/mcp_type_0",
+              "repeated recursive types share their definition");
+        check(mcp::schema<Recursive>() == recursive_schema, "schema names are deterministic per document");
+        const auto mutual = mcp::schema<RecursiveFirst>();
+        check(mutual["properties"]["children"]["items"]["properties"]["parents"]["items"]["$ref"]
+              == "#/$defs/mcp_type_0", "mutually recursive types link to the ancestor definition");
+        rejects<std::logic_error>([] { (void)mcp::schema<SchemaCollision>(); }, "duplicate schema definition");
+        check(mcp::schema<Recursive>() == recursive_schema, "failed generation restores the document context");
+        const Json tree = {{"children", Json::array({Json{{"children", Json::array()}}})}};
+        check(mcp::encode(mcp::decode<Recursive>(tree)) == tree, "recursive value round-trips");
+        mcp::Server tree_server{"recursive", "1"};
+        tree_server.add_tool("forest", "", mcp::arguments(mcp::arg<Recursive>("input")),
+                             [](Recursive input) { return std::vector<Recursive>{std::move(input)}; });
+        const auto advertised = tree_server.list_tools()["tools"][0];
+        check(advertised["inputSchema"].contains("$defs") && advertised["outputSchema"].contains("$defs")
+              && !advertised["outputSchema"]["properties"]["value"].contains("$defs"),
+              "tool schemas put recursive definitions at each document root");
         check(mcp::schema<int>()["type"] == "integer", "schema guard unwinds after recursion failure");
 
         const std::vector<bool> booleans{true, false};

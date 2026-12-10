@@ -38,41 +38,127 @@ namespace detail {
 template<class T>
 inline constexpr char schema_type_token = 0;
 
-inline thread_local std::vector<const void*> active_schema_types;
+struct SchemaFrame {
+    const void* type;
+    SchemaDirection direction;
+    std::optional<std::size_t> definition;
+};
+
+struct SchemaContext {
+    std::vector<SchemaFrame> active;
+    std::vector<SchemaFrame> defined;
+    Json definitions;
+    std::size_t next_id = 0;
+};
+
+inline thread_local SchemaContext* active_schema_context = nullptr;
 inline thread_local SchemaDirection active_schema_direction = SchemaDirection::Input;
 
-class schema_guard {
+class schema_direction_scope {
 public:
-    schema_guard(const void* token, SchemaDirection direction) : previous_(active_schema_direction) {
-        if (std::find(active_schema_types.begin(), active_schema_types.end(), token)
-            != active_schema_types.end()) {
-            throw std::logic_error("recursive types require $defs/$ref support; this prototype does not generate them");
-        }
-        active_schema_types.push_back(token);
-        active_schema_direction = direction;
-    }
-    ~schema_guard() {
-        active_schema_direction = previous_;
-        active_schema_types.pop_back();
-    }
-    schema_guard(const schema_guard&) = delete;
-    schema_guard& operator=(const schema_guard&) = delete;
+    explicit schema_direction_scope(SchemaDirection direction)
+        : previous_(std::exchange(active_schema_direction, direction)) {}
+    ~schema_direction_scope() { active_schema_direction = previous_; }
+    schema_direction_scope(const schema_direction_scope&) = delete;
+    schema_direction_scope& operator=(const schema_direction_scope&) = delete;
 
 private:
     SchemaDirection previous_;
 };
+
+class schema_document_scope {
+public:
+    explicit schema_document_scope(SchemaDirection direction)
+        : previous_(std::exchange(active_schema_context, &context)), direction_(direction) {}
+    ~schema_document_scope() { active_schema_context = previous_; }
+    schema_document_scope(const schema_document_scope&) = delete;
+    schema_document_scope& operator=(const schema_document_scope&) = delete;
+
+    SchemaContext context;
+
+private:
+    SchemaContext* previous_;
+    schema_direction_scope direction_;
+};
+
+template<class Generator>
+Json schema_document(SchemaDirection direction, Generator&& generate) {
+    schema_document_scope document(direction);
+    auto root = std::forward<Generator>(generate)();
+    auto& definitions = document.context.definitions;
+    if (definitions.empty()) return root;
+    if (!root.is_object()) throw std::logic_error("recursive schema requires an object document");
+    if (!root.contains("$defs")) root["$defs"] = Json::object();
+    auto& existing = root["$defs"];
+    if (!existing.is_object()) throw std::logic_error("schema $defs must be an object");
+    for (auto& [name, definition] : definitions.items()) {
+        if (existing.contains(name)) throw std::logic_error("duplicate schema definition: " + name);
+        existing[name] = std::move(definition);
+    }
+    return root;
+}
+
+class schema_frame_scope {
+public:
+    schema_frame_scope(SchemaContext& context, const void* type, SchemaDirection direction)
+        : context_(context) {
+        context_.active.push_back({type, direction, std::nullopt});
+    }
+    ~schema_frame_scope() { context_.active.pop_back(); }
+    schema_frame_scope(const schema_frame_scope&) = delete;
+    schema_frame_scope& operator=(const schema_frame_scope&) = delete;
+
+private:
+    SchemaContext& context_;
+};
+
+inline std::string schema_definition_name(std::size_t id) {
+    return "mcp_type_" + std::to_string(id);
+}
+
+template<class Generator>
+Json schema_node(const void* type, SchemaDirection direction, Generator&& generate) {
+    auto& context = *active_schema_context;
+    const auto matches = [&](const SchemaFrame& frame) {
+        return frame.type == type && frame.direction == direction;
+    };
+    if (const auto active = std::find_if(context.active.begin(), context.active.end(), matches);
+        active != context.active.end()) {
+        if (!active->definition) active->definition = context.next_id++;
+        return {{"$ref", "#/$defs/" + schema_definition_name(*active->definition)}};
+    }
+    if (const auto defined = std::find_if(context.defined.begin(), context.defined.end(), matches);
+        defined != context.defined.end()) {
+        return {{"$ref", "#/$defs/" + schema_definition_name(*defined->definition)}};
+    }
+    if (context.active.size() >= 128) throw std::logic_error("schema nesting limit exceeded");
+    schema_frame_scope frame_scope(context, type, direction);
+    schema_direction_scope direction_scope(direction);
+    auto node = std::forward<Generator>(generate)();
+    const auto& frame = context.active.back();
+    if (frame.definition) {
+        context.definitions[schema_definition_name(*frame.definition)] = node;
+        context.defined.push_back(frame);
+    }
+    return node;
+}
 
 } // namespace detail
 
 template<SchemaProvider T>
 [[nodiscard]] Json schema(SchemaDirection direction) {
     using U = std::remove_cvref_t<T>;
-    detail::schema_guard guard(&detail::schema_type_token<U>, direction);
-    if constexpr (requires { { codec<U>::schema(direction) } -> std::same_as<Json>; }) {
-        return codec<U>::schema(direction);
-    } else {
-        return codec<U>::schema();
-    }
+    const auto generate = [&] {
+        return detail::schema_node(&detail::schema_type_token<U>, direction, [&] {
+            if constexpr (requires { { codec<U>::schema(direction) } -> std::same_as<Json>; }) {
+                return codec<U>::schema(direction);
+            } else {
+                return codec<U>::schema();
+            }
+        });
+    };
+    if (detail::active_schema_context) return generate();
+    return detail::schema_document(direction, generate);
 }
 
 template<SchemaProvider T>
@@ -186,10 +272,22 @@ struct codec<untagged_variant<Ts...>> {
 
 private:
     inline static std::atomic_bool symmetric_{false};
+    inline static thread_local bool checking_output_ = false;
 
     static void validate_output_contract() {
         if (symmetric_.load(std::memory_order_relaxed)) return;
-        if (!((mcp::schema<Ts>(SchemaDirection::Input) == mcp::schema<Ts>(SchemaDirection::Output)) && ...)) {
+        if (checking_output_) throw std::logic_error("recursive untagged variant output is unsupported");
+        checking_output_ = true;
+        struct Reset {
+            ~Reset() { checking_output_ = false; }
+        } reset;
+        // Compare complete documents without adding comparison-only definitions
+        // to the surrounding tool schema.
+        const auto standalone = []<class T>(SchemaDirection direction) {
+            return detail::schema_document(direction, [&] { return mcp::schema<T>(direction); });
+        };
+        if (!((standalone.template operator()<Ts>(SchemaDirection::Input)
+               == standalone.template operator()<Ts>(SchemaDirection::Output)) && ...)) {
             throw std::logic_error("untagged variant output requires identical input and output schemas");
         }
         symmetric_.store(true, std::memory_order_relaxed);

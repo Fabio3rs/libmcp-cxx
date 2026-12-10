@@ -150,10 +150,15 @@ ResultContract result_contract() {
         return {Json{{"type", "object"}, {"properties", Json::object()},
                      {"additionalProperties", false}}, false};
     } else {
-        auto inner = mcp::schema<Value>(SchemaDirection::Output);
-        if (inner.contains("type") && inner["type"] == "object") return {std::move(inner), false};
-        return {Json{{"type", "object"}, {"properties", {{"value", std::move(inner)}}},
-                     {"required", Json::array({"value"})}, {"additionalProperties", false}}, true};
+        bool wrap = false;
+        auto output = schema_document(SchemaDirection::Output, [&] {
+            auto inner = mcp::schema<Value>(SchemaDirection::Output);
+            if (inner.contains("type") && inner["type"] == "object") return inner;
+            wrap = true;
+            return Json{{"type", "object"}, {"properties", {{"value", std::move(inner)}}},
+                        {"required", Json::array({"value"})}, {"additionalProperties", false}};
+        });
+        return {std::move(output), wrap};
     }
 }
 

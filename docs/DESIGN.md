@@ -182,6 +182,20 @@ schemas aninhados. Codecs customizados podem implementar
 `schema(SchemaDirection)` para declarar contratos diferentes; a
 assinatura `schema()` continua disponível para codecs existentes.
 
+Cada chamada pública a `mcp::schema<T>()` inicia um documento, a menos
+que já esteja sendo usada para gerar um subschema. Durante a geração,
+revisitar um tipo ativo na mesma direção produz um `$ref` local. Os
+schemas referenciados são publicados em `$defs` na raiz, com nomes
+determinísticos para aquela travessia. Um tipo recursivo reaproveita a
+mesma definição em outros campos do documento. As definições da entrada
+e da saída são independentes.
+
+O registro de tools monta o documento da saída incluindo o wrapper
+`{"value": ...}` antes de inserir `$defs`. Assim, referências locais
+continuam apontando para a raiz correta quando o resultado é uma
+sequência ou outro tipo cujo schema não tem objeto na raiz.
+[Referência de composição do JSON Schema](https://json-schema.org/understanding-json-schema/structuring)
+
 ## Readers e Writers de valores
 
 `mcp::read_value<T>(reader)` e `mcp::write_value(writer, value)` acionam
