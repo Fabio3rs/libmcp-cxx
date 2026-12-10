@@ -198,6 +198,24 @@ struct codec<std::optional<T>> {
     }
 };
 
+template<class T>
+struct codec<presence<T>> {
+    static Json schema() { return codec<std::optional<T>>::schema(); }
+
+    static presence<T> decode(const Json& value, std::string path) {
+        if (value.is_null()) return nullptr;
+        return presence<T>(std::in_place, mcp::decode<T>(value, std::move(path)));
+    }
+
+    static Json encode(const presence<T>& value) {
+        if (value.is_missing()) throw ValidationError("$", "absent value cannot be encoded as JSON");
+        if (value.is_null()) return nullptr;
+        auto encoded = mcp::encode(value.value());
+        if (encoded.is_null()) throw ValidationError("$", "present value cannot encode as null");
+        return encoded;
+    }
+};
+
 template<class T, class Allocator>
 struct codec<std::vector<T, Allocator>> {
     using vector_type = std::vector<T, Allocator>;
@@ -259,8 +277,8 @@ void apply_descriptor_schema(Json& schema, const Descriptor& descriptor) {
 template<class Descriptor, class Value>
 void validate_descriptor_value(const Descriptor& descriptor, const Value& value, const std::string& path) {
     if constexpr (BoundedDescriptor<Descriptor>) {
-        if constexpr (is_optional_v<Value>) {
-            if (value) validate_descriptor_value(descriptor, *value, path);
+        if constexpr (is_optional_v<Value> || is_presence_v<Value>) {
+            if (value.has_value()) validate_descriptor_value(descriptor, value.value(), path);
         } else {
             const auto& [lower, upper] = descriptor.constraints;
             if (!lower && !upper) return;
@@ -359,6 +377,9 @@ typename Descriptor::value_type read_member(const Json& object, const Descriptor
     if constexpr (is_optional_v<value_type>) {
         if (descriptor.allow_omission) return std::nullopt;
     }
+    if constexpr (is_presence_v<value_type>) {
+        if (descriptor.allow_omission) return {};
+    }
     throw ValidationError(field_path, "required property is missing");
 }
 
@@ -384,6 +405,14 @@ struct codec<T> {
             if constexpr (is_optional_v<value_type>) {
                 // An explicit null overrides a default, so preserve it.
                 if (descriptor.allow_omission && !member && !descriptor.default_value_storage) return;
+            }
+            if constexpr (detail::is_presence_v<value_type>) {
+                if (member.is_missing()) {
+                    if (descriptor.required()) {
+                        throw ValidationError(detail::member_path("$", descriptor.name), "required property is missing");
+                    }
+                    return;
+                }
             }
             if constexpr (detail::BoundedDescriptor<std::remove_cvref_t<decltype(descriptor)>>) {
                 if (descriptor.constraints.lower || descriptor.constraints.upper) {

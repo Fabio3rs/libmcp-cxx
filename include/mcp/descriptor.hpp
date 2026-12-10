@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mcp/presence.hpp>
+
 #include <concepts>
 #include <cstddef>
 #include <optional>
@@ -25,7 +27,15 @@ inline constexpr bool is_optional_v = optional_traits<std::remove_cvref_t<T>>::v
 namespace detail {
 
 template<class T>
-using constraint_value_t = typename optional_traits<std::remove_cvref_t<T>>::value_type;
+struct descriptor_value : optional_traits<T> {};
+
+template<class T>
+struct descriptor_value<presence<T>> {
+    using value_type = T;
+};
+
+template<class T>
+using constraint_value_t = typename descriptor_value<std::remove_cvref_t<T>>::value_type;
 
 template<class T>
 concept NumericConstraint = (std::integral<T> && !std::same_as<T, bool>) || std::floating_point<T>;
@@ -53,13 +63,13 @@ struct descriptor_metadata {
     std::string name;
     std::string description;
     std::optional<T> default_value_storage;
-    bool allow_omission = false;
+    bool allow_omission = is_presence_v<T>;
     [[no_unique_address]] descriptor_constraints<constraint_type> constraints;
 
     descriptor_metadata() = default;
 
     descriptor_metadata(std::string name, std::string description,
-                        std::optional<T> default_value = {}, bool allow_omission = false)
+                        std::optional<T> default_value = {}, bool allow_omission = is_presence_v<T>)
         : name(std::move(name)), description(std::move(description)),
           default_value_storage(std::move(default_value)), allow_omission(allow_omission) {}
 
@@ -74,9 +84,15 @@ struct descriptor_metadata {
     }
 
     // An optional value is nullable. Omission is a separate policy.
-    [[nodiscard]] Derived omittable() const requires is_optional_v<T> {
+    [[nodiscard]] Derived omittable() const requires (is_optional_v<T> || is_presence_v<T>) {
         auto copy = derived();
         copy.allow_omission = true;
+        return copy;
+    }
+
+    [[nodiscard]] Derived require_presence() const requires is_presence_v<T> {
+        auto copy = derived();
+        copy.allow_omission = false;
         return copy;
     }
 

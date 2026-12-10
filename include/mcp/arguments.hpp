@@ -19,7 +19,7 @@ struct argument_descriptor : detail::descriptor_metadata<T, argument_descriptor<
 template<class T>
 [[nodiscard]] auto arg(std::string_view name, std::string_view description = {}) {
     static_assert(!std::is_reference_v<T>, "argument descriptors own their decoded values; use a value type");
-    return argument_descriptor<T>{std::string(name), std::string(description), {}, false};
+    return argument_descriptor<T>{std::string(name), std::string(description)};
 }
 
 template<class... Descriptors>

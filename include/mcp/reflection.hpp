@@ -146,7 +146,7 @@ struct field_descriptor : detail::descriptor_metadata<
 
 template<auto Member>
 [[nodiscard]] auto field(std::string_view name, std::string_view description = {}) {
-    return field_descriptor<Member>{std::string(name), std::string(description), {}, false};
+    return field_descriptor<Member>{std::string(name), std::string(description)};
 }
 
 template<Reflected T, class Fn>

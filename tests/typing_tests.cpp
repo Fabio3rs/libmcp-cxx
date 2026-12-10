@@ -36,6 +36,12 @@ void rejects(Fn&& fn, std::string_view expected = {}) {
 
 struct HiddenValue { std::unique_ptr<int> secret = std::make_unique<int>(73); };
 
+struct Patch {
+    mcp::presence<std::string> label;
+    mcp::presence<int> limit;
+    mcp::presence<int> required;
+};
+
 struct Bounded {
     std::string text;
     std::optional<int> count;
@@ -88,6 +94,20 @@ struct mcp::reflect<Search> {
         mcp::field<&Search::tag>("tag").omittable(),
         mcp::field<&Search::address>("address")};
 };
+
+template<>
+struct mcp::reflect<Patch> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&Patch::label>("label").min_length(1),
+        mcp::field<&Patch::limit>("limit").minimum(1)
+            .default_value(mcp::presence<int>(std::in_place, 2)),
+        mcp::field<&Patch::required>("required").require_presence(),
+    };
+};
+
+static_assert(mcp::presence<int>{}.is_missing());
+static_assert(mcp::presence<int>{nullptr}.is_null());
+static_assert(mcp::presence<int>{std::in_place, 0}.has_value());
 
 template<>
 struct mcp::reflect<Bounded> {
@@ -170,6 +190,34 @@ struct mcp::codec<Port> {
 int main() {
     try {
         using mcp::Json;
+        const auto patch_schema = mcp::schema<Patch>();
+        check(patch_schema.at("required") == Json::array({"required"}), "only explicitly required presence is required");
+        check(patch_schema["properties"]["limit"]["default"] == 2, "presence default is published");
+        check(patch_schema["properties"]["label"]["minLength"] == 1, "presence retains value constraints");
+        const auto missing = mcp::decode<Patch>(Json{{"required", nullptr}});
+        check(missing.label.is_missing() && missing.limit.value() == 2 && missing.required.is_null(),
+              "missing, default and null remain distinct");
+        const auto first_wire = mcp::encode(missing);
+        check(!first_wire.contains("label") && first_wire["required"].is_null(), "missing is omitted, null is emitted");
+        const auto clear = mcp::decode<Patch>(Json{{"label", nullptr}, {"limit", nullptr}, {"required", 0}});
+        check(clear.label.is_null() && clear.limit.is_null() && clear.required.value() == 0,
+              "explicit null bypasses default and constraints");
+        check(mcp::encode(clear) == Json{{"label", nullptr}, {"limit", nullptr}, {"required", 0}},
+              "round-trip of nulls and concrete value");
+        const auto edit = mcp::decode<Patch>(Json{{"label", "é"}, {"required", 2}});
+        check(edit.label.value() == "é", "present value is accessible");
+        rejects([] { (void)mcp::decode<Patch>(Json::object()); }, "required property is missing");
+        rejects([] { (void)mcp::encode(Patch{}); }, "required property is missing");
+        rejects([] { (void)mcp::decode<Patch>(Json{{"label", ""}, {"required", 0}}); }, "minLength");
+        rejects([] { (void)mcp::encode(mcp::presence<int>{}); }, "absent value");
+        rejects([] {
+            (void)mcp::encode(mcp::presence<std::optional<int>>{std::in_place, std::nullopt});
+        }, "cannot encode as null");
+        const auto presence_args = mcp::arguments(mcp::arg<mcp::presence<int>>("value").minimum(1));
+        check(std::get<0>(presence_args.decode(Json::object())).is_missing(), "missing named argument");
+        check(std::get<0>(presence_args.decode(Json{{"value", nullptr}})).is_null(), "null named argument");
+        check(std::get<0>(presence_args.decode(Json{{"value", 7}})).value() == 7, "present named argument");
+        rejects([&] { (void)presence_args.decode(Json{{"value", 0}}); }, "minimum");
         const auto bounds = mcp::schema<Bounded>().at("properties");
         check(bounds.at("text").at("minLength") == 1 && bounds.at("text").at("maxLength") == 2,
               "text length bounds are published");

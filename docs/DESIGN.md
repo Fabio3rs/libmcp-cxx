@@ -109,7 +109,7 @@ valor não nulo, mas não implementa decimal de precisão arbitrária. O schema
 
 ## Ausência, nullable e defaults
 
-Uma propriedade é required por padrão, inclusive quando seu tipo é optional.
+Descritores comuns são required por padrão, inclusive para `std::optional<T>`.
 Um optional define a aceitação de null. `omittable()` define a aceitação de
 ausência; nesse caso ausência/null colapsam em `nullopt`. Um default explícito é
 aplicado apenas à ausência. Null não ativa default.
@@ -118,6 +118,20 @@ Na escrita, um optional omittable vazio normalmente não é emitido. Havendo um
 default, null é emitido para preservar a semântica num round trip. Um campo
 optional required vazio é emitido com null. Campos internos não descritos ficam
 fora do schema e da serialização.
+
+Use `mcp::presence<T>` quando ausência e null tiverem significados
+distintos. Campo ausente retorna `is_missing()`, null explícito retorna
+`is_null()` e um valor concreto retorna `has_value()`. Para construir
+esses estados em C++, use `presence<T>{}`, `presence<T>{nullptr}` e
+`presence<T>{std::in_place, value}`, respectivamente.
+
+Um campo ou argumento `presence<T>` aceita ausência por padrão. Use
+`.require_presence()` sem default para exigir a chave. Um default continua
+sendo aplicado somente quando a chave está ausente. Ao serializar um
+objeto, a biblioteca omite um campo ausente permitido e escreve null
+explicitamente. Fora de uma propriedade de objeto, um estado ausente
+gera erro de serialização. O conteúdo de um estado presente precisa
+serializar como um valor JSON diferente de null.
 
 O decoder monta um objeto temporário inteiro antes de chamar o callback. Se o
 último campo falhar, a operação da aplicação ainda não começou. Isso não oferece

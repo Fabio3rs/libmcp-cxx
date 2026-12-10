@@ -25,6 +25,7 @@ using ::mcp::type_list;
 using ::mcp::for_each_type;
 using ::mcp::type_list_contains;
 using ::mcp::type_list_contains_v;
+using ::mcp::presence;
 using ::mcp::optional_traits;
 using ::mcp::is_optional_v;
 using ::mcp::member_pointer_traits;

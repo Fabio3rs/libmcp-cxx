@@ -13,7 +13,7 @@ namespace demo {
 struct Percent { unsigned value{}; };
 struct SearchArgs {
     std::string query;
-    std::optional<std::uint16_t> limit;
+    mcp::presence<std::uint16_t> limit;
     bool case_sensitive = false;
 };
 struct SearchResult {
@@ -40,7 +40,7 @@ template<> struct mcp::codec<demo::Percent> {
 template<> struct mcp::reflect<demo::SearchArgs> {
     inline static const auto fields = std::tuple{
         mcp::field<&demo::SearchArgs::query>("query", "Text to search in the example catalog"),
-        mcp::field<&demo::SearchArgs::limit>("limit", "Maximum matches; omitted or null means no limit").omittable(),
+        mcp::field<&demo::SearchArgs::limit>("limit", "Maximum matches; omitted or null means no limit"),
         mcp::field<&demo::SearchArgs::case_sensitive>("case_sensitive", "Use ASCII case-sensitive matching").default_value(false)
     };
 };
@@ -67,7 +67,7 @@ inline SearchResult search(const SearchArgs& args) {
     const auto needle = normalize(args.query);
     SearchResult result;
     for (const auto& item : catalog) {
-        if (args.limit && result.matches.size() >= *args.limit) break;
+        if (args.limit.has_value() && result.matches.size() >= args.limit.value()) break;
         if (normalize(item).find(needle) != std::string::npos) result.matches.push_back(item);
     }
     result.count = static_cast<std::uint32_t>(result.matches.size());

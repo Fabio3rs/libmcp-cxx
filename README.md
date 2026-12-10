@@ -97,14 +97,14 @@ overflow na operação do exemplo. O retorno escalar aparece como objeto:
 ```cpp
 struct SearchArgs {
     std::string query;
-    std::optional<std::uint16_t> limit;
+    mcp::presence<std::uint16_t> limit;
     bool case_sensitive = false;
 };
 
 template<> struct mcp::reflect<SearchArgs> {
     inline static const auto fields = std::tuple{
         mcp::field<&SearchArgs::query>("query"),
-        mcp::field<&SearchArgs::limit>("limit").omittable(),
+        mcp::field<&SearchArgs::limit>("limit"),
         mcp::field<&SearchArgs::case_sensitive>("case_sensitive")
             .default_value(false)
     };
@@ -131,6 +131,8 @@ uma struct ou o nome original dos parâmetros de uma lambda.
 | Tipo `optional<int>` + `.omittable()` | `nullopt` | `nullopt` |
 | Tipo `int` + `.default_value(10)` | `10` | Erro |
 | Tipo `optional<int>` + default `10` | `10` | `nullopt` |
+| Tipo `mcp::presence<int>` | `is_missing()` | `is_null()` |
+| Tipo `mcp::presence<int>` + `.require_presence()` | Erro | `is_null()` |
 
 Na primeira coluna, o descritor de membro tem a forma real
 `field<&Tipo::membro>("nome")`; seu tipo é inferido do ponteiro.
@@ -138,9 +140,10 @@ Um default do inicializador da struct só é aplicado como política de entrada 
 for declarado no descritor. O atributo JSON Schema `default` sozinho não executa
 nenhuma transformação em validadores externos.
 
-Ausência e null explícito se tornam o mesmo `nullopt` no campo omittable. Se uma
-aplicação precisa distinguir esses três estados, deve definir um tipo/codec de
-presença específico; essa representação não foi acrescentada ao protótipo.
+Em um descritor de `std::optional<T>` com `.omittable()`, ausência e null
+explícito se tornam o mesmo `nullopt`. Use `mcp::presence<T>` quando a
+aplicação precisar distinguir os dois estados. Um valor concreto pode ser
+consultado com `has_value()` e acessado com `value()`.
 
 ### 3. Tipos customizados
 
