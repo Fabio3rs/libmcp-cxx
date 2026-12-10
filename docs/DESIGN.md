@@ -30,6 +30,11 @@ o retorno por referência e materializa a projeção sob demanda, o que permite
 falhas de alocação na primeira chamada. `structuredContent` segue aceitando
 objetos JSON para os payloads das tools.
 
+O envelope de resposta distingue um resultado, um erro JSON-RPC remoto
+com código e mensagem tipados, e um payload inválido. O cliente mantém
+o campo dinâmico `error.data` ao propagar um erro remoto válido. Um
+payload inválido gera um erro de protocolo e encerra o uso do transporte.
+
 O cliente decodifica o resultado de inicialização no mesmo tipo interno
 que o servidor serializa. Ele valida o objeto opcional `capabilities.tools`
 e o booleano opcional `listChanged` antes de confirmar a sessão. O JSON

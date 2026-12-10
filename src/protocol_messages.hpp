@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -45,7 +46,12 @@ struct Operation {
 
 struct Request { RequestId id; Operation operation; };
 struct Notification { Operation operation; };
-struct Response { RequestId id; bool is_error; const Json& payload; };
+struct RemoteRpcError { std::int64_t code; std::string_view message; const Json* data; };
+struct InvalidResponse {};
+struct Response {
+    RequestId id;
+    std::variant<std::reference_wrapper<const Json>, RemoteRpcError, InvalidResponse> payload;
+};
 struct RpcError { std::optional<RequestId> id; int code; std::string_view message; };
 
 using Incoming = std::variant<Request, Notification, Response, RpcError>;
@@ -53,6 +59,26 @@ using Incoming = std::variant<Request, Notification, Response, RpcError>;
 inline const Json& empty_object() {
     static const Json value = Json::object();
     return value;
+}
+
+inline const std::string* read_string(const Json& object, std::string_view key) {
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_string()) return nullptr;
+    return &it->get_ref<const std::string&>();
+}
+
+inline Response read_response(const RequestId& id, const Json& payload, bool is_error) {
+    if (!payload.is_object()) return {id, InvalidResponse{}};
+    if (!is_error) return {id, std::cref(payload)};
+
+    const auto* message = read_string(payload, "message");
+    const auto code = payload.find("code");
+    if (!message || code == payload.end() || !code->is_number_integer() ||
+        (code->is_number_unsigned() && code->get<std::uint64_t>() >
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+        return {id, InvalidResponse{}};
+    const auto data = payload.find("data");
+    return {id, RemoteRpcError{code->get<std::int64_t>(), *message, data == payload.end() ? nullptr : &*data}};
 }
 
 // Views borrow from the parsed envelope for the duration of dispatch.
@@ -65,7 +91,7 @@ inline Incoming read_envelope(const Json& wire) {
     const bool has_result = wire.contains("result");
     const bool has_error = wire.contains("error");
     if (!wire.contains("method") && id && has_result != has_error)
-        return Response{*id, has_error, wire[has_error ? "error" : "result"]};
+        return read_response(*id, wire[has_error ? "error" : "result"], has_error);
     if (!wire.contains("method") || !wire["method"].is_string() ||
         (has_id && !id) || has_result || has_error)
         return RpcError{id, -32600, "Invalid JSON-RPC request"};
@@ -85,12 +111,6 @@ struct InitializeRequest {
     ClientCapabilities capabilities;
     Implementation client;
 };
-
-inline const std::string* read_string(const Json& object, std::string_view key) {
-    const auto it = object.find(key);
-    if (it == object.end() || !it->is_string()) return nullptr;
-    return &it->get_ref<const std::string&>();
-}
 
 inline std::optional<Implementation> read_implementation(const Json& object) {
     const auto* name = read_string(object, "name");

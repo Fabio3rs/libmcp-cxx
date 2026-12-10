@@ -138,6 +138,38 @@ void test_client_errors() {
     client.ping();
 }
 
+void test_remote_rpc_error() {
+    const auto exercise = [](mcp::Json failure, bool valid) {
+        std::optional<mcp::Json> pending;
+        bool first = true;
+        mcp::Client client({
+            [&](const mcp::Json& message, std::optional<mcp::ProtocolVersion>) {
+                pending = mcp::Json{{"jsonrpc", "2.0"}, {"id", message.at("id")}};
+                if (std::exchange(first, false)) (*pending)["error"] = failure;
+                else (*pending)["result"] = mcp::Json::object();
+            },
+            [&] { return std::exchange(pending, std::nullopt); },
+        });
+        bool classified = false;
+        try { client.ping(); }
+        catch (const mcp::CallError& error) {
+            if (valid) {
+                classified = error.kind() == mcp::CallError::Kind::rpc &&
+                             error.code() == -32602 && error.data() == failure.at("data");
+            } else {
+                classified = error.kind() == mcp::CallError::Kind::protocol &&
+                             !error.code() && error.data().at("error") == failure;
+            }
+        }
+        check(classified, "typed remote error preserves code and data and rejects malformed payloads");
+        if (valid) client.ping();
+    };
+    exercise({{"code", -32602}, {"message", "Invalid parameters"}, {"data", {{"extension", true}}}}, true);
+    exercise({{"code", -32602.5}, {"message", "Fractional code"}}, false);
+    exercise({{"code", std::numeric_limits<std::uint64_t>::max()}, {"message", "Code out of range"}}, false);
+    exercise({{"code", -32602}, {"message", nullptr}}, false);
+}
+
 void test_initialize_result() {
     const auto exercise = [](mcp::Json capabilities, bool accepted) {
         const mcp::Json result = {{"protocolVersion", mcp::protocol_version},
@@ -632,6 +664,7 @@ int main() {
     try {
         test_request_context();
         test_client_errors();
+        test_remote_rpc_error();
         test_initialize_result();
         test_binding();
         test_registry_publication();

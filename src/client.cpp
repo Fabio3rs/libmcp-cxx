@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -75,24 +76,15 @@ Json Client::exchange(std::string_view method, Json params) {
             continue;
         }
         const auto* response = std::get_if<protocol::Response>(&envelope);
-        if (!response || protocol::write_id(response->id) != Json(id) || !response->payload.is_object()) {
+        if (!response || protocol::write_id(response->id) != Json(id) ||
+            std::holds_alternative<protocol::InvalidResponse>(response->payload)) {
             failed_ = true;
             throw CallError(CallError::Kind::protocol, "Invalid or mismatched MCP response", {}, message);
         }
-        if (!response->is_error) return response->payload;
-
-        const auto& error = response->payload;
-        const auto* detail = protocol::read_string(error, "message");
-        const auto code = error.find("code");
-        if (!detail || code == error.end() || !code->is_number_integer() ||
-            (code->is_number_unsigned() && code->get<std::uint64_t>() >
-                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))) {
-            failed_ = true;
-            throw CallError(CallError::Kind::protocol, "Invalid MCP error response", {}, message);
-        }
-        const auto data = error.find("data");
-        throw CallError(CallError::Kind::rpc, *detail, code->get<std::int64_t>(),
-                        data == error.end() ? Json(nullptr) : *data);
+        if (const auto* error = std::get_if<protocol::RemoteRpcError>(&response->payload))
+            throw CallError(CallError::Kind::rpc, std::string(error->message), error->code,
+                            error->data ? *error->data : Json(nullptr));
+        return std::get<std::reference_wrapper<const Json>>(response->payload).get();
     }
 }
 
