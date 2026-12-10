@@ -1,5 +1,7 @@
 #include <mcp/server.hpp>
 
+#include "protocol_messages.hpp"
+
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -8,9 +10,10 @@
 
 namespace mcp {
 namespace {
-bool valid_id(const Json& id) { return id.is_string() || id.is_number_integer(); }
-Json success(const Json& id, Json value) {
-    return {{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(value)}};
+namespace protocol = detail::protocol;
+
+Json success(const protocol::RequestId& id, Json value) {
+    return {{"jsonrpc", "2.0"}, {"id", protocol::write_id(id)}, {"result", std::move(value)}};
 }
 bool named_object_schema(const Json& schema) {
     return schema.is_object() && schema.contains("type") && schema["type"] == "object";
@@ -151,65 +154,56 @@ Json Server::list_tools() const {
 
 std::optional<Json> Server::dispatch(Session& session, const Json& request) const {
     seal();
-    const bool has_id = request.is_object() && request.contains("id");
-    const Json id = has_id && valid_id(request["id"]) ? request["id"] : Json(nullptr);
-    if (!request.is_object() || !request.contains("jsonrpc") || request["jsonrpc"] != "2.0")
-        return rpc_error(id, -32600, "Invalid JSON-RPC envelope");
-    // There are no server-initiated requests in this prototype. Valid responses
-    // can be accepted without generating a response-to-a-response.
-    if (!request.contains("method") && has_id && valid_id(request["id"]) &&
-        (request.contains("result") != request.contains("error"))) return std::nullopt;
-    if (!request.contains("method") || !request["method"].is_string() ||
-        (has_id && !valid_id(request["id"])) || request.contains("result") || request.contains("error"))
-        return rpc_error(id, -32600, "Invalid JSON-RPC request");
-    const auto method = request["method"].get<std::string>();
-    const Json params = request.contains("params") ? request["params"] : Json::object();
-    if (!has_id) {
-        if (method == "notifications/initialized" && params.is_object() &&
-            session.phase == Session::Phase::initialized) session.phase = Session::Phase::ready;
-        // A tool call without id is never executed as a notification.
-        // Cancellation is intentionally unsupported by this synchronous prototype.
+    const auto message = protocol::read_envelope(request);
+    if (const auto* error = std::get_if<protocol::RpcError>(&message))
+        return rpc_error(error->id ? protocol::write_id(*error->id) : Json(nullptr),
+                         error->code, std::string(error->message));
+    if (const auto* notification = std::get_if<protocol::Notification>(&message)) {
+        if (notification->operation.method == protocol::Method::initialized &&
+            notification->operation.params.is_object() && session.phase == Session::Phase::initialized)
+            session.phase = Session::Phase::ready;
         return std::nullopt;
     }
-    if (!params.is_object()) return rpc_error(id, -32602, "params must be an object");
-    if (method == "ping") return success(id, Json::object());
-    if (method == "initialize") {
-        if (session.phase != Session::Phase::fresh) return rpc_error(id, -32600, "Session already initialized");
-        if (!params.contains("protocolVersion") || !params["protocolVersion"].is_string() ||
-            !params.contains("capabilities") || !params["capabilities"].is_object() ||
-            !params.contains("clientInfo") || !params["clientInfo"].is_object() ||
-            !params["clientInfo"].contains("name") || !params["clientInfo"]["name"].is_string() ||
-            !params["clientInfo"].contains("version") || !params["clientInfo"]["version"].is_string())
-            return rpc_error(id, -32602, "initialize requires protocolVersion, capabilities and clientInfo");
+    const auto* call = std::get_if<protocol::Request>(&message);
+    if (!call) return std::nullopt; // The server does not issue requests yet.
+
+    const auto& [method, method_name, params] = call->operation;
+    const auto& id = call->id;
+    const auto fail = [&id](int code, std::string message) {
+        return rpc_error(protocol::write_id(id), code, std::move(message));
+    };
+    if (!params.is_object()) return fail(-32602, "params must be an object");
+    if (method == protocol::Method::ping) return success(id, Json::object());
+    if (method == protocol::Method::initialize) {
+        if (session.phase != Session::Phase::fresh) return fail(-32600, "Session already initialized");
+        if (!protocol::read_initialize(params))
+            return fail(-32602, "initialize requires protocolVersion, capabilities and clientInfo");
         session.phase = Session::Phase::initialized;
-        return success(id, Json{{"protocolVersion", protocol_version},
-            {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", {{"name", impl_->name}, {"version", impl_->version}}}});
+        return success(id, protocol::write_result({
+            {protocol_version}, {false}, {impl_->name, impl_->version}}));
     }
     if (session.phase != Session::Phase::ready)
-        return rpc_error(id, -32002, "Complete initialize and notifications/initialized first");
-    if (method == "tools/list") {
-        if (params.contains("cursor")) return rpc_error(id, -32602, "This prototype does not issue pagination cursors");
+        return fail(-32002, "Complete initialize and notifications/initialized first");
+    if (method == protocol::Method::list_tools) {
+        if (params.contains("cursor")) return fail(-32602, "This prototype does not issue pagination cursors");
         return success(id, list_tools());
     }
-    if (method == "tools/call") {
-        if (!params.contains("name") || !params["name"].is_string() ||
-            (params.contains("arguments") && !params["arguments"].is_object()) || params.contains("task"))
-            return rpc_error(id, -32602, "tools/call requires name and optional object arguments; tasks unsupported");
-        const auto name = params["name"].get<std::string>();
+    if (method == protocol::Method::call_tool) {
+        const auto invocation = protocol::read_call_tool(params);
+        if (!invocation)
+            return fail(-32602, "tools/call requires name and optional object arguments; tasks unsupported");
         std::shared_ptr<Impl::Entry> entry;
         {
             std::shared_lock lock(impl_->registry_mutex);
-            const auto it = impl_->tools.find(name);
-            if (it == impl_->tools.end()) return rpc_error(id, -32602, "Unknown tool: " + name);
+            const auto it = impl_->tools.find(invocation->name);
+            if (it == impl_->tools.end()) return fail(-32602, "Unknown tool: " + std::string(invocation->name));
             entry = it->second;
         }
-        const Json args = params.contains("arguments") ? params["arguments"] : Json::object();
         try {
             // Mutable callbacks are serialized per tool across HTTP sessions.
             // Callbacks must not recursively invoke that same registered tool.
             std::lock_guard lock(entry->mutex);
-            auto result = entry->handler(args);
+            auto result = entry->handler(invocation->arguments);
             if (entry->metadata.contains("outputSchema") && !result.json().value("isError", false) &&
                 !result.json().contains("structuredContent"))
                 throw std::runtime_error("Missing structured result");
@@ -224,7 +218,7 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request) cons
             return success(id, ToolResult::error("Tool execution failed").json());
         }
     }
-    return rpc_error(id, -32601, "Method not found: " + method);
+    return fail(-32601, "Method not found: " + std::string(method_name));
 }
 
 } // namespace mcp

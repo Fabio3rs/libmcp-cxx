@@ -321,6 +321,16 @@ int main() {
         check(business["result"]["isError"] == true && business.dump().find("smaller") != std::string::npos, "tool error");
         check((*server.dispatch(session, request("tools/call", {{"name", "void"}})))["result"]["structuredContent"].is_object(), "void output");
         check((*server.dispatch(session, mcp::Json::array()))["error"]["code"] == -32600, "batch accepted");
+        for (const auto& id : {mcp::Json("client-1"), mcp::Json(std::int64_t{-1}),
+                               mcp::Json(std::uint64_t{18446744073709551615ULL})}) {
+            auto ping = request("ping");
+            ping["id"] = id;
+            check((*server.dispatch(session, ping))["id"].dump() == id.dump(), "ping id round trip");
+            ping["params"] = mcp::Json::array();
+            const auto error = *server.dispatch(session, ping);
+            check(error["id"].dump() == id.dump() && error["error"]["code"] == -32602,
+                  "invalid params preserve the request id");
+        }
         auto null_id = request("ping"); null_id["id"] = nullptr;
         check((*server.dispatch(session, null_id))["error"]["code"] == -32600, "null id accepted");
         check(!server.dispatch(session, {{"jsonrpc", "2.0"}, {"id", 99}, {"result", mcp::Json::object()}}), "response to response");

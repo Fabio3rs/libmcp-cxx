@@ -12,6 +12,13 @@ pode fornecer os streams ao transporte stdio. O adaptador HTTP recebe um servido
 cpp-httplib já criado e registra suas rotas, permitindo que o host controle
 endereços, escuta, threads, TLS e outras rotas.
 
+O decoder JSON-RPC classifica o envelope em request, notification, response ou
+erro antes de encaminhar a operação. IDs preservam strings e todo o intervalo
+dos inteiros signed e unsigned aceitos pelo parser. Initialize e tools/call
+extraem campos conhecidos para tipos C++. As capabilities do cliente e os
+argumentos da tool são payloads de extensão lidos por referência durante o
+dispatch. A negociação continua anunciando a revisão 2025-11-25.
+
 ## Relação com os projetos existentes
 
 Do GambiarraORM, os padrões úteis são listas de tipos, identificação de
