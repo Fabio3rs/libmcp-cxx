@@ -50,16 +50,90 @@ struct member_pointer_traits<T C::*> {
     using model_type = C;
 };
 
+template<auto Member>
+    requires std::is_member_object_pointer_v<decltype(Member)> && (Member != nullptr)
+struct member_accessor {
+    using traits = member_pointer_traits<decltype(Member)>;
+    using value_type = typename traits::value_type;
+    using model_type = typename traits::model_type;
+    static constexpr auto member = Member;
+
+    template<class T> requires requires(T&& object) { std::forward<T>(object).*Member; }
+    [[nodiscard]] static constexpr decltype(auto) get(T&& object) noexcept {
+        return std::forward<T>(object).*Member;
+    }
+};
+
+template<class Accessor>
+concept FieldAccessor = requires(typename Accessor::model_type& object, const typename Accessor::model_type& constant) {
+    typename Accessor::value_type;
+    requires std::same_as<std::remove_cvref_t<decltype(Accessor::get(object))>,
+                          std::remove_cvref_t<typename Accessor::value_type>>;
+    requires std::same_as<std::remove_cvref_t<decltype(Accessor::get(constant))>,
+                          std::remove_cvref_t<typename Accessor::value_type>>;
+    requires (!std::is_reference_v<decltype(Accessor::get(constant))>
+              || std::is_const_v<std::remove_reference_t<decltype(Accessor::get(constant))>>);
+};
+
+template<class Provider>
+concept IndexedReflectionProvider = requires {
+    typename Provider::model_type;
+    typename std::integral_constant<std::size_t, Provider::field_count>;
+};
+
+template<IndexedReflectionProvider Provider, std::size_t I>
+    requires (I < Provider::field_count) && requires(typename Provider::model_type& object) {
+        Provider::template get<I>(object);
+    }
+struct indexed_accessor {
+    using model_type = typename Provider::model_type;
+    using value_type = std::remove_reference_t<decltype(Provider::template get<I>(std::declval<model_type&>()))>;
+    static constexpr std::size_t index = I;
+
+    template<class T> requires requires(T&& object) { Provider::template get<I>(std::forward<T>(object)); }
+    [[nodiscard]] static constexpr decltype(auto) get(T&& object)
+        noexcept(noexcept(Provider::template get<I>(std::forward<T>(object)))) {
+        return Provider::template get<I>(std::forward<T>(object));
+    }
+};
+
 namespace detail {
 
 template<class T>
 using reflected_fields_t = std::remove_cvref_t<decltype(reflect<T>::fields)>;
 
-template<class T, class Descriptor>
-concept FieldFor = requires(T& object) {
-    typename Descriptor::value_type;
-    requires std::is_member_object_pointer_v<decltype(Descriptor::member)>;
-    requires std::same_as<decltype(object.*Descriptor::member), typename Descriptor::value_type&>;
+template<class D, class = void>
+struct descriptor_accessor {};
+
+template<class D>
+struct descriptor_accessor<D, std::void_t<typename D::accessor_type>> {
+    using type = typename D::accessor_type;
+};
+
+template<class D>
+    requires (!requires { typename D::accessor_type; }) && requires { typename member_accessor<D::member>; }
+struct descriptor_accessor<D, void> {
+    using type = member_accessor<D::member>;
+};
+
+template<class D>
+using descriptor_accessor_t = typename descriptor_accessor<D>::type;
+
+template<class D, class T>
+    requires requires(T&& object) { descriptor_accessor_t<D>::get(std::forward<T>(object)); }
+constexpr decltype(auto) access_field(T&& object)
+    noexcept(noexcept(descriptor_accessor_t<D>::get(std::forward<T>(object)))) {
+    return descriptor_accessor_t<D>::get(std::forward<T>(object));
+}
+
+template<class T, class D>
+concept FieldFor = requires(T& object, const T& constant) {
+    typename D::value_type;
+    requires FieldAccessor<descriptor_accessor_t<D>>;
+    requires std::same_as<std::remove_cvref_t<decltype(access_field<D>(object))>,
+                          std::remove_cvref_t<typename D::value_type>>;
+    requires std::same_as<std::remove_cvref_t<decltype(access_field<D>(constant))>,
+                          std::remove_cvref_t<typename D::value_type>>;
 };
 
 template<class T, std::size_t... I>
@@ -77,8 +151,10 @@ auto tuple_field_types(std::index_sequence<I...>)
 
 template<auto Member, class Descriptor>
 consteval bool same_member() {
-    if constexpr (std::same_as<decltype(Member), std::remove_cv_t<decltype(Descriptor::member)>>) {
-        return Member == Descriptor::member;
+    if constexpr (requires { Descriptor::member; }) {
+        if constexpr (std::same_as<decltype(Member), std::remove_cv_t<decltype(Descriptor::member)>>) {
+            return Member == Descriptor::member;
+        }
     }
     return false;
 }
@@ -113,9 +189,13 @@ template<Reflected T>
     return reflect<std::remove_cvref_t<T>>::fields;
 }
 
-template<std::size_t I, Reflected T> requires (I < field_count_v<T>)
-[[nodiscard]] constexpr decltype(auto) get_field(T&& object) noexcept {
-    return std::forward<T>(object).*field_t<T, I>::member;
+template<std::size_t I, Reflected T>
+    requires (I < field_count_v<T>) && requires(T&& object) {
+        detail::access_field<field_t<T, I>>(std::forward<T>(object));
+    }
+[[nodiscard]] constexpr decltype(auto) get_field(T&& object)
+    noexcept(noexcept(detail::access_field<field_t<T, I>>(std::forward<T>(object)))) {
+    return detail::access_field<field_t<T, I>>(std::forward<T>(object));
 }
 
 template<Reflected T, auto Member>
@@ -133,25 +213,33 @@ namespace detail {
 
 enum class field_access { input_output, input_only, output_only, ignored };
 
+template<class Accessor>
+struct descriptor_member {};
+
+template<class Accessor>
+    requires requires {
+        requires std::is_member_object_pointer_v<decltype(Accessor::member)>;
+    }
+struct descriptor_member<Accessor> {
+    static constexpr auto member = Accessor::member;
+    using traits = member_pointer_traits<std::remove_cv_t<decltype(member)>>;
+};
+
 } // namespace detail
 
-template<auto Member, detail::field_access Access = detail::field_access::input_output>
-struct field_descriptor : detail::descriptor_metadata<
-    typename member_pointer_traits<decltype(Member)>::value_type, field_descriptor<Member, Access>> {
-    static_assert(std::is_member_object_pointer_v<decltype(Member)>,
-                  "mcp::field requires a pointer to a data member");
-    static_assert(Member != nullptr, "mcp::field requires a nonnull member pointer");
-    using traits = member_pointer_traits<decltype(Member)>;
-    using value_type = typename traits::value_type;
-    using model_type = typename traits::model_type;
-    static constexpr auto member = Member;
+template<FieldAccessor Accessor, detail::field_access Access = detail::field_access::input_output>
+struct accessor_descriptor : detail::descriptor_member<Accessor>,
+    detail::descriptor_metadata<typename Accessor::value_type, accessor_descriptor<Accessor, Access>> {
+    using accessor_type = Accessor;
+    using value_type = typename Accessor::value_type;
+    using model_type = typename Accessor::model_type;
 
     static constexpr bool accepts_input = Access == detail::field_access::input_output
         || Access == detail::field_access::input_only;
     static constexpr bool produces_output = Access == detail::field_access::input_output
         || Access == detail::field_access::output_only;
 
-    using metadata = detail::descriptor_metadata<value_type, field_descriptor<Member, Access>>;
+    using metadata = detail::descriptor_metadata<value_type, accessor_descriptor<Accessor, Access>>;
     using metadata::metadata;
 
     [[nodiscard]] auto input_only() const& { return rebind<detail::field_access::input_only>(*this); }
@@ -164,7 +252,7 @@ struct field_descriptor : detail::descriptor_metadata<
 private:
     template<detail::field_access Other, class Self>
     static auto rebind(Self&& self) {
-        field_descriptor<Member, Other> result{std::forward<Self>(self).name,
+        accessor_descriptor<Accessor, Other> result{std::forward<Self>(self).name,
             std::forward<Self>(self).description, std::forward<Self>(self).default_value_storage,
             self.allow_omission};
         result.constraints = std::forward<Self>(self).constraints;
@@ -173,15 +261,54 @@ private:
     }
 };
 
+template<auto Member, detail::field_access Access = detail::field_access::input_output>
+using field_descriptor = accessor_descriptor<member_accessor<Member>, Access>;
+
+template<FieldAccessor Accessor>
+[[nodiscard]] auto accessed_field(std::string_view name, std::string_view description = {}) {
+    return accessor_descriptor<Accessor>{std::string(name), std::string(description)};
+}
+
 template<auto Member>
 [[nodiscard]] auto field(std::string_view name, std::string_view description = {}) {
-    return field_descriptor<Member>{std::string(name), std::string(description)};
+    return mcp::accessed_field<member_accessor<Member>>(name, description);
+}
+
+template<IndexedReflectionProvider Provider, std::size_t I>
+    requires FieldAccessor<indexed_accessor<Provider, I>>
+[[nodiscard]] auto indexed_field(std::string_view name, std::string_view description = {}) {
+    return mcp::accessed_field<indexed_accessor<Provider, I>>(name, description);
+}
+
+template<IndexedReflectionProvider Provider, std::size_t I>
+    requires FieldAccessor<indexed_accessor<Provider, I>>
+        && requires { std::string_view{Provider::template name<I>()}; }
+[[nodiscard]] auto indexed_field() {
+    return mcp::indexed_field<Provider, I>(Provider::template name<I>());
+}
+
+namespace detail {
+
+template<class Provider, std::size_t... I>
+consteval bool has_indexed_names(std::index_sequence<I...>) {
+    return (requires { mcp::indexed_field<Provider, I>(); } && ...);
+}
+
+} // namespace detail
+
+template<IndexedReflectionProvider Provider>
+    requires (detail::has_indexed_names<Provider>(std::make_index_sequence<Provider::field_count>{}))
+[[nodiscard]] auto indexed_fields() {
+    return []<std::size_t... I>(std::index_sequence<I...>) {
+        return std::tuple{mcp::indexed_field<Provider, I>()...};
+    }(std::make_index_sequence<Provider::field_count>{});
 }
 
 template<Reflected T, class Fn>
 constexpr void visit_fields(T&& object, Fn&& fn) {
     std::apply([&](const auto&... descriptor) {
-        (std::invoke(fn, descriptor, std::forward<T>(object).*descriptor.member), ...);
+        (std::invoke(fn, descriptor,
+                     detail::access_field<std::remove_cvref_t<decltype(descriptor)>>(std::forward<T>(object))), ...);
     }, describe<T>());
 }
 

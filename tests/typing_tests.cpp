@@ -1,5 +1,7 @@
 #include <mcp/arguments.hpp>
 
+#include "indexed_provider.hpp"
+
 #include <array>
 #include <cstdint>
 #include <cmath>
@@ -209,6 +211,25 @@ struct OwnedRecord {
     explicit OwnedRecord(MoveOnlyNumber number) : id(std::move(number)) {}
 };
 
+using IndexedChild = reflection_test::Child;
+using IndexedRecord = reflection_test::Record;
+using ChildProvider = reflection_test::TupleProvider<IndexedChild>;
+using RecordProvider = reflection_test::TupleProvider<IndexedRecord>;
+
+struct ComputedLength {
+    using model_type = IndexedRecord;
+    using value_type = std::size_t;
+
+    static std::size_t get(const IndexedRecord& record) noexcept {
+        return RecordProvider::get<0>(record).size();
+    }
+};
+
+struct UnregisteredRecord {
+    std::tuple<int> data;
+    static constexpr std::array<std::string_view, 1> names{"number"};
+};
+
 struct UnsupportedCodec {};
 
 struct HiddenValue { std::unique_ptr<int> secret = std::make_unique<int>(73); };
@@ -322,6 +343,32 @@ static_assert(mcp::Encodable<std::array<std::optional<int>, 2>, ArrayWriter>);
 static_assert(!mcp::Decodable<std::vector<int>, IntegerChannel>);
 static_assert(!mcp::Decodable<std::vector<double>, ArrayReader>);
 static_assert(!mcp::SchemaProvider<std::vector<UnsupportedCodec>>);
+
+template<>
+struct mcp::reflect<IndexedChild> {
+    inline static const auto fields = mcp::indexed_fields<ChildProvider>();
+};
+
+template<>
+struct mcp::reflect<IndexedRecord> {
+    inline static const auto fields = std::tuple{
+        mcp::indexed_field<RecordProvider, 0>("display_name").alias("name").min_length(1),
+        mcp::indexed_field<RecordProvider, 1>(),
+        mcp::indexed_field<RecordProvider, 2>().default_value(false),
+        mcp::accessed_field<ComputedLength>("length").output_only(),
+    };
+};
+
+static_assert(mcp::IndexedReflectionProvider<reflection_test::TupleProvider<UnregisteredRecord>>);
+static_assert(!mcp::Reflected<UnregisteredRecord>);
+static_assert(mcp::Reflected<IndexedRecord> && mcp::FieldAccessor<ComputedLength>);
+static_assert(std::is_empty_v<mcp::indexed_accessor<RecordProvider, 0>>);
+static_assert(std::same_as<mcp::field_t<IndexedRecord, 0>::accessor_type, mcp::indexed_accessor<RecordProvider, 0>>);
+static_assert(std::same_as<decltype(mcp::get_field<0>(std::declval<IndexedRecord&>())), std::string&>);
+static_assert(std::same_as<decltype(mcp::get_field<0>(std::declval<const IndexedRecord&>())), const std::string&>);
+static_assert(std::same_as<decltype(mcp::get_field<0>(std::declval<IndexedRecord&&>())), std::string&&>);
+static_assert(noexcept(mcp::get_field<0>(std::declval<IndexedRecord&>())));
+static_assert(!mcp::find_field_index<IndexedRecord, &IndexedRecord::data>());
 
 template<>
 struct mcp::reflect<ImmutableRange> {
@@ -505,6 +552,28 @@ struct mcp::codec<Port> {
 int main(int argc, char** argv) {
     try {
         using mcp::Json;
+        {
+            auto indexed = mcp::decode<IndexedRecord>(Json{{"name", "demo"}, {"child", {{"number", 4}}}});
+            auto& name = mcp::get_field<0>(indexed);
+            const auto& read_only = indexed;
+            check(&name == &std::get<0>(indexed.data) && &name == &mcp::get_field<0>(read_only),
+                  "index access returns references into the original object");
+            name.append("!");
+            mcp::get_field<0>(mcp::get_field<1>(indexed)) = 8;
+            check(mcp::encode(indexed) == Json{{"display_name", "demo!"}, {"child", {{"number", 8}}},
+                  {"active", false}, {"length", 5}}, "indexed nested objects and computed accessor encode");
+            rejects([] {
+                (void)mcp::decode<IndexedRecord>(Json{{"name", ""}, {"child", {{"number", 4}}}});
+            }, "minLength");
+            const auto input = mcp::schema<IndexedRecord>();
+            const auto output = mcp::schema<IndexedRecord>(mcp::SchemaDirection::Output);
+            check(input["properties"]["display_name"]["minLength"] == 1
+                  && input["properties"]["child"]["properties"]["number"]["type"] == "integer"
+                  && !input["properties"].contains("length") && output["properties"].contains("length"),
+                  "provider descriptors share schema generation and policy metadata");
+            const auto temporary_name = mcp::indexed_field<RecordProvider, 0>(std::string("owned"));
+            check(temporary_name.name == "owned", "indexed descriptor owns temporary name metadata");
+        }
         const auto range = mcp::decode<ImmutableRange>(Json{{"first", 3}});
         check(range.start == 3 && range.stop == 12 && range.width == 9,
               "factory receives input fields only, in declaration order");

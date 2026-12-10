@@ -8,6 +8,8 @@
 #include <utility>
 #include <variant>
 
+#include "indexed_provider.hpp"
+
 import mcp;
 
 struct Input {
@@ -84,7 +86,17 @@ struct mcp::reflect<Constructed> {
     static Constructed construct(int number) { return Constructed(number); }
 };
 
+template<>
+struct mcp::reflect<reflection_test::Child> {
+    inline static const auto fields = mcp::indexed_fields<reflection_test::TupleProvider<reflection_test::Child>>();
+};
+
+static_assert(mcp::Reflected<reflection_test::Child>);
+
 int main() {
+    reflection_test::Child child{{7}};
+    mcp::get_field<0>(child) = 8;
+    if (mcp::get_field<0>(mcp::decode<reflection_test::Child>(mcp::encode(child))) != 8) return 1;
     if (mcp::decode<Constructed>(mcp::encode(Constructed(19))).value != 19) return 1;
     IntegerWriter writer;
     mcp::write_value(writer, 21);

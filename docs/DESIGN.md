@@ -59,6 +59,38 @@ qualificações e a categoria de valor do objeto. Uma tupla vazia descreve
 um objeto com zero campos. Um descritor que aponta para um membro
 incompatível com o objeto é rejeitado pelo Concept `Reflected`.
 
+### Providers de reflexão estática
+
+`mcp::field<&T::member>()` cria um descritor com `member_accessor`.
+Um accessor alternativo declara `model_type`, `value_type` e uma função
+estática `get` compatível com objetos mutáveis e constantes. O descritor
+continua sendo o lugar para os nomes de protocolo, aliases, restrições,
+defaults e políticas de entrada e saída. `mcp::accessed_field<Accessor>()`
+constrói o descritor a partir de um accessor próprio.
+
+Um provider por índice declara:
+
+| Operação | Contrato |
+| --- | --- |
+| `model_type` | Tipo C++ que o provider expõe |
+| `field_count` | Quantidade de campos em tempo de compilação |
+| `get<I>(object)` | Retorna o campo do objeto, preservando a categoria de valor quando o backend a suporta |
+| `name<I>()` | Nome estrutural opcional, conversível para `std::string_view` |
+
+A especialização `mcp::reflect<T>` habilita o provider explicitamente.
+`indexed_fields<Provider>()` cria o conjunto com os nomes inferidos.
+`indexed_field<Provider, I>("nome_wire")` cria um descritor individual
+com nome explícito. Esse descritor aceita as mesmas políticas que
+`mcp::field`. Nomes do provider são copiados para o descritor. Referências
+entre accessor e objeto obedecem ao lifetime do objeto fornecido.
+
+Um futuro adaptador Boost.PFR pode mapear essas operações para
+`tuple_size_v<T>`, `get<I>(object)` e, quando disponível, `get_name<I, T>()`.
+O mesmo contrato pode ser implementado por código gerado ou por reflexão
+nativa. O provider por índice usado nos testes exercita os mesmos codecs,
+schemas e validadores dos descritores de ponteiro para membro.
+[Operações do Boost.PFR](https://www.boost.org/latest/doc/html/reference_section_of_pfr.html)
+
 ### Construção explícita de objetos
 
 Uma struct refletida pode definir `reflect<T>::construct(...)` para
