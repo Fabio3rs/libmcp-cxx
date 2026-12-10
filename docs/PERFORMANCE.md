@@ -237,3 +237,33 @@ depends on how long that callback holds its mutex.
 The protocol test exercised registration racing with publication, serialized
 callbacks, and opt-in overlap across sessions. It passed ten repetitions with
 Clang 18 ThreadSanitizer in the Native Lab.
+
+## Direct JSON text writer
+
+Include `<mcp/json_text.hpp>` or import `mcp` and call
+`mcp::encode_json_text(value)` to write a typed value directly to a JSON
+string. The writer traverses the same descriptors and codecs as
+`mcp::encode(value)`. Legacy JSON codecs still use a DOM for their subtree.
+Object key order and numeric spelling can differ, so the benchmark checks
+equivalence after parsing.
+
+The direct writer validates UTF-8 for keys and values and shares the
+reference writer's floating-point range and underflow checks. It expects
+custom codecs to finish each child before the next and to emit unique keys
+within an object. The normal RPC server still uses the DOM at its JSON-RPC
+boundary. Its parser, duplicate-key checks, depth limits and recovery
+semantics are unchanged by this opt-in encoder.
+
+The in-process benchmark compares `encode_and_dump` with `encode_json_text`
+on the same values. These timings and allocation counts cover encoding the
+result value to bytes, outside JSON-RPC envelope construction and transport.
+
+In the same Native Lab GCC 13.3.0 Release configuration, timing used 25 samples
+and allocation counting used 10 samples. Times are p50 / p95 in microseconds.
+
+| Workload | DOM then dump | Direct writer | C++ allocations | Requested bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 0.319 / 0.325 | 0.068 / 0.069 | 9 → 1 | 1,282 → 16 |
+| Small | 1.580 / 1.650 | 0.457 / 0.480 | 42 → 13 | 4,180 → 495 |
+| Medium | 27.636 / 28.277 | 9.337 / 9.510 | 669 → 265 | 63,268 → 11,353 |
+| Large | 461.407 / 543.377 | 145.442 / 149.446 | 10,277 → 4,109 | 982,952 → 181,277 |

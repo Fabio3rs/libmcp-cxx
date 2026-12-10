@@ -1,4 +1,5 @@
 #include <mcp/stdio.hpp>
+#include <mcp/json_text.hpp>
 
 #ifdef MCP_BENCH_HTTP
 #include <mcp/http.hpp>
@@ -121,6 +122,8 @@ void add_echo(mcp::Server& server, std::string name) {
 template<class Input, class Observe>
 void benchmark(std::string_view label, Input input, std::size_t iterations, std::size_t samples, Observe observe) {
     const auto encoded = mcp::encode(input);
+    if (mcp::parse_message(mcp::encode_json_text(input)) != encoded)
+        throw std::runtime_error("text writer fixture did not match the reference encoder");
     const auto wire = request("tools/call", {{"name", "echo"}, {"arguments", encoded}});
     const auto bytes = wire.dump();
     const auto add_tool = [](mcp::Server& server) {
@@ -148,6 +151,8 @@ void benchmark(std::string_view label, Input input, std::size_t iterations, std:
     run("parse", [&](auto) { return mcp::parse_message(bytes).size(); });
     run("decode", [&](auto) { return observe(mcp::decode<Input>(encoded)); });
     run("encode", [&](auto) { return mcp::encode(input).size(); });
+    run("encode_and_dump", [&](auto) { return mcp::encode(input).dump().size(); });
+    run("encode_json_text", [&](auto) { return mcp::encode_json_text(input).size(); });
     run("dispatch_call", [&](auto) {
         return server.dispatch(session, wire)->at("result").at("structuredContent").size();
     });

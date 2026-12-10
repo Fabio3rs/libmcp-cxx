@@ -132,6 +132,7 @@ int main() {
     if (input.at("properties").contains("adjustment") || !output.at("properties").contains("adjustment")) return 1;
     const auto advertised = server.list_tools().at("tools").at(0);
     if (advertised.at("inputSchema") != input || advertised.at("outputSchema") != output) return 1;
+    if (mcp::parse_message(mcp::encode_json_text(Input{21})) != mcp::encode(Input{21})) return 1;
     const auto json = mcp::encode(Input{21});
     const auto decoded = mcp::decode<Input>(json);
     return mcp::get_field<0>(decoded) == 21 && decoded.adjustment.is_missing() ? 0 : 1;

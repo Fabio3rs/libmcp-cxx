@@ -18,6 +18,17 @@ long double json_number_bound() {
                     static_cast<long double>(std::numeric_limits<Json::number_float_t>::max()));
 }
 
+template<std::floating_point T>
+Json::number_float_t checked_json_number(T value, const std::string& path) {
+    const auto wide = static_cast<long double>(value);
+    if (!std::isfinite(wide) || wide < -json_number_bound<T>() || wide > json_number_bound<T>()) {
+        throw ValidationError(path, "output number is non-finite or out of JSON range");
+    }
+    const auto result = static_cast<Json::number_float_t>(value);
+    if (value != 0 && result == 0) throw ValidationError(path, "output number underflows the JSON number type");
+    return result;
+}
+
 inline std::string member_path(const std::string& parent, std::string_view member) {
     return parent + "[" + Json(std::string(member)).dump() + "]";
 }
@@ -185,13 +196,7 @@ public:
 
     template<std::floating_point T>
     void write_number(T value) {
-        const auto wide = static_cast<long double>(value);
-        if (!std::isfinite(wide) || wide < -json_number_bound<T>() || wide > json_number_bound<T>()) {
-            throw ValidationError(path_, "output number is non-finite or out of JSON range");
-        }
-        const auto result = static_cast<Json::number_float_t>(value);
-        if (value != 0 && result == 0) throw ValidationError(path_, "output number underflows the JSON number type");
-        output_ = result;
+        output_ = checked_json_number(value, path_);
     }
 
 private:

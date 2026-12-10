@@ -1,6 +1,7 @@
 module;
 
 #include <mcp/server.hpp>
+#include <mcp/json_text.hpp>
 
 export module mcp;
 
@@ -108,6 +109,7 @@ using ::mcp::write_value;
 using ::mcp::schema;
 using ::mcp::decode;
 using ::mcp::encode;
+using ::mcp::encode_json_text;
 using ::mcp::argument_descriptor;
 using ::mcp::argument_pack;
 using ::mcp::arg;

@@ -1,4 +1,5 @@
 #include <mcp/arguments.hpp>
+#include <mcp/json_text.hpp>
 #include <mcp/server.hpp>
 
 #include "indexed_provider.hpp"
@@ -609,8 +610,48 @@ struct mcp::codec<Port> {
     }
 };
 
+static void test_json_text_writer() {
+    const auto equivalent = [](const auto& value) {
+        return mcp::parse_message(mcp::encode_json_text(value)) == mcp::encode(value);
+    };
+    check(equivalent(std::tuple{std::numeric_limits<std::int64_t>::min(),
+                                std::numeric_limits<std::uint64_t>::max(), true}),
+          "text writer integral limits");
+    std::string escaped = "é😀\t\n\r\b\f\"\\";
+    escaped += '\0';
+    escaped += '\x1f';
+    check(equivalent(std::unordered_map<std::string, std::string>{{escaped, escaped}, {"z", "a"}}),
+          "text writer escapes keys and values");
+    check(equivalent(std::vector<std::optional<Port>>{Port{443}, std::nullopt}),
+          "text writer falls back to legacy codecs inside arrays");
+    for (const double value : {-0.0, 1.0, 0.1, 1e30, std::numeric_limits<double>::denorm_min(),
+                               std::numeric_limits<double>::max()}) {
+        const auto written = mcp::parse_message(mcp::encode_json_text(value));
+        check(written.is_number_float() && written.get<double>() == value &&
+                  std::signbit(written.get<double>()) == std::signbit(value),
+              "text writer preserves floating-point value and sign");
+    }
+    for (const std::string invalid : {"\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe2\x82"}) {
+        bool rejected = false;
+        try {
+            (void)mcp::encode_json_text(std::vector<std::string>{invalid});
+        } catch (const mcp::ValidationError& error) {
+            rejected = std::string_view(error.what()).starts_with("$[0]:");
+        }
+        check(rejected, "text writer rejects malformed UTF-8 with path");
+    }
+    bool rejected = false;
+    try {
+        (void)mcp::encode_json_text(std::numeric_limits<double>::infinity());
+    } catch (const mcp::ValidationError&) {
+        rejected = true;
+    }
+    check(rejected, "text writer rejects non-finite numbers");
+}
+
 int main(int argc, char** argv) {
     try {
+        test_json_text_writer();
         using mcp::Json;
         {
             const auto native = mcp::schema_model<NativeSchemaOnly>(mcp::SchemaDirection::Output);
