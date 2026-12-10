@@ -297,6 +297,14 @@ disponível para ambas as APIs.
 
 ### Tuplas, pares e mapas
 
+`mcp::container_traits<T>` expõe a categoria estrutural de vetores,
+arrays, tuplas, pares e mapas. O trait remove `const`, `volatile` e
+referências externas ao container e preserva o tipo de cada elemento.
+Use `extent` para arrays e produtos de tamanho fixo, `element_types`
+para tuplas e pares, e `key_type` e `mapped_type` para mapas. A
+disponibilidade de um codec continua sendo verificada por `Encodable`
+e `Decodable`.
+
 `std::tuple<Ts...>` e `std::pair<A, B>` usam arrays posicionais no JSON.
 O comprimento deve coincidir com a aridade. O schema usa `prefixItems`
 para as posições e `items: false` para impedir posições extras. Uma

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mcp/container_traits.hpp>
 #include <mcp/detail/alternative_codec.hpp>
 #include <mcp/detail/json_value_io.hpp>
 #include <mcp/detail/object_codec.hpp>
@@ -392,8 +393,8 @@ struct codec<std::array<T, N>> : detail::json_value_codec<std::array<T, N>, deta
     static Schema make_schema(SchemaDirection direction) requires SchemaProvider<T> {
         ArraySchema result{};
         result.items = std::make_shared<Schema>(detail::schema_value<T>(direction));
-        result.min_items = N;
-        result.max_items = N;
+        result.min_items = container_traits<std::array<T, N>>::extent;
+        result.max_items = result.min_items;
         return Schema{std::move(result)};
     }
     static Json schema() requires SchemaProvider<T> { return mcp::schema<std::array<T, N>>(); }

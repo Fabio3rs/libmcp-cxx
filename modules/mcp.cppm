@@ -77,6 +77,8 @@ using ::mcp::type_list_contains;
 using ::mcp::type_list_contains_v;
 using ::mcp::presence;
 using ::mcp::optional_traits;
+using ::mcp::ContainerKind;
+using ::mcp::container_traits;
 using ::mcp::is_optional_v;
 using ::mcp::member_pointer_traits;
 using ::mcp::FieldAccessor;

@@ -65,6 +65,8 @@ struct IntegerWriter {
 };
 
 static_assert(mcp::Encodable<int, IntegerWriter>);
+static_assert(mcp::container_traits<const std::array<int, 2>&>::kind == mcp::ContainerKind::fixed_sequence);
+static_assert(mcp::container_traits<const std::array<int, 2>&>::extent == 2);
 
 struct StrongInteger {
     int value;

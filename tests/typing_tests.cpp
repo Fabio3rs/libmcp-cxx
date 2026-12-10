@@ -48,6 +48,15 @@ static_assert(mcp::ToolInput<int> && mcp::ToolOutput<int>);
 static_assert(mcp::ToolInput<void> && mcp::ToolOutput<void>);
 static_assert(!mcp::ToolInput<UnsupportedToolValue> && !mcp::ToolOutput<UnsupportedToolValue>);
 static_assert(mcp::ToolOutput<mcp::ToolResult>);
+static_assert(mcp::container_traits<int>::kind == mcp::ContainerKind::none);
+static_assert(mcp::container_traits<const std::vector<bool>&>::kind == mcp::ContainerKind::sequence);
+static_assert(std::same_as<mcp::container_traits<const std::vector<bool>&>::element_type, bool>);
+static_assert(mcp::container_traits<std::array<int, 0>>::extent == 0);
+static_assert(mcp::container_traits<std::tuple<>>::extent == 0);
+static_assert(std::same_as<mcp::container_traits<std::pair<int, const bool&>>::element_types,
+                           std::tuple<int, const bool&>>);
+static_assert(std::same_as<mcp::container_traits<std::map<std::string, int>>::mapped_type, int>);
+static_assert(std::same_as<mcp::container_traits<std::unordered_map<int, bool>>::key_type, int>);
 static_assert(CanRegisterTypedTool<int, int(*)(int)>);
 static_assert(!CanRegisterTypedTool<UnsupportedToolValue, int(*)(UnsupportedToolValue)>);
 static_assert(!CanRegisterTypedTool<int, UnsupportedToolValue(*)(int)>);

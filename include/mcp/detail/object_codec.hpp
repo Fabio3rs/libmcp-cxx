@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mcp/container_traits.hpp>
 #include <mcp/reflection.hpp>
 #include <mcp/schema.hpp>
 #include <mcp/validation_error.hpp>
@@ -301,7 +302,7 @@ concept ReflectedDecodable = has_reflected_factory<T, Direction>(reflected_indic
 
 template<class Map, class... Policies>
 struct string_map_codec {
-    using V = typename Map::mapped_type;
+    using V = typename container_traits<Map>::mapped_type;
 
     template<ObjectReader Reader>
         requires Decodable<V, Reader> && (std::default_initializable<Policies> && ...)
