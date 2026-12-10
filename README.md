@@ -208,6 +208,51 @@ Enable `MCP_ENABLE_HTTP` for `mcp::http`, or `MCP_ENABLE_MODULES` for
 `mcp-stdio`, and `mcp-http`. See the [packaging guide](docs/PACKAGING.md)
 for CMake subprojects, Conan, CPack, and cxx_execute.
 
+### Import the C++ module
+
+Build and install the SDK with modules enabled. Use Ninja and a Clang
+toolchain that provides `clang-scan-deps`. Keep the same toolchain for the SDK
+and its consumer.
+
+```sh
+export CXX=clang++
+cmake -S . -B build/module -G Ninja -DMCP_ENABLE_MODULES=ON
+cmake --build build/module
+cmake --install build/module --prefix "$PWD/install-module"
+```
+
+In a separate consumer directory, save this as `main.cpp`:
+
+```cpp
+import mcp;
+
+int main() {
+    mcp::Server server{"module-example", "0.1.0"};
+    server.tool("sum", mcp::args("a", "b"), [](int a, int b) {
+        return static_cast<long long>(a) + b;
+    });
+    return mcp::run_stdio(server);
+}
+```
+
+Save this as `CMakeLists.txt` in the same directory:
+
+```cmake
+cmake_minimum_required(VERSION 3.28)
+project(module_example LANGUAGES CXX)
+
+find_package(mcp_cpp 0.1 CONFIG REQUIRED COMPONENTS module)
+add_executable(module_example main.cpp)
+target_link_libraries(module_example PRIVATE mcp::module)
+```
+
+Configure the consumer with `-DCMAKE_PREFIX_PATH=/path/to/install-module`
+and build it with Ninja. The example starts an MCP stdio server.
+
+The installed module and the [cxx_execute script](examples/cxx_execute_module_server.cpp)
+were tested with Clang. The [validation report](docs/VALIDATION.md)
+records the static and shared package tests and the GCC 14 module limitation.
+
 ## Current protocol scope
 
 - Implements `initialize`, `notifications/initialized`, `ping`,
