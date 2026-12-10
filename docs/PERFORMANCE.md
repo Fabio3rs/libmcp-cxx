@@ -129,6 +129,35 @@ that arrive before the tool name, including when their keys appear in any
 order. The measured change keeps the same dispatch interface and arbitrary
 JSON extension payloads.
 
+### Reading typed payloads from a SAX tape
+
+The benchmark now compares `decode_json_dom` (parse into the DOM, then
+decode) and `decode_json_sax` (buffer SAX events in a flat tape, then
+decode through the same Reader contract). Both start with the same payload
+bytes outside the JSON-RPC envelope. The experimental reader supports the
+fixture's objects, sequences, strings, and integers. It checks duplicate
+keys and depth during SAX parsing. The benchmark compares valid results
+and rejection of malformed UTF-8, invalid numbers, repeated keys,
+trailing content, and excessive nesting.
+
+Native Lab, GCC 14 Release, static libraries. Timings use 15 samples
+per row. Allocation counts use the separate instrumented run with ten
+samples per row.
+
+| Workload | DOM p50 / p95 (µs) | SAX tape p50 / p95 (µs) | Allocations, DOM → tape | Requested bytes, DOM → tape |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 0.38 / 0.39 | 0.40 / 0.41 | 11 → 13 | 215 → 663 |
+| Small | 1.77 / 1.82 | 1.77 / 1.78 | 38 → 32 | 1,385 → 2,977 |
+| Medium | 32.47 / 37.03 | 30.49 / 33.27 | 573 → 409 | 25,311 → 74,215 |
+| Large | 541.56 / 564.48 | 663.12 / 691.17 | 8,741 → 6,173 | 398,751 → 1,177,255 |
+
+For the large payload the flat tape reduced the number of allocations
+by 29%, while cumulative requested bytes nearly tripled and p50 rose
+by 22%. The tape uses fixed-size records for every value or member name,
+including scalars, and grows its buffer as it receives events. These
+measurements support keeping the existing DOM backend for protocol traffic.
+The tape reader remains an experiment compiled only with the benchmarks.
+
 ## Initial measurement
 
 Native Lab, AMD Ryzen 9 5900X (24 logical CPUs visible), x86-64 Linux

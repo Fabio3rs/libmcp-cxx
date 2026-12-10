@@ -1,6 +1,8 @@
 #include <mcp/stdio.hpp>
 #include <mcp/json_text.hpp>
 
+#include "sax_reader.hpp"
+
 #ifdef MCP_BENCH_HTTP
 #include <mcp/http.hpp>
 #endif
@@ -124,6 +126,9 @@ void benchmark(std::string_view label, Input input, std::size_t iterations, std:
     const auto encoded = mcp::encode(input);
     if (mcp::parse_message(mcp::encode_json_text(input)) != encoded)
         throw std::runtime_error("text writer fixture did not match the reference encoder");
+    const auto input_bytes = encoded.dump();
+    if (mcp::encode(benchmark_sax::decode<Input>(input_bytes)) != encoded)
+        throw std::runtime_error("SAX reader fixture did not match the reference decoder");
     const auto wire = request("tools/call", {{"name", "echo"}, {"arguments", encoded}});
     const auto bytes = wire.dump();
     const auto add_tool = [](mcp::Server& server) {
@@ -150,6 +155,10 @@ void benchmark(std::string_view label, Input input, std::size_t iterations, std:
     });
     run("parse", [&](auto) { return mcp::parse_message(bytes).size(); });
     run("decode", [&](auto) { return observe(mcp::decode<Input>(encoded)); });
+    measure(label, "decode_json_dom", input_bytes.size(), iterations, samples,
+            [&](auto) { return observe(mcp::decode<Input>(mcp::parse_message(input_bytes))); });
+    measure(label, "decode_json_sax", input_bytes.size(), iterations, samples,
+            [&](auto) { return observe(benchmark_sax::decode<Input>(input_bytes)); });
     run("encode", [&](auto) { return mcp::encode(input).size(); });
     run("encode_and_dump", [&](auto) { return mcp::encode(input).dump().size(); });
     run("encode_json_text", [&](auto) { return mcp::encode_json_text(input).size(); });
@@ -195,6 +204,32 @@ struct mcp::reflect<Number> {
 
 namespace {
 
+void verify_sax_reader() {
+    const std::array<std::string_view, 6> inputs{
+        R"({"value":2.0})", R"({"value":2147483648})", R"({"value":true})",
+        R"({"value":0,"v\u0061lue":1})", R"({"value":0} {})", "{\"value\":\"\xff\"}",
+    };
+    const auto try_decode = [](auto&& decode) -> std::optional<int> {
+        try { return decode().value; }
+        catch (const mcp::ParseError&) { return std::nullopt; }
+        catch (const mcp::ValidationError&) { return std::nullopt; }
+    };
+    for (const auto bytes : inputs) {
+        const auto reference = try_decode([&] { return mcp::decode<Number>(mcp::parse_message(bytes)); });
+        const auto direct = try_decode([&] { return benchmark_sax::decode<Number>(bytes); });
+        if (direct != reference) throw std::runtime_error("SAX reader disagreed with the reference decoder");
+    }
+    const auto nested = std::string(70, '[') + "0" + std::string(70, ']');
+    const auto rejects_depth = [&](auto&& parse) {
+        try { parse(nested); }
+        catch (const mcp::ParseError&) { return true; }
+        return false;
+    };
+    if (!rejects_depth([](auto input) { (void)mcp::parse_message(input); }) ||
+        !rejects_depth([](auto input) { (void)benchmark_sax::decode<Number>(input); }))
+        throw std::runtime_error("SAX reader depth limit disagreed with the reference decoder");
+}
+
 int serve(std::string_view transport) {
     auto server = std::make_shared<mcp::Server>("benchmark", "1");
     add_echo<Number>(*server, "echo_number");
@@ -224,6 +259,7 @@ int main(int argc, char** argv) {
             return serve(argv[1]);
         if (argc > 2) throw std::invalid_argument("usage: mcp_server_bench [samples | --stdio | --http]");
         const auto samples = argc == 2 ? sample_count(argv[1]) : 25;
+        verify_sax_reader();
         std::cout << "workload,operation,request_bytes,warmup,iterations,samples,"
 #ifdef MCP_BENCH_ALLOCATIONS
                   << "cpp_allocations_per_op,cpp_allocated_bytes_per_op\n"
