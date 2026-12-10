@@ -38,6 +38,7 @@ using ::mcp::describe;
 using ::mcp::get_field;
 using ::mcp::find_field_index;
 
+using ::mcp::SchemaDirection;
 using ::mcp::codec;
 using ::mcp::schema;
 using ::mcp::decode;

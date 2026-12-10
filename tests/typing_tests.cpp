@@ -47,6 +47,13 @@ struct Bounded {
     std::optional<int> count;
 };
 
+struct Projected {
+    std::string input;
+    std::string output = "initial";
+    int count = 0;
+    std::unique_ptr<int> private_data = std::make_unique<int>(7);
+};
+
 struct EmptyModel {};
 struct InvalidModel {};
 struct WrongOwner {};
@@ -114,6 +121,16 @@ struct mcp::reflect<Bounded> {
     inline static const auto fields = std::tuple{
         mcp::field<&Bounded::text>("text").min_length(1).max_length(2),
         mcp::field<&Bounded::count>("count").minimum(1).maximum(3).default_value(2),
+    };
+};
+
+template<>
+struct mcp::reflect<Projected> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&Projected::input>("label").input_only().min_length(1),
+        mcp::field<&Projected::output>("label").output_only(),
+        mcp::field<&Projected::count>("count").default_value(2),
+        mcp::field<&Projected::private_data>("secret").ignored(),
     };
 };
 
@@ -190,6 +207,26 @@ struct mcp::codec<Port> {
 int main() {
     try {
         using mcp::Json;
+        const auto input_contract = mcp::schema<Projected>();
+        const auto output_contract = mcp::schema<Projected>(mcp::SchemaDirection::Output);
+        check(input_contract["properties"]["label"]["minLength"] == 1, "input constraint follows wire name");
+        check(input_contract["properties"]["count"]["default"] == 2, "input contract publishes default");
+        check(input_contract["required"] == Json::array({"label"}), "default permits missing input");
+        check(output_contract["required"] == Json::array({"label", "count"}), "emitted defaulted member is required");
+        check(!output_contract["properties"]["label"].contains("minLength")
+              && !output_contract["properties"]["count"].contains("default"), "output uses its own metadata");
+        check(!input_contract["properties"].contains("secret") && !output_contract["properties"].contains("secret"),
+              "ignored field is absent from both contracts");
+        const auto nested = mcp::schema<std::optional<std::vector<Projected>>>(mcp::SchemaDirection::Output);
+        check(nested["anyOf"][0]["items"] == output_contract, "direction propagates through nullable containers");
+        check(mcp::schema<Projected>() == input_contract, "direction is restored after nested generation");
+        auto projected = mcp::decode<Projected>(Json{{"label", "entered"}});
+        check(projected.input == "entered" && projected.output == "initial" && projected.count == 2
+              && *projected.private_data == 7, "decode only sets input fields");
+        check(mcp::encode(projected) == Json{{"label", "initial"}, {"count", 2}},
+              "encode only serializes output fields");
+        rejects([] { (void)mcp::decode<Projected>(Json{{"label", "ok"}, {"secret", 0}}); }, "unknown property");
+        rejects([] { (void)mcp::decode<Projected>(Json{{"label", ""}}); }, "minLength");
         const auto patch_schema = mcp::schema<Patch>();
         check(patch_schema.at("required") == Json::array({"required"}), "only explicitly required presence is required");
         check(patch_schema["properties"]["limit"]["default"] == 2, "presence default is published");

@@ -17,6 +17,8 @@
 
 namespace mcp {
 
+enum class SchemaDirection { Input, Output };
+
 // Extension point. A specialization must implement all three functions and
 // enforce the same contract in schema(), decode() and encode().
 template<class T, class = void>
@@ -31,19 +33,27 @@ template<class T>
 inline constexpr char schema_type_token = 0;
 
 inline thread_local std::vector<const void*> active_schema_types;
+inline thread_local SchemaDirection active_schema_direction = SchemaDirection::Input;
 
 class schema_guard {
 public:
-    explicit schema_guard(const void* token) {
+    schema_guard(const void* token, SchemaDirection direction) : previous_(active_schema_direction) {
         if (std::find(active_schema_types.begin(), active_schema_types.end(), token)
             != active_schema_types.end()) {
             throw std::logic_error("recursive types require $defs/$ref support; this prototype does not generate them");
         }
         active_schema_types.push_back(token);
+        active_schema_direction = direction;
     }
-    ~schema_guard() { active_schema_types.pop_back(); }
+    ~schema_guard() {
+        active_schema_direction = previous_;
+        active_schema_types.pop_back();
+    }
     schema_guard(const schema_guard&) = delete;
     schema_guard& operator=(const schema_guard&) = delete;
+
+private:
+    SchemaDirection previous_;
 };
 
 inline std::string member_path(const std::string& parent, std::string_view member) {
@@ -53,10 +63,19 @@ inline std::string member_path(const std::string& parent, std::string_view membe
 } // namespace detail
 
 template<class T>
-[[nodiscard]] Json schema() {
+[[nodiscard]] Json schema(SchemaDirection direction) {
     using U = std::remove_cvref_t<T>;
-    detail::schema_guard guard(&detail::schema_type_token<U>);
-    return codec<U>::schema();
+    detail::schema_guard guard(&detail::schema_type_token<U>, direction);
+    if constexpr (requires { codec<U>::schema(direction); }) {
+        return codec<U>::schema(direction);
+    } else {
+        return codec<U>::schema();
+    }
+}
+
+template<class T>
+[[nodiscard]] Json schema() {
+    return mcp::schema<T>(detail::active_schema_direction);
 }
 
 template<class T>
@@ -297,11 +316,41 @@ void validate_descriptor_value(const Descriptor& descriptor, const Value& value,
     }
 }
 
+template<class D>
+inline constexpr bool accepts_input_v = [] {
+    if constexpr (requires { D::accepts_input; }) return D::accepts_input;
+    return true;
+}();
+
+template<class D>
+inline constexpr bool produces_output_v = [] {
+    if constexpr (requires { D::produces_output; }) return D::produces_output;
+    return true;
+}();
+
+template<class D>
+constexpr bool participates(SchemaDirection direction) {
+    return direction == SchemaDirection::Input ? accepts_input_v<D> : produces_output_v<D>;
+}
+
+template<class D>
+bool output_required(const D& descriptor) {
+    using T = typename D::value_type;
+    if constexpr (is_presence_v<T>) {
+        return descriptor.required();
+    } else if constexpr (is_optional_v<T>) {
+        return !descriptor.allow_omission || descriptor.default_value_storage.has_value();
+    }
+    return true;
+}
+
 template<class Tuple>
-void validate_descriptors(const Tuple& descriptors) {
+void validate_descriptors(const Tuple& descriptors, SchemaDirection direction) {
     std::vector<std::string_view> names;
     std::apply([&](const auto&... descriptor) {
         ([&] {
+            using D = std::remove_cvref_t<decltype(descriptor)>;
+            if (!participates<D>(direction)) return;
             if (descriptor.name.empty()) throw std::logic_error("field and argument names must not be empty");
             if (std::find(names.begin(), names.end(), descriptor.name) != names.end()) {
                 throw std::logic_error("duplicate field or argument name: " + descriptor.name);
@@ -313,25 +362,32 @@ void validate_descriptors(const Tuple& descriptors) {
 }
 
 template<class Tuple>
-Json object_schema(const Tuple& descriptors) {
-    validate_descriptors(descriptors);
+Json object_schema(const Tuple& descriptors, SchemaDirection direction = SchemaDirection::Input) {
+    validate_descriptors(descriptors, direction);
     auto properties = Json::object();
     auto required = Json::array();
     std::apply([&](const auto&... descriptor) {
         ([&] {
-            using value_type = typename std::remove_cvref_t<decltype(descriptor)>::value_type;
-            auto property = mcp::schema<value_type>();
-            apply_descriptor_schema(property, descriptor);
-            if (!descriptor.description.empty()) property["description"] = descriptor.description;
-            if (descriptor.default_value_storage) {
-                auto value = mcp::encode(*descriptor.default_value_storage);
-                // A custom codec must also accept a declared default on input.
-                const auto path = member_path("$default", descriptor.name);
-                validate_descriptor_value(descriptor, mcp::decode<value_type>(value, path), path);
-                property["default"] = std::move(value);
+            using D = std::remove_cvref_t<decltype(descriptor)>;
+            if constexpr (accepts_input_v<D> || produces_output_v<D>) {
+                if (!participates<D>(direction)) return;
+                using V = typename D::value_type;
+                auto property = mcp::schema<V>(direction);
+                apply_descriptor_schema(property, descriptor);
+                if (!descriptor.description.empty()) property["description"] = descriptor.description;
+                if constexpr (accepts_input_v<D>) {
+                    if (direction == SchemaDirection::Input && descriptor.default_value_storage) {
+                        auto value = mcp::encode(*descriptor.default_value_storage);
+                        const auto path = member_path("$default", descriptor.name);
+                        validate_descriptor_value(descriptor, mcp::decode<V>(value, path), path);
+                        property["default"] = std::move(value);
+                    }
+                }
+                properties[descriptor.name] = std::move(property);
+                const bool is_required = direction == SchemaDirection::Input
+                    ? descriptor.required() : output_required(descriptor);
+                if (is_required) required.push_back(descriptor.name);
             }
-            properties[descriptor.name] = std::move(property);
-            if (descriptor.required()) required.push_back(descriptor.name);
         }(), ...);
     }, descriptors);
     return {{"type", "object"}, {"properties", std::move(properties)},
@@ -340,13 +396,14 @@ Json object_schema(const Tuple& descriptors) {
 
 template<class Tuple>
 void validate_object_members(const Json& value, const Tuple& descriptors, const std::string& path) {
-    validate_descriptors(descriptors);
+    validate_descriptors(descriptors, SchemaDirection::Input);
     if (!value.is_object()) throw ValidationError(path, "expected object");
     for (const auto& [name, ignored] : value.items()) {
         (void)ignored;
         bool known = false;
         std::apply([&](const auto&... descriptor) {
-            ((known = known || descriptor.name == name), ...);
+            ((known = known || (accepts_input_v<std::remove_cvref_t<decltype(descriptor)>>
+                                && descriptor.name == name)), ...);
         }, descriptors);
         if (!known) throw ValidationError(member_path(path, name), "unknown property");
     }
@@ -387,39 +444,46 @@ typename Descriptor::value_type read_member(const Json& object, const Descriptor
 
 template<Reflected T>
 struct codec<T> {
-    static Json schema() { return detail::object_schema(describe<T>()); }
+    static Json schema(SchemaDirection direction = detail::active_schema_direction) {
+        return detail::object_schema(describe<T>(), direction);
+    }
     static T decode(const Json& value, std::string path) {
         static_assert(std::default_initializable<T>, "reflected input types must be default constructible");
         detail::validate_object_members(value, describe<T>(), path);
         T result{};
         visit_fields(result, [&](const auto& descriptor, auto& member) {
-            member = detail::read_member(value, descriptor, path);
+            if constexpr (detail::accepts_input_v<std::remove_cvref_t<decltype(descriptor)>>) {
+                member = detail::read_member(value, descriptor, path);
+            }
         });
         return result;
     }
     static Json encode(const T& value) {
-        detail::validate_descriptors(describe<T>());
+        detail::validate_descriptors(describe<T>(), SchemaDirection::Output);
         auto result = Json::object();
         visit_fields(value, [&](const auto& descriptor, const auto& member) {
-            using value_type = typename std::remove_cvref_t<decltype(descriptor)>::value_type;
-            if constexpr (is_optional_v<value_type>) {
-                // An explicit null overrides a default, so preserve it.
-                if (descriptor.allow_omission && !member && !descriptor.default_value_storage) return;
-            }
-            if constexpr (detail::is_presence_v<value_type>) {
-                if (member.is_missing()) {
-                    if (descriptor.required()) {
-                        throw ValidationError(detail::member_path("$", descriptor.name), "required property is missing");
+            using D = std::remove_cvref_t<decltype(descriptor)>;
+            if constexpr (detail::produces_output_v<D>) {
+                using V = typename D::value_type;
+                if constexpr (is_optional_v<V>) {
+                    // An explicit null overrides a default, so preserve it.
+                    if (!member && !detail::output_required(descriptor)) return;
+                }
+                if constexpr (detail::is_presence_v<V>) {
+                    if (member.is_missing()) {
+                        if (detail::output_required(descriptor)) {
+                            throw ValidationError(detail::member_path("$", descriptor.name), "required property is missing");
+                        }
+                        return;
                     }
-                    return;
                 }
-            }
-            if constexpr (detail::BoundedDescriptor<std::remove_cvref_t<decltype(descriptor)>>) {
-                if (descriptor.constraints.lower || descriptor.constraints.upper) {
-                    detail::validate_descriptor_value(descriptor, member, detail::member_path("$", descriptor.name));
+                if constexpr (detail::BoundedDescriptor<D>) {
+                    if (descriptor.constraints.lower || descriptor.constraints.upper) {
+                        detail::validate_descriptor_value(descriptor, member, detail::member_path("$", descriptor.name));
+                    }
                 }
+                result[descriptor.name] = mcp::encode(member);
             }
-            result[descriptor.name] = mcp::encode(member);
         });
         return result;
     }

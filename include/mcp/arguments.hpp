@@ -24,6 +24,8 @@ template<class T>
 
 template<class... Descriptors>
 struct argument_pack {
+    static_assert((detail::accepts_input_v<Descriptors> && ...), "argument descriptors must accept input");
+
     using tuple_type = std::tuple<typename Descriptors::value_type...>;
     using value_types = type_list<typename Descriptors::value_type...>;
     std::tuple<Descriptors...> descriptors;

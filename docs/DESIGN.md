@@ -77,6 +77,33 @@ limites inconsistentes ou defaults fora do contrato. Use as factories
 `mcp::field` e `mcp::arg` para construir os descritores. Eles também
 aceitam construção posicional, mas deixaram de ser agregados.
 
+### Contratos de entrada e saída
+
+Use `mcp::schema<T>(mcp::SchemaDirection::Input)` para obter o contrato de
+leitura e `mcp::schema<T>(mcp::SchemaDirection::Output)` para o contrato de
+escrita. Uma consulta independente sem direção usa o contrato de entrada.
+O registro tipado anuncia cada contrato na posição correspondente de
+`tools/list`.
+
+```cpp
+mcp::field<&Record::credential>("credential").input_only()
+mcp::field<&Record::status>("status").output_only()
+mcp::field<&Record::internal>("internal").ignored()
+```
+
+`input_only()` permite a leitura da propriedade, mas a omite na escrita.
+`output_only()` publica a propriedade na escrita e rejeita sua presença
+na entrada. `ignored()` mantém o descritor disponível à introspecção C++
+e exclui o campo dos dois contratos. Um nome pode pertencer a membros
+distintos se aparecer uma única vez por direção.
+
+Valores default são políticas de leitura. O contrato de saída marca
+como obrigatórias as propriedades que o encoder sempre emite, inclusive
+um membro comum com default de entrada. A direção se propaga para
+schemas aninhados. Codecs customizados podem implementar
+`schema(SchemaDirection)` para declarar contratos diferentes; a
+assinatura `schema()` continua disponível para codecs existentes.
+
 ## Política de conversão
 
 | C++ | Schema | Regra de leitura |

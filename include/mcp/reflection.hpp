@@ -129,9 +129,15 @@ template<Reflected T, auto Member>
     return found;
 }
 
-template<auto Member>
+namespace detail {
+
+enum class field_access { input_output, input_only, output_only, ignored };
+
+} // namespace detail
+
+template<auto Member, detail::field_access Access = detail::field_access::input_output>
 struct field_descriptor : detail::descriptor_metadata<
-    typename member_pointer_traits<decltype(Member)>::value_type, field_descriptor<Member>> {
+    typename member_pointer_traits<decltype(Member)>::value_type, field_descriptor<Member, Access>> {
     static_assert(std::is_member_object_pointer_v<decltype(Member)>,
                   "mcp::field requires a pointer to a data member");
     static_assert(Member != nullptr, "mcp::field requires a nonnull member pointer");
@@ -140,8 +146,30 @@ struct field_descriptor : detail::descriptor_metadata<
     using model_type = typename traits::model_type;
     static constexpr auto member = Member;
 
-    using metadata = detail::descriptor_metadata<value_type, field_descriptor<Member>>;
+    static constexpr bool accepts_input = Access == detail::field_access::input_output
+        || Access == detail::field_access::input_only;
+    static constexpr bool produces_output = Access == detail::field_access::input_output
+        || Access == detail::field_access::output_only;
+
+    using metadata = detail::descriptor_metadata<value_type, field_descriptor<Member, Access>>;
     using metadata::metadata;
+
+    [[nodiscard]] auto input_only() const& { return rebind<detail::field_access::input_only>(*this); }
+    [[nodiscard]] auto input_only() && { return rebind<detail::field_access::input_only>(std::move(*this)); }
+    [[nodiscard]] auto output_only() const& { return rebind<detail::field_access::output_only>(*this); }
+    [[nodiscard]] auto output_only() && { return rebind<detail::field_access::output_only>(std::move(*this)); }
+    [[nodiscard]] auto ignored() const& { return rebind<detail::field_access::ignored>(*this); }
+    [[nodiscard]] auto ignored() && { return rebind<detail::field_access::ignored>(std::move(*this)); }
+
+private:
+    template<detail::field_access Other, class Self>
+    static auto rebind(Self&& self) {
+        field_descriptor<Member, Other> result{std::forward<Self>(self).name,
+            std::forward<Self>(self).description, std::forward<Self>(self).default_value_storage,
+            self.allow_omission};
+        result.constraints = std::forward<Self>(self).constraints;
+        return result;
+    }
 };
 
 template<auto Member>

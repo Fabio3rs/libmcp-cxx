@@ -49,30 +49,24 @@ MCP_CORE_API Json parse_message(std::string_view bytes, std::size_t max_depth = 
 
 namespace detail {
 
-template<class R>
-std::optional<Json> result_schema() {
-    using Value = std::remove_cvref_t<R>;
-    if constexpr (std::is_same_v<Value, ToolResult>) {
-        return std::nullopt;
-    } else if constexpr (std::is_void_v<Value>) {
-        return Json{{"type", "object"}, {"properties", Json::object()},
-                    {"additionalProperties", false}};
-    } else {
-        auto inner = mcp::schema<Value>();
-        if (inner.contains("type") && inner["type"] == "object") return inner;
-        return Json{{"type", "object"}, {"properties", {{"value", std::move(inner)}}},
-                    {"required", Json::array({"value"})}, {"additionalProperties", false}};
-    }
-}
+struct ResultContract {
+    std::optional<Json> schema;
+    bool wrap = false;
+};
 
 template<class R>
-bool wrap_result() {
+ResultContract result_contract() {
     using Value = std::remove_cvref_t<R>;
-    if constexpr (std::is_void_v<Value> || std::is_same_v<Value, ToolResult>) {
-        return false;
+    if constexpr (std::is_same_v<Value, ToolResult>) {
+        return {};
+    } else if constexpr (std::is_void_v<Value>) {
+        return {Json{{"type", "object"}, {"properties", Json::object()},
+                     {"additionalProperties", false}}, false};
     } else {
-        auto inner = mcp::schema<Value>();
-        return !inner.contains("type") || inner["type"] != "object";
+        auto inner = mcp::schema<Value>(SchemaDirection::Output);
+        if (inner.contains("type") && inner["type"] == "object") return {std::move(inner), false};
+        return {Json{{"type", "object"}, {"properties", {{"value", std::move(inner)}}},
+                     {"required", Json::array({"value"})}, {"additionalProperties", false}}, true};
     }
 }
 
@@ -110,10 +104,9 @@ public:
     Server& add_tool(std::string name, std::string description, F&& callback) {
         using Fn = std::decay_t<F>;
         using R = std::invoke_result_t<Fn&, Args>;
-        auto input = mcp::schema<Args>();
-        auto output = detail::result_schema<R>();
-        const bool wrap = detail::wrap_result<R>();
-        auto handler = [fn = Fn(std::forward<F>(callback)), wrap](const Json& args) mutable {
+        auto input = mcp::schema<Args>(SchemaDirection::Input);
+        auto output = detail::result_contract<R>();
+        auto handler = [fn = Fn(std::forward<F>(callback)), wrap = output.wrap](const Json& args) mutable {
             auto decoded = mcp::decode<Args>(args, "$.arguments");
             if constexpr (std::is_void_v<R>) {
                 std::invoke(fn, std::move(decoded));
@@ -123,7 +116,7 @@ public:
             }
         };
         return add_raw_tool(std::move(name), std::move(description), std::move(input),
-                            std::move(handler), std::move(output));
+                            std::move(handler), std::move(output.schema));
     }
 
     template<class... D, class F>
@@ -133,9 +126,8 @@ public:
         using Fn = std::decay_t<F>;
         using R = std::invoke_result_t<Fn&, typename D::value_type...>;
         auto input = args.schema();
-        auto output = detail::result_schema<R>();
-        const bool wrap = detail::wrap_result<R>();
-        auto handler = [fn = Fn(std::forward<F>(callback)), args = std::move(args), wrap]
+        auto output = detail::result_contract<R>();
+        auto handler = [fn = Fn(std::forward<F>(callback)), args = std::move(args), wrap = output.wrap]
                        (const Json& json) mutable {
             auto values = args.decode(json, "$.arguments");
             if constexpr (std::is_void_v<R>) {
@@ -146,7 +138,7 @@ public:
             }
         };
         return add_raw_tool(std::move(name), std::move(description), std::move(input),
-                            std::move(handler), std::move(output));
+                            std::move(handler), std::move(output.schema));
     }
 
     // Registration freezes at the first dispatch. Session is caller-owned and
