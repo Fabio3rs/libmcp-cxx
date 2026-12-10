@@ -32,6 +32,19 @@ Os testes são testes dos protótipos, sem certificação externa de conformidad
 
 ## Escopo dos testes
 
+### Componentes CMake instalados
+
+O consumidor externo solicitou somente o componente `module`. O pacote
+carregou também os targets `mcp::stdio` e `mcp::core`, e o programa com
+`import mcp;` compilou e executou com Clang 23.1.2.
+
+Em uma instalação separada com HTTP e dependências externas, o consumidor
+encontrou o cpp-httplib 0.20.1 via pkg-config, compilou e executou com GCC 14.
+Com o cpp-httplib indisponível, `OPTIONAL_COMPONENTS http` manteve
+`mcp::stdio` disponível e deixou `mcp::http` ausente. Uma solicitação
+obrigatória de HTTP indicou a dependência ausente, e uma consulta seguinte
+ao componente stdio na mesma configuração funcionou.
+
 ### Lifetime e análise estática
 
 Em 2026-12-10, o build compartilhado com HTTP e Clang 23.1.2 passou nos
