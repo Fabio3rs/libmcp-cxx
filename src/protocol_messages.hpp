@@ -146,16 +146,14 @@ inline std::optional<InitializeResult> read_initialize_result(const Json& wire) 
     const auto implementation = read_implementation(*server);
     if (!implementation) return std::nullopt;
 
-    ServerCapabilities parsed;
-    if (const auto tools = capabilities->find("tools"); tools != capabilities->end()) {
-        if (!tools->is_object()) return std::nullopt;
-        parsed.tools.emplace();
-        if (const auto changed = tools->find("listChanged"); changed != tools->end()) {
-            if (!changed->is_boolean()) return std::nullopt;
-            parsed.tools->list_changed = changed->get<bool>();
-        }
-    }
-    return InitializeResult{*version, parsed, *implementation};
+    const auto tools = capabilities->find("tools");
+    if (tools == capabilities->end()) return InitializeResult{*version, {}, *implementation};
+    if (!tools->is_object()) return std::nullopt;
+
+    const auto changed = tools->find("listChanged");
+    if (changed == tools->end()) return InitializeResult{*version, {ToolsCapability{}}, *implementation};
+    if (!changed->is_boolean()) return std::nullopt;
+    return InitializeResult{*version, {ToolsCapability{changed->get<bool>()}}, *implementation};
 }
 
 inline Json write_result(const InitializeResult& result) {

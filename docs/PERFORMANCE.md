@@ -43,6 +43,43 @@ The fixture verifies initialization and an echo round trip before timing. The
 measurements cover single-threaded server work. Transport and build measurements
 and per-request allocation counts use the separate procedures below.
 
+## Native Lab profiling
+
+The Release benchmark with GCC 14 and static libraries was profiled using
+the existing `mcp_server_bench 1` workload. It executes all benchmark rows,
+including the workload checks and warmup for each row.
+
+```sh
+export PERF_BIN=/usr/lib/linux-tools/6.14.0-37-generic/perf
+bench=build/perf/mcp_server_bench
+"$PERF_BIN" stat -r 3 -e task-clock,cycles,instructions -- "$bench" 1
+"$PERF_BIN" record -F 999 --call-graph dwarf -o build/perf/perf.data -- "$bench" 1
+"$PERF_BIN" report --stdio --no-children -i build/perf/perf.data
+valgrind --tool=callgrind --callgrind-out-file=build/perf/callgrind.out "$bench" 1
+callgrind_annotate --inclusive=no build/perf/callgrind.out
+valgrind --tool=dhat --dhat-out-file=build/perf/dhat.json "$bench" 1
+```
+
+Three runs averaged 686 ms of task-clock, 3.20 billion cycles and
+10.55 billion instructions. The recording captured 708 cycle samples
+with no lost samples. JSON value destruction accounted for 8.7% of
+self samples, while `malloc` and `_int_free` accounted for 6.9% and
+6.3%. Kernel symbol resolution was restricted in the Native Lab. These
+are aggregate measurements across rows, so they do not assign costs to
+an individual request or transport.
+
+Callgrind 3.22.0 counted 10.68 billion instruction references on the same
+workload. `_int_free` and `malloc` accounted for 8.9% and 6.7% of
+exclusive instruction references. Use Valgrind reports for attribution
+and allocation accounting. The native elapsed times above came from
+`perf stat`.
+
+DHAT counted 1,313,296,552 bytes over 15,977,095 allocations across the
+whole run. At the global heap peak, 1,208,928 bytes were live in 16,063
+blocks. No blocks remained live at process exit. These counts include
+benchmark setup and warmup. The instrumented per-operation counts below
+use a separate measurement boundary.
+
 ## Initial measurement
 
 Native Lab, AMD Ryzen 9 5900X (24 logical CPUs visible), x86-64 Linux
