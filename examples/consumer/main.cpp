@@ -10,11 +10,24 @@
 
 int main() {
     mcp::Server server{"installed-consumer", "0.1.0"};
+    server.tool("failure", mcp::args(), [] { throw mcp::ToolError("error from the consumer"); });
     std::istringstream input{"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"};
     std::ostringstream output;
     if (mcp::run_stdio(server, input, output) != 0) return 1;
     const auto response = mcp::Json::parse(output.str());
     if (!response.contains("result") || response.at("id") != 1) return 2;
+    try {
+        (void)mcp::parse_message("{");
+        return 3;
+    } catch (const mcp::ParseError&) {
+    }
+    auto session = mcp::Session{mcp::Session::Phase::ready};
+    const auto reply = server.dispatch(session, {
+        {"jsonrpc", "2.0"}, {"id", 2}, {"method", "tools/call"},
+        {"params", {{"name", "failure"}}},
+    });
+    if (!reply || reply->at("result").at("content").at(0).at("text") != "error from the consumer")
+        return 4;
 #ifdef MCP_CONSUMER_HTTP
     auto http_server = std::make_shared<mcp::Server>("installed-http-consumer", "0.1.0");
     mcp::HttpTransport transport{http_server};

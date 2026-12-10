@@ -7,6 +7,8 @@
 #  else
 #    define MCP_CORE_API __declspec(dllimport)
 #  endif
+#elif defined(MCP_CORE_SHARED) && (defined(__GNUC__) || defined(__clang__))
+#  define MCP_CORE_API __attribute__((visibility("default")))
 #else
 #  define MCP_CORE_API
 #endif
@@ -16,6 +18,8 @@
 #  else
 #    define MCP_STDIO_API __declspec(dllimport)
 #  endif
+#elif defined(MCP_STDIO_SHARED) && (defined(__GNUC__) || defined(__clang__))
+#  define MCP_STDIO_API __attribute__((visibility("default")))
 #else
 #  define MCP_STDIO_API
 #endif
@@ -25,6 +29,8 @@
 #  else
 #    define MCP_HTTP_API __declspec(dllimport)
 #  endif
+#elif defined(MCP_HTTP_SHARED) && (defined(__GNUC__) || defined(__clang__))
+#  define MCP_HTTP_API __attribute__((visibility("default")))
 #else
 #  define MCP_HTTP_API
 #endif

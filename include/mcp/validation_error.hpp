@@ -1,12 +1,14 @@
 #pragma once
 
+#include <mcp/api.hpp>
+
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace mcp {
 
-class ValidationError : public std::runtime_error {
+class MCP_CORE_API ValidationError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 

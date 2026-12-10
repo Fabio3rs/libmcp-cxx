@@ -21,7 +21,7 @@ struct Session {
     ProtocolVersion version = default_protocol_version;
 };
 
-class ParseError : public std::runtime_error {
+class MCP_CORE_API ParseError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };

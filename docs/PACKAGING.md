@@ -327,3 +327,17 @@ Para executar o teste via SDK oficial Python sobre o pacote estático:
   --auto-link --modules --static --cxxflag=-std=c++23 \
   examples/cxx_execute_module_server.cpp
 ```
+
+### Símbolos em bibliotecas compartilhadas
+
+Os builds compartilhados usam visibilidade oculta por padrão quando o
+toolchain oferece esse recurso. As declarações com `MCP_CORE_API`,
+`MCP_STDIO_API` e `MCP_HTTP_API` são marcadas para exportação, incluindo os
+tipos de exceção que podem atravessar a fronteira entre aplicação e SDK.
+Algumas instanciações da biblioteca padrão continuam visíveis. Os
+consumidores continuam sujeitos à compatibilidade de compilador,
+biblioteca padrão e dependências exigida pela ABI C++ da biblioteca.
+
+No Native Lab, `nm -D --defined-only` em GCC 13 Release contou 280 → 71
+símbolos definidos no core, 70 → 12 no stdio e 845 → 170 no HTTP. O
+comparador interno de schemas deixou de aparecer na tabela dinâmica.

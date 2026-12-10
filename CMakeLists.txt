@@ -51,6 +51,12 @@ function(mcp_configure_library target component)
   target_compile_definitions(${target} PRIVATE "MCP_${component_upper}_BUILD")
   if(MCP_BUILD_SHARED)
     target_compile_definitions(${target} PUBLIC "MCP_${component_upper}_SHARED")
+    get_target_property(_library_type ${target} TYPE)
+    if(_library_type STREQUAL "SHARED_LIBRARY")
+      set_target_properties(${target} PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN YES)
+    endif()
     if(NOT DEFINED CMAKE_INSTALL_RPATH)
       if(APPLE)
         set_target_properties(${target} PROPERTIES INSTALL_RPATH "@loader_path")

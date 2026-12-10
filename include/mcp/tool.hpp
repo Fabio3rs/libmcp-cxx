@@ -22,7 +22,7 @@ namespace mcp {
 
 // Throw ToolError for a useful business error safe to show to the client.
 // Unexpected std::exceptions become a generic error; what() is not exposed.
-class ToolError : public std::runtime_error {
+class MCP_CORE_API ToolError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
