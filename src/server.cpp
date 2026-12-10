@@ -270,7 +270,7 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request, std:
             return fail(-32602, "initialize requires protocolVersion, capabilities and clientInfo");
         const auto version = parse_protocol_version(initialize->requested_version).value_or(default_protocol_version);
         auto reply = success(id, protocol::write_result(protocol::InitializeResult{
-            version, {false}, {impl_->name, impl_->version}}));
+            version, {protocol::ToolsCapability{false}}, {impl_->name, impl_->version}}));
         session.version = version;
         session.phase = Session::Phase::initialized;
         return reply;

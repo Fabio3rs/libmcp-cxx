@@ -30,6 +30,12 @@ o retorno por referência e materializa a projeção sob demanda, o que permite
 falhas de alocação na primeira chamada. `structuredContent` segue aceitando
 objetos JSON para os payloads das tools.
 
+O cliente decodifica o resultado de inicialização no mesmo tipo interno
+que o servidor serializa. Ele valida o objeto opcional `capabilities.tools`
+e o booleano opcional `listChanged` antes de confirmar a sessão. O JSON
+retornado por `initialize()` preserva campos de extensão e metadados.
+[Schema MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/schema#servercapabilities)
+
 O estado da sessão registra a revisão negociada. Callbacks registrados com
 argumentos explícitos, structs ou contratos podem receber `const RequestContext&`
 como primeiro parâmetro, sem incluir o contexto no schema da tool. O contexto

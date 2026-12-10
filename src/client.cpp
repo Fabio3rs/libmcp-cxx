@@ -102,15 +102,12 @@ Json Client::initialize(std::string name, std::string version) {
         {"protocolVersion", protocol_version}, {"capabilities", Json::object()},
         {"clientInfo", {{"name", std::move(name)}, {"version", std::move(version)}}},
     });
-    const auto* advertised = protocol::read_string(result, "protocolVersion");
-    const auto negotiated = advertised ? parse_protocol_version(*advertised) : std::nullopt;
-    if (!negotiated || !object_member(result, "capabilities") || !object_member(result, "serverInfo") ||
-        !protocol::read_string(result["serverInfo"], "name") ||
-        !protocol::read_string(result["serverInfo"], "version")) {
+    const auto negotiated = protocol::read_initialize_result(result);
+    if (!negotiated) {
         failed_ = true;
         throw CallError(CallError::Kind::protocol, "Invalid or unsupported initialize result", {}, std::move(result));
     }
-    version_ = *negotiated;
+    version_ = negotiated->version;
     send({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
     ready_ = true;
     return result;

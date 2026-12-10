@@ -138,6 +138,43 @@ void test_client_errors() {
     client.ping();
 }
 
+void test_initialize_result() {
+    const auto exercise = [](mcp::Json capabilities, bool accepted) {
+        const mcp::Json result = {{"protocolVersion", mcp::protocol_version},
+            {"capabilities", std::move(capabilities)},
+            {"serverInfo", {{"name", "peer"}, {"version", "1"}}},
+            {"_meta", {{"extension", true}}}};
+        unsigned notifications = 0;
+        std::optional<mcp::Json> pending;
+        mcp::Client client({
+            [&](const mcp::Json& message, std::optional<mcp::ProtocolVersion>) {
+                if (message.contains("id"))
+                    pending = mcp::Json{{"jsonrpc", "2.0"}, {"id", message.at("id")}, {"result", result}};
+                else if (message.at("method") == "notifications/initialized")
+                    ++notifications;
+            },
+            [&] { return std::exchange(pending, std::nullopt); },
+        });
+        if (accepted) {
+            check(client.initialize("test", "1") == result && notifications == 1,
+                  "client preserves capability and metadata extensions after negotiation");
+        } else {
+            bool rejected = false;
+            try { (void)client.initialize("test", "1"); }
+            catch (const mcp::CallError& error) {
+                rejected = error.kind() == mcp::CallError::Kind::protocol && error.data() == result;
+            }
+            check(rejected && notifications == 0,
+                  "client rejects malformed tools capability before acknowledging initialization");
+        }
+    };
+    exercise({{"extension", mcp::Json::array({1, 2})}}, true);
+    exercise({{"tools", mcp::Json::object()}}, true);
+    exercise({{"tools", {{"listChanged", false}, {"extension", 1}}}}, true);
+    exercise({{"tools", true}}, false);
+    exercise({{"tools", {{"listChanged", "false"}}}}, false);
+}
+
 void test_binding() {
     const auto in = mcp::Json{{"type", "object"}, {"properties", mcp::Json::object()}};
     const auto out = mcp::Json{{"type", "object"}, {"required", {"value"}}, {"additionalProperties", false},
@@ -595,6 +632,7 @@ int main() {
     try {
         test_request_context();
         test_client_errors();
+        test_initialize_result();
         test_binding();
         test_registry_publication();
         test_tool_execution_policy();

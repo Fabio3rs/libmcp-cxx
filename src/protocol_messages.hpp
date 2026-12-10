@@ -78,7 +78,8 @@ inline Incoming read_envelope(const Json& wire) {
 
 struct Implementation { std::string_view name; std::string_view version; };
 struct ClientCapabilities { const Json& advertised; };
-struct ServerCapabilities { bool tool_list_changed; };
+struct ToolsCapability { std::optional<bool> list_changed; };
+struct ServerCapabilities { std::optional<ToolsCapability> tools; };
 struct InitializeRequest {
     std::string_view requested_version;
     ClientCapabilities capabilities;
@@ -91,16 +92,22 @@ inline const std::string* read_string(const Json& object, std::string_view key) 
     return &it->get_ref<const std::string&>();
 }
 
+inline std::optional<Implementation> read_implementation(const Json& object) {
+    const auto* name = read_string(object, "name");
+    const auto* version = read_string(object, "version");
+    if (!name || !version) return std::nullopt;
+    return Implementation{*name, *version};
+}
+
 inline std::optional<InitializeRequest> read_initialize(const Json& params) {
     const auto* version = read_string(params, "protocolVersion");
     const auto capabilities = params.find("capabilities");
     const auto client = params.find("clientInfo");
     if (!version || capabilities == params.end() || !capabilities->is_object() ||
         client == params.end() || !client->is_object()) return std::nullopt;
-    const auto* name = read_string(*client, "name");
-    const auto* release = read_string(*client, "version");
-    if (!name || !release) return std::nullopt;
-    return InitializeRequest{*version, {*capabilities}, {*name, *release}};
+    const auto implementation = read_implementation(*client);
+    if (!implementation) return std::nullopt;
+    return InitializeRequest{*version, {*capabilities}, *implementation};
 }
 
 struct InitializeResult {
@@ -109,9 +116,37 @@ struct InitializeResult {
     Implementation server;
 };
 
+inline std::optional<InitializeResult> read_initialize_result(const Json& wire) {
+    const auto* advertised = read_string(wire, "protocolVersion");
+    const auto version = advertised ? parse_protocol_version(*advertised) : std::nullopt;
+    const auto capabilities = wire.find("capabilities");
+    const auto server = wire.find("serverInfo");
+    if (!version || capabilities == wire.end() || !capabilities->is_object() || server == wire.end())
+        return std::nullopt;
+    const auto implementation = read_implementation(*server);
+    if (!implementation) return std::nullopt;
+
+    ServerCapabilities parsed;
+    if (const auto tools = capabilities->find("tools"); tools != capabilities->end()) {
+        if (!tools->is_object()) return std::nullopt;
+        parsed.tools.emplace();
+        if (const auto changed = tools->find("listChanged"); changed != tools->end()) {
+            if (!changed->is_boolean()) return std::nullopt;
+            parsed.tools->list_changed = changed->get<bool>();
+        }
+    }
+    return InitializeResult{*version, parsed, *implementation};
+}
+
 inline Json write_result(const InitializeResult& result) {
+    auto capabilities = Json::object();
+    if (const auto& tools = result.capabilities.tools) {
+        auto advertised = Json::object();
+        if (tools->list_changed) advertised["listChanged"] = *tools->list_changed;
+        capabilities["tools"] = std::move(advertised);
+    }
     return {{"protocolVersion", protocol_version_name(result.version)},
-            {"capabilities", {{"tools", {{"listChanged", result.capabilities.tool_list_changed}}}}},
+            {"capabilities", std::move(capabilities)},
             {"serverInfo", {{"name", result.server.name}, {"version", result.server.version}}}};
 }
 
