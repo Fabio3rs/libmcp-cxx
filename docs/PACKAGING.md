@@ -216,6 +216,10 @@ extraídos e os builds de consumidores ficam em `--build-dir`.
 O CPack também recebe configuração de pacote de fontes. Builds, prefixos de
 staging, arquivos compactados, presets locais gerados e caches Python são
 excluídos dessa configuração.
+No CI Linux, os arquivos de fontes TGZ e ZIP passam pela conferência do
+manifesto após extração. Cada árvore extraída também passa por um build
+Release de stdio e pelos testes nativos de tipagem e protocolo, com o
+download de dependências desabilitado.
 
 A validação de empacotamento incluiu:
 

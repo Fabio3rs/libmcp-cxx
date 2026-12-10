@@ -54,18 +54,24 @@ jobs:
         run: |
           read -r -a flags <<< "$VERIFY_FLAGS"
           python scripts/verify.py --python-sdk --build-dir build/ci --archives-dir build/packages "${flags[@]}"
-      - name: Build CPack source archives
+      - name: Build and test CPack source archives
+        if: matrix.variant == 'http'
         run: |
-          if [[ "$VARIANT" == http ]]; then
-            cpack --config build/ci/CPackSourceConfig.cmake -B build/packages -G 'TGZ;ZIP'
-            for archive in build/packages/*-Source.tar.gz build/packages/*-Source.zip; do
-              unpacked="$(mktemp -d "$RUNNER_TEMP/mcp-source.XXXXXX")"
-              cmake -E chdir "$unpacked" cmake -E tar xf "$PWD/$archive"
-              (cd "$unpacked"/*-Source && sha256sum --check --quiet SHA256SUMS)
-            done
+          cpack --config build/ci/CPackSourceConfig.cmake -B build/packages -G 'TGZ;ZIP'
+          dependencies=(-DMCP_FETCH_DEPENDENCIES=OFF)
+          if [[ -f build/ci/_deps/mcp_json-build/nlohmann/json.hpp ]]; then
+            dependencies+=("-DMCP_JSON_SOURCE_DIR=$PWD/build/ci/_deps/mcp_json-build")
           fi
-        env:
-          VARIANT: ${{ matrix.variant }}
+          for archive in build/packages/*-Source.tar.gz build/packages/*-Source.zip; do
+            unpacked="$(mktemp -d "$RUNNER_TEMP/mcp-source.XXXXXX")"
+            cmake -E chdir "$unpacked" cmake -E tar xf "$PWD/$archive"
+            source=("$unpacked"/*-Source)
+            (cd "${source[0]}" && sha256sum --check --quiet SHA256SUMS)
+            cmake -S "${source[0]}" -B "$unpacked/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DMCP_BUILD_EXAMPLES=OFF -DMCP_BUILD_TESTS=ON "${dependencies[@]}"
+            cmake --build "$unpacked/build" --parallel 2
+            ctest --test-dir "$unpacked/build" --output-on-failure
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mcp-cpp-linux-${{ matrix.variant }}
