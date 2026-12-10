@@ -192,6 +192,41 @@ rejeita chaves equivalentes segundo o comparador do container.
 `additionalProperties` publica o contrato de cada valor.
 [JSON Schema para propriedades adicionais](https://json-schema.org/understanding-json-schema/reference/object#additionalproperties)
 
+### Enums e variantes com tags
+
+Especialize `mcp::enum_traits<E>::values` com uma tabela `constexpr`
+de entradas `mcp::enum_entry{E::valor, "nome"}`. O codec publica
+`type: string` e `enum`, e usa os mesmos nomes na leitura e na
+escrita. Os nomes e valores da tabela devem ser únicos. Um valor C++
+fora da tabela gera erro ao ser codificado.
+
+Para `std::variant<Ts...>`, especialize `mcp::variant_tags<V>::names`
+com um nome estável por alternativa, em ordem de índice. No JSON, a
+variante usa `[tag, valor]`. O leitor escolhe a alternativa pela tag
+antes de ler o valor. Isso permite variantes com tipos repetidos.
+Uma alternativa `std::monostate` usa `null` como valor. O schema
+combina as alternativas com `oneOf` e um `const` para cada tag.
+[JSON Schema para alternativas exclusivas](https://json-schema.org/understanding-json-schema/reference/combining#oneof)
+
+```cpp
+enum class Mode { fast, reliable };
+
+template<> struct mcp::enum_traits<Mode> {
+    inline static constexpr std::array values{
+        mcp::enum_entry{Mode::fast, "fast"},
+        mcp::enum_entry{Mode::reliable, "reliable"},
+    };
+};
+
+using Setting = std::variant<int, Mode>;
+
+template<> struct mcp::variant_tags<Setting> {
+    inline static constexpr std::array<std::string_view, 2> names{"number", "mode"};
+};
+```
+
+Variantes sem essa tabela ainda precisam de um codec customizado.
+
 ## Política de conversão
 
 | C++ | Schema | Regra de leitura |

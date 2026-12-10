@@ -3,8 +3,10 @@
 #endif
 #include <array>
 #include <optional>
+#include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 
 import mcp;
 
@@ -58,10 +60,25 @@ struct IntegerWriter {
 
 static_assert(mcp::Encodable<int, IntegerWriter>);
 
+enum class Mode { compact };
+using Option = std::variant<int, Mode>;
+
+template<>
+struct mcp::enum_traits<Mode> {
+    inline static constexpr std::array values{mcp::enum_entry{Mode::compact, "compact"}};
+};
+
+template<>
+struct mcp::variant_tags<Option> {
+    inline static constexpr std::array<std::string_view, 2> names{"number", "mode"};
+};
+
 int main() {
     IntegerWriter writer;
     mcp::write_value(writer, 21);
     if (writer.written != 21) return 1;
+    const Option option = Mode::compact;
+    if (mcp::decode<Option>(mcp::encode(option)) != option) return 1;
     const auto tuple = std::tuple{1, false};
     if (mcp::decode<decltype(tuple)>(mcp::encode(tuple)) != tuple) return 1;
     const auto sequence = mcp::encode(std::array<int, 2>{1, 2});

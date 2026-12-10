@@ -13,6 +13,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -139,6 +140,51 @@ struct RecordIo {
     int output_only = 9;
 };
 
+enum class Mode { fast, reliable };
+enum class Unmapped { value };
+enum class InvalidNames { one, two };
+using Choice = std::variant<int, int, Mode, std::monostate>;
+using Token = std::variant<std::monostate, std::string, int>;
+
+struct TokenReader {
+    std::span<const Token> input;
+    const Token* token = nullptr;
+    std::size_t position = 0;
+
+    std::optional<std::size_t> begin_array() {
+        position = 0;
+        return std::nullopt;
+    }
+    std::optional<TokenReader> next_element() {
+        if (position == input.size()) return std::nullopt;
+        return TokenReader{{}, &input[position++]};
+    }
+    std::runtime_error error(std::string message) const { return std::runtime_error(std::move(message)); }
+    bool try_read_null() const { return std::holds_alternative<std::monostate>(*token); }
+    std::string read_string() const { return std::get<std::string>(*token); }
+
+    template<std::same_as<int> T>
+    T read_integer() const { return std::get<int>(*token); }
+};
+
+struct TokenWriter {
+    std::vector<Token>& output;
+    std::size_t index = 0;
+
+    void begin_array(std::size_t size) {
+        output.clear();
+        output.reserve(size);
+    }
+    TokenWriter append_element() {
+        output.emplace_back();
+        return {output, output.size() - 1};
+    }
+    void end_array() {}
+    void write_null() { output.at(index) = std::monostate{}; }
+    void write_string(std::string_view value) { output.at(index) = std::string(value); }
+    void write_integer(int value) { output.at(index) = value; }
+};
+
 struct UnsupportedCodec {};
 
 struct HiddenValue { std::unique_ptr<int> secret = std::make_unique<int>(73); };
@@ -193,6 +239,35 @@ struct Recursive {
 };
 
 } // namespace
+
+template<>
+struct mcp::enum_traits<Mode> {
+    inline static constexpr std::array values{
+        mcp::enum_entry{Mode::fast, "fast"},
+        mcp::enum_entry{Mode::reliable, "reliable"},
+    };
+};
+
+template<>
+struct mcp::enum_traits<InvalidNames> {
+    inline static constexpr std::array values{
+        mcp::enum_entry{InvalidNames::one, "same"},
+        mcp::enum_entry{InvalidNames::two, "same"},
+    };
+};
+
+template<>
+struct mcp::variant_tags<Choice> {
+    inline static constexpr std::array<std::string_view, 4> names{"left", "right", "mode", "empty"};
+};
+
+static_assert(mcp::variant_traits<const Choice&>::size == 4);
+static_assert(std::same_as<mcp::variant_traits<Choice>::alternative_type<2>, Mode>);
+static_assert(!mcp::SchemaProvider<Unmapped>);
+static_assert(!mcp::SchemaProvider<std::variant<int, std::string>>);
+static_assert(!mcp::detail::valid_enum_names<InvalidNames>());
+static_assert(mcp::Decodable<Choice, TokenReader>);
+static_assert(mcp::Encodable<Choice, TokenWriter>);
 
 template<>
 struct mcp::codec<NumericId> {
@@ -363,10 +438,39 @@ int main(int argc, char** argv) {
                 {"empty_tuple", mcp::schema<std::tuple<>>()},
                 {"map", mcp::schema<std::map<std::string, std::optional<int>>>()},
                 {"unordered_map", mcp::schema<std::unordered_map<std::string, std::pair<int, int>>>()},
+                {"enum", mcp::schema<Mode>()},
+                {"variant", mcp::schema<Choice>()},
             }.dump() << '\n';
             return 0;
         }
 
+        {
+            check(mcp::encode(Mode::fast) == "fast" && mcp::decode<Mode>(Json("reliable")) == Mode::reliable,
+                  "enum round-trips declared strings");
+            rejects([] { (void)mcp::decode<Mode>(Json("unknown"), "$.mode"); }, "$.mode");
+            rejects([] { (void)mcp::decode<Mode>(Json(0)); }, "expected string");
+            rejects([] { (void)mcp::encode(static_cast<Mode>(9)); }, "undeclared enum value");
+            const Choice right(std::in_place_index<1>, 42);
+            check(mcp::encode(right) == Json::array({"right", 42}), "variant uses its declared alternative tag");
+            const auto selected = mcp::decode<Choice>(Json::array({"left", 42}));
+            check(selected.index() == 0 && std::get<0>(selected) == 42, "tag selects between duplicate types");
+            check(mcp::decode<Choice>(Json::array({"right", 42})).index() == 1, "second tag selects second index");
+            check(std::get<2>(mcp::decode<Choice>(Json::array({"mode", "fast"}))) == Mode::fast,
+                  "nested enum variant payload");
+            check(mcp::decode<Choice>(Json::array({"empty", nullptr})).index() == 3,
+                  "monostate payload uses null");
+            rejects([] { (void)mcp::decode<Choice>(Json::array({"absent", 1})); }, "unknown variant tag");
+            rejects([] { (void)mcp::decode<Choice>(Json::array({"right", false}), "$.v"); }, "$.v[1]");
+            rejects([] { (void)mcp::decode<Choice>(Json::array({"right"})); }, "length 2");
+            rejects([] { (void)mcp::decode<Choice>(Json::array({"empty", 0})); }, "expected null");
+            check(mcp::schema<Choice>().at("oneOf").at(1).at("prefixItems").at(0).at("const") == "right",
+                  "variant schema uses the same tag table");
+            std::vector<Token> tokens;
+            TokenWriter writer{tokens};
+            mcp::write_value(writer, right);
+            TokenReader reader{tokens};
+            check(mcp::read_value<Choice>(reader) == right, "tagged variant round-trips without a JSON backend");
+        }
         {
             using Product = std::tuple<int, std::string, std::optional<int>>;
             const Product item{7, "text", std::nullopt};

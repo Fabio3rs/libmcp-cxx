@@ -19,6 +19,10 @@ def verify_container_schemas(executable):
         "map": [({"λ": None, "x": 2.0}, True), ({"x": True}, False), ([], False)],
         "unordered_map": [({"x": [1, 2]}, True), ({"x": [1]}, False),
                           ({"x": [1, 2, 3]}, False), ({"x": [1, "s"]}, False)],
+        "enum": [("fast", True), ("reliable", True), (0, False), ("unknown", False)],
+        "variant": [(["left", 1], True), (["right", 1], True), (["mode", "reliable"], True),
+                    (["empty", None], True), (["right"], False), (["mode", 1], False),
+                    (["empty", None, 0], False), (["unknown", 1], False), (["right", True], False)],
     }
     for name, values in cases.items():
         schema = schemas[name]
@@ -26,7 +30,7 @@ def verify_container_schemas(executable):
         validator = Draft202012Validator(schema)
         for value, valid in values:
             assert validator.is_valid(value) == valid, (name, value, valid)
-    print(f"schema contract: {len(schemas)} container schemas passed")
+    print(f"schema contract: {len(schemas)} codec schemas passed")
 
 
 def main():

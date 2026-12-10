@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mcp/detail/alternative_codec.hpp>
 #include <mcp/detail/json_value_io.hpp>
 #include <mcp/detail/object_codec.hpp>
 #include <mcp/detail/sequence_codec.hpp>
@@ -126,6 +127,33 @@ struct codec<T> : detail::json_value_codec<T> {
 template<>
 struct codec<std::string> : detail::json_value_codec<std::string> {
     static Json schema() { return {{"type", "string"}}; }
+};
+
+template<detail::NamedEnum E>
+struct codec<E> : detail::json_value_codec<E, detail::named_enum_codec<E>> {
+    static Json schema() {
+        auto names = Json::array();
+        for (const auto& entry : enum_traits<E>::values) names.push_back(entry.name);
+        return {{"type", "string"}, {"enum", std::move(names)}};
+    }
+};
+
+template<>
+struct codec<std::monostate> : detail::json_value_codec<std::monostate, detail::monostate_codec> {
+    static Json schema() { return {{"type", "null"}}; }
+};
+
+template<class... Ts> requires detail::TaggedVariant<std::variant<Ts...>>
+struct codec<std::variant<Ts...>> : detail::json_value_codec<
+    std::variant<Ts...>, detail::tagged_variant_codec<Ts...>> {
+    static Json schema() requires (SchemaProvider<Ts> && ...) {
+        using Codec = detail::tagged_variant_codec<Ts...>;
+        auto alternatives = Json::array();
+        std::size_t index = 0;
+        (alternatives.push_back(Json{{"prefixItems", Json::array({
+                Json{{"const", Codec::names[index++]}}, mcp::schema<Ts>()})}}), ...);
+        return {{"type", "array"}, {"minItems", 2}, {"maxItems", 2}, {"oneOf", std::move(alternatives)}};
+    }
 };
 
 template<class T>
