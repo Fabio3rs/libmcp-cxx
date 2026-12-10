@@ -69,6 +69,11 @@ Essa seleção terminou sem diagnósticos nas seis unidades de tradução da
 biblioteca. Ela cobre os headers analisados a partir dessas unidades. Os
 testes de compilação exercitam o contrato do template `Client::bind()`.
 
+A visitação de rvalues encaminha o modelo a cada accessor para preservar
+a categoria do campo visitado. O teste move um campo de um provider por
+índice e verifica os campos seguintes. A exceção pontual do check
+`bugprone-use-after-move` corresponde a esse contrato de visitação.
+
 ### Includes públicos
 
 Os 20 headers em `include/mcp/` compilaram individualmente como único

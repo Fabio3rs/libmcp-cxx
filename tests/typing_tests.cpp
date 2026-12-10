@@ -1261,6 +1261,20 @@ int main(int argc, char** argv) {
             visited += *token;
         });
         check(visited == 5, "typed visitor accepts move-only functor");
+        IndexedRecord indexed{{"move me", IndexedChild{{7}}, true}};
+        std::string moved_field;
+        mcp::visit_fields(std::move(indexed), [&](const auto&, auto&& member) {
+            using Member = decltype(member);
+            static_assert(std::is_rvalue_reference_v<Member>);
+            if constexpr (std::same_as<std::remove_cvref_t<Member>, std::string>) {
+                moved_field = std::move(member);
+            } else if constexpr (std::same_as<std::remove_cvref_t<Member>, IndexedChild>) {
+                check(mcp::get_field<0>(member) == 7, "later indexed field survives moving another field");
+            } else if constexpr (std::same_as<std::remove_cvref_t<Member>, bool>) {
+                check(member, "independent indexed field retains its value");
+            }
+        });
+        check(moved_field == "move me", "rvalue visitation supports moving individual indexed fields");
 
         std::cout << "typing_tests: " << checks << " checks passed\n";
         return 0;

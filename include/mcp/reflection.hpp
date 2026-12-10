@@ -308,7 +308,9 @@ template<IndexedReflectionProvider Provider>
 template<Reflected T, class Fn>
 constexpr void visit_fields(T&& object, Fn&& fn) {
     std::apply([&](const auto&... descriptor) {
+        // Accessors receive the value category of the model and access one field.
         (std::invoke(fn, descriptor,
+                     // NOLINTNEXTLINE(bugprone-use-after-move)
                      detail::access_field<std::remove_cvref_t<decltype(descriptor)>>(std::forward<T>(object))), ...);
     }, describe<T>());
 }

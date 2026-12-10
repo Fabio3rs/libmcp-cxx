@@ -121,6 +121,10 @@ A especialização `mcp::reflect<T>` habilita o provider explicitamente.
 com nome explícito. Esse descritor aceita as mesmas políticas que
 `mcp::field`. Nomes do provider são copiados para o descritor. Referências
 entre accessor e objeto obedecem ao lifetime do objeto fornecido.
+Durante a visitação de um rvalue, cada accessor pode expor seu campo como
+rvalue. Um accessor que expõe um campo por referência preserva os campos
+independentes para as visitas seguintes. Accessors calculados podem
+observar o estado atual do modelo após a movimentação de um campo.
 
 Um futuro adaptador Boost.PFR pode mapear essas operações para
 `tuple_size_v<T>`, `get<I>(object)` e, quando disponível, `get_name<I, T>()`.
