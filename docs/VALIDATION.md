@@ -370,6 +370,15 @@ compartilhadas e o consumidor externo. Sob Wine, o consumidor instalado,
 157 verificações de protocolo e o smoke HTTP passaram, incluindo
 inicialização, isolamento e encerramento de sessões. Esse teste encontrou
 e cobriu a propagação de Winsock para consumidores e a geração de IDs
-pelo sistema no Windows. Ele não usa o mesmo bundle WinLibs/UCRT do CI.
-Os jobs hospedados de Windows e macOS foram configurados e ainda não
-foram executados nesta validação.
+pelo sistema no Windows.
+
+No GitHub Actions, o Windows 2025 passou com WinLibs GCC 16.2.0 x64
+e UCRT. Os cinco testes CTest passaram, e os três consumidores executaram
+usando a instalação relocada e os pacotes compartilhados TGZ e ZIP extraídos.
+O job publicou o artefato Windows.
+[Windows no CI, revisão ea4c952](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48667993346/job/149586201825)
+
+O macOS 15 ARM64 passou com GCC 14.4.0. Os cinco testes CTest e os
+consumidores CMake e pkg-config da instalação relocada e dos arquivos
+extraídos passaram, e o job publicou o artefato macOS.
+[macOS no CI, revisão d6a6467](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48663270074/job/149569548934)

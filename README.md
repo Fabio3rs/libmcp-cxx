@@ -37,9 +37,9 @@ cmake --build --preset http --parallel 2
 ctest --preset http
 ```
 
-The validated environment is Linux x86-64 with GCC or Clang. The GitHub
-Actions workflow also defines Windows and macOS jobs. See the
-[validation report](docs/VALIDATION.md) for the configurations actually run.
+The SDK has been validated on Linux with GCC and Clang, on Windows with
+WinLibs GCC/MinGW, and on macOS with GCC. See the
+[validation report](docs/VALIDATION.md) for the toolchains and test coverage.
 For multi-configuration generators, select Release with `--config Release`
 when building and `-C Release` when running CTest.
 
