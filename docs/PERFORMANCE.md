@@ -209,6 +209,16 @@ build/perf/mcp_server_alloc_bench 10 > build/perf/allocations.csv
 build/perf/mcp_server_bench 25 > build/perf/timing.csv
 ```
 
+Constructing a single text item by emplacement moves the string into the
+content vector. In the GCC 14 Release benchmark, small, medium, and large
+round trips each used one fewer allocation. Requested bytes per large
+round trip fell from 1,304,456 to 1,280,466. The trivial fixture's counts
+were unchanged. Across three alternating pairs of runs with ten samples
+per row, median large round-trip p50 was 1,144 µs before and 1,150 µs
+after. The isolated large `serialize_result` p95 went from 400 to 444 µs.
+The allocation saving was measurable, while these timing runs did not
+establish a latency improvement.
+
 Compare `dispatch_call` for calls starting from a parsed request, and
 `round_trip` for JSON bytes parsed, dispatched and dumped to response bytes
 in-process. The dispatcher can consume a result whose state is uniquely owned.

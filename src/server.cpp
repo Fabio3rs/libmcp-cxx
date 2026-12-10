@@ -42,6 +42,12 @@ bool valid_tool_name(std::string_view name) {
     }
     return true;
 }
+
+std::vector<Content> single_text_content(std::string text) {
+    std::vector<Content> content;
+    content.emplace_back(TextContent{std::move(text)});
+    return content;
+}
 }
 
 struct ToolResult::State {
@@ -61,15 +67,15 @@ ToolResult::ToolResult(std::vector<Content> content, bool is_error, std::optiona
 ToolResult ToolResult::structured(Json object) {
     if (!object.is_object()) throw std::invalid_argument("structuredContent must be an object");
     auto text = object.dump();
-    return ToolResult({TextContent{std::move(text)}}, false, std::move(object));
+    return ToolResult(single_text_content(std::move(text)), false, std::move(object));
 }
 
 ToolResult ToolResult::text(std::string text) {
-    return from_content({TextContent{std::move(text)}});
+    return from_content(single_text_content(std::move(text)));
 }
 
 ToolResult ToolResult::error(std::string text) {
-    return from_content({TextContent{std::move(text)}}, true);
+    return from_content(single_text_content(std::move(text)), true);
 }
 
 ToolResult ToolResult::from_content(std::vector<Content> content, bool is_error) {
