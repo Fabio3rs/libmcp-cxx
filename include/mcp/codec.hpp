@@ -292,32 +292,27 @@ typename Descriptor::value_type read_member(const Json& object, const Descriptor
 
 template<Reflected T>
 struct codec<T> {
-    static Json schema() { return detail::object_schema(reflect<T>::fields); }
+    static Json schema() { return detail::object_schema(describe<T>()); }
     static T decode(const Json& value, std::string path) {
         static_assert(std::default_initializable<T>, "reflected input types must be default constructible");
-        detail::validate_object_members(value, reflect<T>::fields, path);
+        detail::validate_object_members(value, describe<T>(), path);
         T result{};
-        std::apply([&](const auto&... descriptor) {
-            ((result.*descriptor.member = detail::read_member(value, descriptor, path)), ...);
-        }, reflect<T>::fields);
+        visit_fields(result, [&](const auto& descriptor, auto& member) {
+            member = detail::read_member(value, descriptor, path);
+        });
         return result;
     }
     static Json encode(const T& value) {
-        detail::validate_descriptors(reflect<T>::fields);
+        detail::validate_descriptors(describe<T>());
         auto result = Json::object();
-        std::apply([&](const auto&... descriptor) {
-            ([&] {
-                using value_type = typename std::remove_cvref_t<decltype(descriptor)>::value_type;
-                const auto& member = value.*descriptor.member;
-                if constexpr (detail::is_optional_v<value_type>) {
-                    // With a nonnull default, omitting an explicit null would
-                    // change its value when decoded again. Keep null in that
-                    // case; omittable without a default still omits nullopt.
-                    if (descriptor.allow_omission && !member && !descriptor.default_value_storage) return;
-                }
-                result[descriptor.name] = mcp::encode(member);
-            }(), ...);
-        }, reflect<T>::fields);
+        visit_fields(value, [&](const auto& descriptor, const auto& member) {
+            using value_type = typename std::remove_cvref_t<decltype(descriptor)>::value_type;
+            if constexpr (is_optional_v<value_type>) {
+                // An explicit null overrides a default, so preserve it.
+                if (descriptor.allow_omission && !member && !descriptor.default_value_storage) return;
+            }
+            result[descriptor.name] = mcp::encode(member);
+        });
         return result;
     }
 };

@@ -37,6 +37,28 @@ de um mesmo consumidor receber as flags por CMake ou pkg-config. O catálogo do
 initcpp poderia futuramente apontar para esse projeto com um alvo bem definido.
 Não foram adicionadas entradas ao initcpp nem alterado o resolver do cxx_execute.
 
+## Introspecção dos campos
+
+A especialização de `mcp::reflect<T>` declara a sequência de descritores que
+o codec usa para schema, leitura e escrita. Por exemplo, para consultar e
+alterar o primeiro campo de uma struct refletida:
+
+```cpp
+static_assert(mcp::field_count_v<Search> > 0);
+using FirstField = mcp::field_t<Search, 0>;
+using FirstValue = mcp::field_value_t<Search, 0>;
+
+const auto& descriptors = mcp::describe<Search>();
+mcp::get_field<0>(search) = "C++";
+```
+
+`field_list_t<T>` lista os tipos dos descritores em ordem declarada.
+`find_field_index<T, &T::member>()` devolve o índice do primeiro descritor
+desse membro ou `std::nullopt`. O acesso e a visitação preservam as
+qualificações e a categoria de valor do objeto. Uma tupla vazia descreve
+um objeto com zero campos. Um descritor que aponta para um membro
+incompatível com o objeto é rejeitado pelo Concept `Reflected`.
+
 ## Política de conversão
 
 | C++ | Schema | Regra de leitura |

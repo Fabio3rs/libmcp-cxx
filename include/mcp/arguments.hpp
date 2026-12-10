@@ -27,7 +27,7 @@ struct argument_descriptor {
         copy.default_value_storage.emplace(std::move(value));
         return copy;
     }
-    [[nodiscard]] auto omittable() const requires detail::is_optional_v<T> {
+    [[nodiscard]] auto omittable() const requires is_optional_v<T> {
         auto copy = *this;
         copy.allow_omission = true;
         return copy;

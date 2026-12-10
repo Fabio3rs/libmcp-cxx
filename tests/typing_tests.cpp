@@ -36,6 +36,10 @@ void rejects(Fn&& fn, std::string_view expected = {}) {
 
 struct HiddenValue { std::unique_ptr<int> secret = std::make_unique<int>(73); };
 
+struct EmptyModel {};
+struct InvalidModel {};
+struct WrongOwner {};
+
 struct Address {
     std::string city;
 };
@@ -79,6 +83,43 @@ struct mcp::reflect<Search> {
         mcp::field<&Search::tag>("tag").omittable(),
         mcp::field<&Search::address>("address")};
 };
+
+template<>
+struct mcp::reflect<EmptyModel> {
+    inline static constexpr auto fields = std::tuple{};
+};
+
+template<>
+struct mcp::reflect<InvalidModel> {
+    inline static constexpr int fields = 0;
+};
+
+template<>
+struct mcp::reflect<WrongOwner> {
+    inline static const auto fields = mcp::describe<Address>();
+};
+
+template<class T, std::size_t I>
+concept HasField = requires { typename mcp::field_t<T, I>; };
+
+static_assert(mcp::Reflected<const Search&>);
+static_assert(HasField<Search, 0>);
+static_assert(!HasField<Search, 5>);
+static_assert(!HasField<WrongOwner, 0>);
+static_assert(!mcp::Reflected<int>);
+static_assert(!mcp::Reflected<InvalidModel>);
+static_assert(!mcp::Reflected<WrongOwner>);
+static_assert(mcp::field_count_v<EmptyModel> == 0);
+static_assert(mcp::field_count_v<Search> == 5);
+static_assert(std::same_as<mcp::field_value_t<const Search&, 0>, std::string>);
+static_assert(mcp::type_list_contains_v<mcp::field_list_t<Search>, mcp::field_t<Search, 4>>);
+static_assert(!mcp::type_list_contains_v<mcp::field_list_t<Search>, int>);
+static_assert(mcp::find_field_index<Search, &Search::address>() == 4);
+static_assert(!mcp::find_field_index<Search, &Search::internal>().has_value());
+static_assert(!mcp::find_field_index<Search, &Address::city>().has_value());
+static_assert(std::same_as<decltype(mcp::get_field<0>(std::declval<Search&>())), std::string&>);
+static_assert(std::same_as<decltype(mcp::get_field<0>(std::declval<const Search&>())), const std::string&>);
+static_assert(std::same_as<decltype(mcp::get_field<0>(std::declval<Search&&>())), std::string&&>);
 
 template<>
 struct mcp::reflect<NullDefault> {
