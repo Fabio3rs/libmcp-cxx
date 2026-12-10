@@ -228,8 +228,17 @@ C++ funcionam sem Python.
 
 Com o SDK oficial e o Hypothesis já instalados no `.venv` nas versões de
 `tests/requirements-sdk.txt`, execute a matriz de stdio e HTTP assim. O
-arquivo registra as versões diretas e transitivas usadas pelo CI em Linux
-com Python 3.12.
+arquivo fixa por SHA-256 os wheels das dependências diretas e transitivas
+para Linux x86_64 e CPython 3.12.
+
+```sh
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r tests/requirements-sdk.txt
+.venv/bin/python -m pip check
+```
+
+Atualize as versões e os hashes em PRs revisáveis. Baixe os wheels da
+plataforma alvo, calcule seus hashes com `python -m pip hash` e valide
+a instalação em um ambiente limpo antes de atualizar a matriz.
 
 ```sh
 cmake --preset http -DMCP_TEST_PYTHON_SDK=ON -DPython3_EXECUTABLE="$PWD/.venv/bin/python"

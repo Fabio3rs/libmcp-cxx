@@ -120,3 +120,41 @@ nem instala módulos Python por conta própria.
   desabilitados nessa execução.
 - Cancelamento, SSE, módulos C++20, resources/prompts e releases em registries
   permanecem fora da implementação entregue.
+
+## Baseline da evolução static-first
+
+Baseline executada a partir de `0be808a` em 2026-12-10. Os builds do Native
+Lab reutilizaram uma cópia local dos quatro arquivos já verificados pelo CMake.
+
+| Verificação | Resultado |
+| --- | --- |
+| GCC 13, Release, estático, stdio e HTTP | 6/6 testes CTest, incluindo SDK Python oficial 2.3.0 e Hypothesis 6.170.40 |
+| GCC 13, Release, compartilhado, stdio e HTTP | 6/6 testes CTest com a mesma matriz Python |
+| JSON Schema independente | Passou nos dois builds Release com jsonschema 4.26.0 |
+| Instalação relocada | Consumidores CMake e pkg-config compilaram e executaram nos dois builds Release |
+| Clang 18, Ninja, módulo C++23 | 4/4 testes CTest, incluindo instanciação de reflexão por `import mcp;` |
+| Conan 2.20.1 com GCC 13 | `test_package` compilou e executou com e sem HTTP |
+
+Na primeira tentativa, Conan 2.20.1 detectou Clang 23. A tabela do cache
+isolado de Conan terminava em Clang 21 e rejeitou o perfil. Para a baseline,
+o perfil foi regenerado com GCC 13. A tabela pessoal do Conan foi preservada.
+
+Os downloads CMake por commit foram verificados em um build limpo. A
+instalação do lock Python para Linux x86_64 e CPython 3.12 passou com
+`--require-hashes --only-binary=:all:` e `pip check`. Este recorte não
+abrange sanitizadores, corpus nativo, outros sistemas operacionais nem o CI
+hospedado.
+
+### Sequência de implementação
+
+1. Fechar locking, procedência e verificação de distribuição.
+2. Ampliar os testes de interoperabilidade e executar os sanitizadores antes
+   da mudança de contratos.
+3. Consolidar traits e descritores. Usar a mesma infraestrutura para
+   inferência de chamadas, codecs e schemas de entrada e saída.
+4. Tipar as mensagens internas mantendo os transportes e a revisão MCP
+   existentes. Medir a baseline antes de alterar caminhos críticos.
+5. Reusar o protocolo e os codecs no cliente. Verificar consumo por headers,
+   módulos e pelo launcher conforme os exemplos forem migrados.
+6. Preparar contratos para descritores gerados e revisar o empacotamento e a
+   documentação após a validação dos consumidores.

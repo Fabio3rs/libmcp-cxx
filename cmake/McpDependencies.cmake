@@ -1,4 +1,10 @@
-include_guard(GLOBAL)
+include_guard(DIRECTORY)
+
+# Installed dependency versions and verified upstream download inputs.
+set(MCP_JSON_VERSION 3.12.0)
+set(MCP_JSON_COMMIT 55f93686c01528224f448c19128836e7df245f72)
+set(MCP_HTTPLIB_VERSION 0.20.1)
+set(MCP_HTTPLIB_COMMIT 3af7f2c16147f3fbc6e4d717032daf505dc1652c)
 
 # Existing targets win, including targets provided by an enclosing project.
 # The explicit source directory is useful for a Git submodule. No recursive
@@ -24,7 +30,7 @@ function(mcp_resolve_json)
     return()
   endif()
 
-  find_package(nlohmann_json 3.12.0 EXACT CONFIG QUIET)
+  find_package(nlohmann_json ${MCP_JSON_VERSION} EXACT CONFIG QUIET)
   if(TARGET nlohmann_json::nlohmann_json)
     set(MCP_JSON_PROVIDER "find_package" PARENT_SCOPE)
     return()
@@ -32,7 +38,7 @@ function(mcp_resolve_json)
 
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
-    pkg_check_modules(MCP_SYSTEM_JSON QUIET IMPORTED_TARGET nlohmann_json=3.12.0)
+    pkg_check_modules(MCP_SYSTEM_JSON QUIET IMPORTED_TARGET nlohmann_json=${MCP_JSON_VERSION})
     if(TARGET PkgConfig::MCP_SYSTEM_JSON)
       add_library(nlohmann_json::nlohmann_json ALIAS PkgConfig::MCP_SYSTEM_JSON)
       set(MCP_JSON_PROVIDER "pkg-config" PARENT_SCOPE)
@@ -43,13 +49,13 @@ function(mcp_resolve_json)
   if(MCP_FETCH_DEPENDENCIES)
     include(FetchContent)
     FetchContent_Declare(mcp_json
-      URL https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp
+      URL https://raw.githubusercontent.com/nlohmann/json/${MCP_JSON_COMMIT}/single_include/nlohmann/json.hpp
       URL_HASH SHA256=aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63
       DOWNLOAD_NO_EXTRACT TRUE)
     FetchContent_MakeAvailable(mcp_json)
     if(MCP_INSTALL)
       FetchContent_Declare(mcp_json_license
-        URL https://raw.githubusercontent.com/nlohmann/json/v3.12.0/LICENSE.MIT
+        URL https://raw.githubusercontent.com/nlohmann/json/${MCP_JSON_COMMIT}/LICENSE.MIT
         URL_HASH SHA256=46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603
         DOWNLOAD_NO_EXTRACT TRUE)
       FetchContent_MakeAvailable(mcp_json_license)
@@ -105,7 +111,7 @@ function(mcp_resolve_httplib)
     return()
   endif()
 
-  find_package(httplib 0.20.1 EXACT CONFIG QUIET)
+  find_package(httplib ${MCP_HTTPLIB_VERSION} EXACT CONFIG QUIET)
   if(TARGET httplib::httplib)
     set(MCP_HTTPLIB_PROVIDER "find_package" PARENT_SCOPE)
     return()
@@ -113,7 +119,7 @@ function(mcp_resolve_httplib)
 
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
-    pkg_check_modules(MCP_SYSTEM_HTTPLIB QUIET IMPORTED_TARGET GLOBAL cpp-httplib=0.20.1)
+    pkg_check_modules(MCP_SYSTEM_HTTPLIB QUIET IMPORTED_TARGET GLOBAL cpp-httplib=${MCP_HTTPLIB_VERSION})
     if(TARGET PkgConfig::MCP_SYSTEM_HTTPLIB)
       add_library(httplib::httplib ALIAS PkgConfig::MCP_SYSTEM_HTTPLIB)
       set(MCP_HTTPLIB_PROVIDER "pkg-config" PARENT_SCOPE)
@@ -124,13 +130,13 @@ function(mcp_resolve_httplib)
   if(MCP_FETCH_DEPENDENCIES)
     include(FetchContent)
     FetchContent_Declare(mcp_httplib
-      URL https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.20.1/httplib.h
+      URL https://raw.githubusercontent.com/yhirose/cpp-httplib/${MCP_HTTPLIB_COMMIT}/httplib.h
       URL_HASH SHA256=7d3f813d05dad23b9c66eb6d9c1ff3d66f6acfaf6e5900ce960f7990e78079ea
       DOWNLOAD_NO_EXTRACT TRUE)
     FetchContent_MakeAvailable(mcp_httplib)
     if(MCP_INSTALL)
       FetchContent_Declare(mcp_httplib_license
-        URL https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.20.1/LICENSE
+        URL https://raw.githubusercontent.com/yhirose/cpp-httplib/${MCP_HTTPLIB_COMMIT}/LICENSE
         URL_HASH SHA256=4b45cbe16d7b71b89ae6127e26e0d90a029198ca5e958ad8e3d0b8bbed364d8b
         DOWNLOAD_NO_EXTRACT TRUE)
       FetchContent_MakeAvailable(mcp_httplib_license)

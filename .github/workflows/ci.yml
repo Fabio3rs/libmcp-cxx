@@ -32,7 +32,9 @@ jobs:
           cache: pip
           cache-dependency-path: tests/requirements-sdk.txt
       - name: Install test dependencies
-        run: python -m pip install -r tests/requirements-sdk.txt
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r tests/requirements-sdk.txt
+          python -m pip check
       - name: Verify source checksums
         run: sha256sum --check --quiet SHA256SUMS
       - name: Build, test and verify the installed package
