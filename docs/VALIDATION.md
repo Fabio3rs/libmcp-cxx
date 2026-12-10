@@ -277,6 +277,41 @@ relocação, usando o diretório lib no caminho do carregador. O build com
 GCC 14.2 configurou e compilou a interface, mas a TU consumidora falhou ao
 instanciar comparações de arrays de nlohmann/json 3.12 pelo módulo.
 
+O GCC 14.2 também falhou em um consumidor que inclui `<sstream>`, importa
+`mcp` e registra uma tool com `Server::tool`, sem manipular JSON
+diretamente. O primeiro diagnóstico apontou declarações conflitantes em
+`<type_traits>` durante o carregamento de `mcp::Server`.
+
+O seguinte caso reduzido reproduz a falha de resolução de `operator==`
+no GCC 14.2 usando apenas a biblioteca padrão. O mesmo módulo passou com
+Clang 23.1.2. A versão em uma única TU, com `#include <vector>` e sem as
+declarações de módulo e import, passou com GCC 14.2.
+
+```cpp
+// vector_probe.cppm
+module;
+#include <vector>
+export module vector_probe;
+
+export template<class T>
+bool compare_vectors() {
+    const std::vector<T> left{1};
+    const std::vector<T> right{1};
+    return left == right;
+}
+```
+
+```cpp
+// vector_consumer.cpp
+import vector_probe;
+int main() { return compare_vectors<int>() ? 0 : 1; }
+```
+
+```sh
+g++-14 -std=c++23 -fmodules-ts -x c++ -c vector_probe.cppm -o vector_probe.o
+g++-14 -std=c++23 -fmodules-ts vector_consumer.cpp vector_probe.o -o vector_consumer
+```
+
 Com Clang 23.1.2, o build estático com módulos passou nos seis testes,
 incluindo geração de metadata, importação do SDK e protocolo.
 
