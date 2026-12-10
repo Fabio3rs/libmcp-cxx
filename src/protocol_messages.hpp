@@ -203,6 +203,38 @@ inline std::optional<ListToolsRequest> read_list_tools(const Json& params) {
     return std::nullopt;
 }
 
+inline Json write_params(const ListToolsRequest& request) {
+    if (request.cursor) return {{"cursor", *request.cursor}};
+    return Json::object();
+}
+
+struct ListedTool {
+    std::string_view name;
+    const Json& descriptor;
+};
+
+inline std::optional<ListedTool> read_listed_tool(const Json& descriptor) {
+    const auto* name = read_string(descriptor, "name");
+    const auto input = descriptor.find("inputSchema");
+    const auto output = descriptor.find("outputSchema");
+    if (!name || input == descriptor.end() || !input->is_object() ||
+        (output != descriptor.end() && !output->is_object())) return std::nullopt;
+    return ListedTool{*name, descriptor};
+}
+
+struct ListToolsPageView {
+    const Json& tools;
+    std::optional<std::string_view> next_cursor;
+};
+
+inline std::optional<ListToolsPageView> read_list_tools_result(const Json& result) {
+    const auto tools = result.find("tools");
+    const auto* next = read_string(result, "nextCursor");
+    if (tools == result.end() || !tools->is_array() || (result.contains("nextCursor") && !next))
+        return std::nullopt;
+    return ListToolsPageView{*tools, next ? std::optional<std::string_view>(*next) : std::nullopt};
+}
+
 struct ListToolsResult { std::vector<std::reference_wrapper<const ToolDescriptor>> tools; };
 
 inline Json write_result(const ListToolsResult& result) {

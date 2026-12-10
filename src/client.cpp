@@ -113,22 +113,18 @@ void Client::require_ready() const {
 
 ToolListPage Client::list_tools(std::optional<std::string> cursor) {
     require_ready();
-    auto params = Json::object();
-    if (cursor) params["cursor"] = std::move(*cursor);
-    auto result = exchange("tools/list", std::move(params));
-    const auto tools = result.find("tools");
-    const auto next = protocol::read_string(result, "nextCursor");
-    if (tools == result.end() || !tools->is_array() || (result.contains("nextCursor") && !next))
+    auto result = exchange("tools/list", protocol::write_params({cursor}));
+    const auto listing = protocol::read_list_tools_result(result);
+    if (!listing)
         throw CallError(CallError::Kind::invalid_result, "Invalid tools/list result", {}, std::move(result));
     ToolListPage page;
-    if (next) page.next_cursor = *next;
-    page.tools.reserve(tools->size());
-    for (const auto& tool : *tools) {
-        const auto* name = protocol::read_string(tool, "name");
-        if (!name || !object_member(tool, "inputSchema") ||
-            (tool.contains("outputSchema") && !object_member(tool, "outputSchema")))
+    if (listing->next_cursor) page.next_cursor.emplace(*listing->next_cursor);
+    page.tools.reserve(listing->tools.size());
+    for (const auto& tool : listing->tools) {
+        const auto decoded = protocol::read_listed_tool(tool);
+        if (!decoded)
             throw CallError(CallError::Kind::invalid_result, "Invalid tool descriptor", {}, std::move(result));
-        page.tools.push_back({*name, tool});
+        page.tools.push_back({std::string(decoded->name), decoded->descriptor});
     }
     page.response = std::move(result);
     return page;

@@ -207,6 +207,61 @@ void test_initialize_result() {
     exercise({{"tools", {{"listChanged", "false"}}}}, false);
 }
 
+void test_tool_discovery_pagination() {
+    mcp::Server server{"paged", "1"};
+    server.add_tool("target", "", mcp::arguments(), [] { return 42; });
+    auto descriptor = server.list_tools().at("tools").at(0);
+    descriptor["_meta"] = {{"example.org/label", "preserve"}};
+    descriptor["inputSchema"]["x-example"] = mcp::Json::array({1, 2});
+    const mcp::Json first{{"tools", mcp::Json::array()}, {"nextCursor", "page/2"},
+                          {"_meta", {{"extension", "keep"}}}};
+    mcp::Json second{{"tools", mcp::Json::array({descriptor})}};
+    mcp::Session session;
+    std::optional<mcp::Json> pending;
+    unsigned forwarded_cursors = 0;
+    mcp::Client client({
+        [&](const mcp::Json& message, std::optional<mcp::ProtocolVersion>) {
+            if (message.at("method") != "tools/list") {
+                pending = server.dispatch(session, message);
+                return;
+            }
+            const auto& params = message.at("params");
+            const auto cursor = params.find("cursor");
+            if (cursor != params.end()) {
+                check(*cursor == "page/2", "opaque pagination cursor forwarded unchanged");
+                ++forwarded_cursors;
+            }
+            pending = mcp::Json{{"jsonrpc", "2.0"}, {"id", message.at("id")},
+                                {"result", cursor == params.end() ? first : second}};
+        },
+        [&] { return std::exchange(pending, std::nullopt); },
+    });
+    (void)client.initialize("discovery-test", "1");
+    const auto page = client.list_tools();
+    check(page.response == first && page.next_cursor == "page/2" && page.tools.empty(),
+          "discovery exposes empty pages, cursors and extensions");
+    const auto next = client.list_tools(page.next_cursor);
+    check(next.tools.size() == 1 && next.tools[0].name == "target" &&
+          next.tools[0].descriptor == descriptor && !next.next_cursor,
+          "remote tool descriptor retains extensions and arbitrary schemas");
+    const auto bound = client.bind<void, int>("target");
+    check(bound().value == 42 && forwarded_cursors == 2, "binding discovers tools on later pages");
+
+    second = first;
+    bool rejected = false;
+    try { (void)client.bind<void, int>("target"); }
+    catch (const mcp::CallError& error) { rejected = error.kind() == mcp::CallError::Kind::protocol; }
+    check(rejected, "binding rejects repeated pagination cursors");
+
+    second["nextCursor"] = 2;
+    rejected = false;
+    try { (void)client.list_tools(page.next_cursor); }
+    catch (const mcp::CallError& error) {
+        rejected = error.kind() == mcp::CallError::Kind::invalid_result && error.data() == second;
+    }
+    check(rejected, "discovery rejects a non-string pagination cursor");
+}
+
 void test_binding() {
     const auto in = mcp::Json{{"type", "object"}, {"properties", mcp::Json::object()}};
     const auto out = mcp::Json{{"type", "object"}, {"required", {"value"}}, {"additionalProperties", false},
@@ -666,6 +721,7 @@ int main() {
         test_client_errors();
         test_remote_rpc_error();
         test_initialize_result();
+        test_tool_discovery_pagination();
         test_binding();
         test_registry_publication();
         test_tool_execution_policy();

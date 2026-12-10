@@ -616,8 +616,13 @@ contra o servidor de exemplo C++ e o SDK oficial Python.
 
 ### Binding de uma tool remota
 
+`client.list_tools(cursor)` devolve uma página com o cursor opcional
+da próxima página. A resposta e o descritor de cada tool preservam os
+metadados e os schemas arbitrários anunciados pelo servidor.
+
 `client.bind<Entrada, Saida>("nome")` procura a tool nas páginas de
-`tools/list` e devolve um objeto chamável que mantém uma referência ao cliente.
+`tools/list`, rejeita cursores repetidos e devolve um objeto chamável que
+mantém uma referência ao cliente.
 Crie o binding a partir de um cliente lvalue e mantenha esse cliente vivo
 enquanto usar o binding. `compatibility()` expõe a avaliação de entrada e
 saída separadamente. O teste de entrada verifica se o contrato remoto aceita
