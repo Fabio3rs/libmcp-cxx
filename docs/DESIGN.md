@@ -532,16 +532,23 @@ pelas verificações de autorização.
 
 ## Concorrência e limites de operação
 
-As definições são imutáveis depois do primeiro dispatch. A busca usa um lock
-compartilhado e cada callback tem um mutex para proteger seu estado mutável. O
-mutex do registro é liberado antes da invocação. A aplicação não deve chamar
-dispatch recursivamente de dentro de callbacks; isso pode formar ciclos de locks.
+O primeiro dispatch congela e publica o registro. O lock de registro coordena
+a publicação com os escritores e protege listagens enquanto ainda há
+inscrições. Depois da publicação, buscas e listagens leem o mapa imutável sem
+adquirir o lock do registro. As entradas permanecem vivas durante toda a vida
+do servidor.
 
-O transporte stdio processa uma chamada por vez e só volta a ler após seu fim.
-Por isso não implementa cancelamento de uma execução em andamento. Essa parte
-do etl2md, que mantém leitura/controle separados, deverá ser discutida na extração
-real. Callbacks distintos via HTTP podem executar simultaneamente; o protótipo
-não protege automaticamente estado de domínio compartilhado entre eles.
+`ToolExecution::Serialized` é o padrão e serializa a invocação por tool.
+`.execution(mcp::ToolExecution::Concurrent)` permite sobreposição entre sessões
+quando a aplicação garante a segurança do callback e dos codecs que ele usa.
+Callbacks distintos já podem ocorrer simultaneamente. O HTTP continua
+serializando requisições dentro de uma mesma sessão. Dispatch recursivo de
+uma tool serializada pode bloquear.
+
+Um host pode passar `std::stop_token` ao dispatch. O callback pode observar o
+pedido em `RequestContext::stop_token` e decidir como encerrar. Os transportes
+stdio e HTTP atuais não convertem notificações de cancelamento em stop tokens.
+O stdio processa uma requisição por vez.
 
 As mensagens stdio e corpos HTTP têm limite padrão de 1 MiB e a análise JSON
 limita a profundidade em 64. Chaves repetidas são rejeitadas antes do despacho.

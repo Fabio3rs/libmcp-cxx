@@ -108,6 +108,7 @@ public:
     void seal() const;
     Json list_tools() const;
     std::optional<Json> dispatch(Session& session, const Json& request) const;
+    std::optional<Json> dispatch(Session& session, const Json& request, std::stop_token stop_token) const;
 
 private:
     Server& register_tools(std::span<ToolDefinition> tools);

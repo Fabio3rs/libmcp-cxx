@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <variant>
 
@@ -35,6 +36,7 @@ struct RequestContext {
     RequestId id;
     ProtocolVersion version;
     const Json* metadata = nullptr;
+    std::stop_token stop_token{};
 };
 
 } // namespace mcp

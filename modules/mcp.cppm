@@ -26,6 +26,7 @@ using ::mcp::BlobResourceContents;
 using ::mcp::EmbeddedResource;
 using ::mcp::ToolAnnotations;
 using ::mcp::ToolDefinition;
+using ::mcp::ToolExecution;
 using ::mcp::ToolGroup;
 using ::mcp::ToolContract;
 using ::mcp::expected_traits;

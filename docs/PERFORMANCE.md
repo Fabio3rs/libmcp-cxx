@@ -186,3 +186,54 @@ transports in this run.
 | --- | ---: | ---: | ---: |
 | stdio | 399 → 397 | 2,358 / 2,872 → 2,284 / 3,400 | 4,996 → 4,812 |
 | http | 443 → 510 | 2,068 / 2,662 → 1,855 / 2,191 | 5,632 → 5,468 |
+
+## Publishing the immutable registry
+
+The registry is protected during registration and published once at the
+first dispatch or explicit seal. After publication, dispatch and listing
+read the registry without taking its mutex. The per-tool mutex remains the
+default for callbacks. The following single-worker comparison uses the same
+GCC 13.3.0 Release setup, 25 samples per row, before and after the registry
+change. p50 / p95 are in microseconds.
+
+| Trivial operation | Before | After |
+| --- | ---: | ---: |
+| Dispatch call | 2.39 / 2.53 | 2.49 / 2.85 |
+| Dispatch list | 2.22 / 2.51 | 2.36 / 3.09 |
+| Round trip | 4.98 / 5.77 | 5.05 / 6.20 |
+
+Single-worker latency increased in this run. The instrumented allocation
+counts for these three operations were unchanged. The register-tool row
+continued to allocate 71 times, with requested bytes decreasing from
+4,228 to 4,212 per operation.
+
+To measure registry contention across sessions:
+
+```sh
+cmake --build build/perf --target mcp_registry_bench
+build/perf/mcp_registry_bench > build/perf/registry.csv
+```
+
+Each worker has a private session and invokes a distinct trivial tool, so
+workers share the registry while their per-tool mutexes remain independent.
+Each sample warms up 100 calls per worker before measuring 20,000 calls per
+worker. The CSV reports median aggregate throughput across nine samples.
+
+Native Lab, same Release environment, using the same benchmark source with
+the core from `376fad7` and with the updated core:
+
+| Workers | Calls/s before | Calls/s after |
+| --- | ---: | ---: |
+| 1 | 480,001 | 486,133 |
+| 2 | 900,298 | 905,767 |
+| 4 | 1,282,580 | 1,676,140 |
+| 8 | 826,704 | 3,099,130 |
+
+The one-worker throughput was close in this benchmark. Eight workers
+reached 3.75 times the previous throughput in this run. Each worker used a
+different tool. Throughput when workers target the same serialized callback
+depends on how long that callback holds its mutex.
+
+The protocol test exercised registration racing with publication, serialized
+callbacks, and opt-in overlap across sessions. It passed ten repetitions with
+Clang 18 ThreadSanitizer in the Native Lab.

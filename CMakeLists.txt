@@ -108,6 +108,8 @@ if(MCP_BUILD_EXAMPLES)
 endif()
 
 if(MCP_BUILD_BENCHMARKS)
+  add_executable(mcp_registry_bench benchmarks/registry.cpp)
+  target_link_libraries(mcp_registry_bench PRIVATE mcp::core)
   add_executable(mcp_server_bench benchmarks/server.cpp)
   target_link_libraries(mcp_server_bench PRIVATE mcp::stdio)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MCP_BUILD_SHARED)

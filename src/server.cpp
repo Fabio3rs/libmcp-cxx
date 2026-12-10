@@ -2,6 +2,7 @@
 
 #include "protocol_messages.hpp"
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -133,13 +134,23 @@ struct Server::Impl {
     struct Entry {
         const protocol::ToolDescriptor descriptor;
         ToolDefinition::ContextHandler handler;
+        const ToolExecution execution;
         std::mutex mutex;
-        Entry(protocol::ToolDescriptor tool, ToolDefinition::ContextHandler fn) : descriptor(std::move(tool)), handler(std::move(fn)) {}
+        Entry(protocol::ToolDescriptor tool, ToolDefinition::ContextHandler fn, ToolExecution policy)
+            : descriptor(std::move(tool)), handler(std::move(fn)), execution(policy) {}
+
+        ToolResult invoke(const RequestContext& context, const Json& arguments) {
+            if (execution == ToolExecution::Concurrent) return handler(context, arguments);
+            // Serialized callbacks cannot recursively call their own tool.
+            std::lock_guard lock(mutex);
+            return handler(context, arguments);
+        }
     };
     std::string name, version;
     mutable std::shared_mutex registry_mutex;
-    std::map<std::string, std::shared_ptr<Entry>, std::less<>> tools;
-    mutable bool sealed = false;
+    std::map<std::string, std::unique_ptr<Entry>, std::less<>> tools;
+    // Published under registry_mutex after the last possible insertion.
+    mutable std::atomic<bool> sealed = false;
     Impl(std::string n, std::string v) : name(std::move(n)), version(std::move(v)) {}
 };
 
@@ -181,11 +192,11 @@ Server& Server::register_tools(std::span<ToolDefinition> tools) {
                                             std::move(tool.input_), std::move(tool.output_),
                                             std::move(tool.annotations_)};
         prepared.emplace(std::move(tool.name_),
-                         std::make_shared<Impl::Entry>(std::move(descriptor), std::move(tool.handler_)));
+                         std::make_unique<Impl::Entry>(std::move(descriptor), std::move(tool.handler_), tool.execution_));
     }
 
     std::unique_lock lock(impl_->registry_mutex);
-    if (impl_->sealed) throw std::logic_error("Register tools before serving requests");
+    if (impl_->sealed.load(std::memory_order_relaxed)) throw std::logic_error("Register tools before serving requests");
     for (const auto& entry : prepared) {
         if (impl_->tools.contains(entry.first)) throw std::invalid_argument("Duplicate tool name: " + entry.first);
     }
@@ -194,14 +205,16 @@ Server& Server::register_tools(std::span<ToolDefinition> tools) {
 }
 
 void Server::seal() const {
+    if (impl_->sealed.load(std::memory_order_acquire)) return;
     std::unique_lock lock(impl_->registry_mutex);
-    impl_->sealed = true;
+    impl_->sealed.store(true, std::memory_order_release);
 }
 
 Json Server::list_tools() const {
     protocol::ListToolsResult result;
     {
-        std::shared_lock lock(impl_->registry_mutex);
+        std::shared_lock lock(impl_->registry_mutex, std::defer_lock);
+        if (!impl_->sealed.load(std::memory_order_acquire)) lock.lock();
         result.tools.reserve(impl_->tools.size());
         for (const auto& [name, entry] : impl_->tools) result.tools.emplace_back(entry->descriptor);
     }
@@ -210,6 +223,10 @@ Json Server::list_tools() const {
 }
 
 std::optional<Json> Server::dispatch(Session& session, const Json& request) const {
+    return dispatch(session, request, {});
+}
+
+std::optional<Json> Server::dispatch(Session& session, const Json& request, std::stop_token stop_token) const {
     seal();
     const auto message = protocol::read_envelope(request);
     if (const auto* error = std::get_if<protocol::RpcError>(&message))
@@ -255,19 +272,14 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request) cons
         const auto invocation = protocol::read_call_tool(params);
         if (!invocation)
             return fail(-32602, "tools/call requires name and optional object arguments and _meta; tasks unsupported");
-        std::shared_ptr<Impl::Entry> entry;
-        {
-            std::shared_lock lock(impl_->registry_mutex);
-            const auto it = impl_->tools.find(invocation->name);
-            if (it == impl_->tools.end()) return fail(-32602, "Unknown tool: " + std::string(invocation->name));
-            entry = it->second;
-        }
+        // seal() publishes the registry and prevents further modification.
+        const auto it = impl_->tools.find(invocation->name);
+        if (it == impl_->tools.end()) return fail(-32602, "Unknown tool: " + std::string(invocation->name));
+        auto& entry = *it->second;
         try {
-            // Mutable callbacks are serialized per tool across HTTP sessions.
-            // Callbacks must not recursively invoke that same registered tool.
-            std::lock_guard lock(entry->mutex);
-            auto result = entry->handler(RequestContext{id, session.version, invocation->metadata}, invocation->arguments);
-            if (entry->descriptor.output_schema && !result.is_error() &&
+            auto result = entry.invoke({id, session.version, invocation->metadata, std::move(stop_token)},
+                                       invocation->arguments);
+            if (entry.descriptor.output_schema && !result.is_error() &&
                 !result.has_structured_content())
                 throw std::runtime_error("Missing structured result");
             return success(id, std::move(result).to_wire());

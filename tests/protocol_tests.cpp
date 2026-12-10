@@ -1,9 +1,15 @@
 #include <mcp/server.hpp>
 #include <mcp/stdio.hpp>
+#include <atomic>
+#include <barrier>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
 #if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
 
@@ -79,6 +85,7 @@ void test_request_context() {
             check(std::get<std::string_view>(context.id) == "context-id", "context request id");
             check(context.version == mcp::ProtocolVersion::v2025_11_25, "context negotiated version");
             check(context.metadata && context.metadata->at("progressToken") == 0, "context metadata");
+            check(context.stop_token.stop_requested(), "caller cancellation token reaches callback");
             return n;
         });
     mcp::Session session;
@@ -90,10 +97,81 @@ void test_request_context() {
     auto call = request("tools/call", {{"name", "context"}, {"arguments", {{"n", 15}}},
                                       {"_meta", {{"progressToken", 0}}}});
     call["id"] = "context-id";
-    check((*server.dispatch(session, call))["result"]["structuredContent"]["value"] == 15,
+    std::stop_source stop;
+    stop.request_stop();
+    check((*server.dispatch(session, call, stop.get_token()))["result"]["structuredContent"]["value"] == 15,
           "context reaches typed callback");
     call["params"]["_meta"] = false;
     check((*server.dispatch(session, call))["error"]["code"] == -32602, "non-object call metadata rejected");
+}
+
+void test_registry_publication() {
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        mcp::Server server{"registry-race", "1"};
+        mcp::ToolGroup group;
+        group.add(mcp::make_tool("first", mcp::args(), [] {}));
+        group.add(mcp::make_tool("second", mcp::args(), [] {}));
+        std::barrier start(2);
+        bool added = false;
+        std::jthread writer([&] {
+            start.arrive_and_wait();
+            try {
+                server.add_tools(std::move(group));
+                added = true;
+            } catch (const std::logic_error&) {
+                // Sealing may win the registration race.
+            }
+        });
+        start.arrive_and_wait();
+        const auto snapshot = server.list_tools()["tools"].size();
+        server.seal();
+        writer.join();
+        check(snapshot == 0 || snapshot == 2, "listing sees an atomic group");
+        check(server.list_tools()["tools"].size() == (added ? 2 : 0), "sealed registry publishes all committed tools");
+    }
+}
+
+void test_tool_execution_policy() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"execution", "1"};
+    std::atomic<int> active = 0;
+    server.tool("serialized", mcp::args(), [&] {
+        const auto parallel = active.fetch_add(1) + 1;
+        std::this_thread::sleep_for(10ms);
+        active.fetch_sub(1);
+        return parallel;
+    });
+
+    std::mutex gate;
+    std::condition_variable entered;
+    int arrivals = 0;
+    server.add_tool(mcp::make_tool("concurrent", mcp::args(), [&] {
+        std::unique_lock lock(gate);
+        ++arrivals;
+        entered.notify_all();
+        return entered.wait_for(lock, 2s, [&] { return arrivals == 2; });
+    }).execution(mcp::ToolExecution::Concurrent));
+
+    mcp::Session one;
+    mcp::Session two;
+    ready(server, one);
+    ready(server, two);
+    const auto run_pair = [&](const char* name) {
+        const auto call = request("tools/call", {{"name", name}});
+        std::optional<mcp::Json> first;
+        std::barrier start(2);
+        std::jthread worker([&] {
+            start.arrive_and_wait();
+            first = server.dispatch(one, call);
+        });
+        start.arrive_and_wait();
+        const auto second = server.dispatch(two, call);
+        worker.join();
+        return std::array{(*first)["result"]["structuredContent"]["value"],
+                          (*second)["result"]["structuredContent"]["value"]};
+    };
+    check(run_pair("serialized") == std::array{mcp::Json(1), mcp::Json(1)}, "default tools execute serially");
+    check(run_pair("concurrent") == std::array{mcp::Json(true), mcp::Json(true)}, "opt-in callbacks overlap");
 }
 
 void test_typed_result_content() {
@@ -356,6 +434,8 @@ void test_standalone_tool() {
 int main() {
     try {
         test_request_context();
+        test_registry_publication();
+        test_tool_execution_policy();
         test_typed_result_content();
         test_shared_structured_result();
         test_inferred_tools();

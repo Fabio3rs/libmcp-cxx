@@ -126,6 +126,8 @@ struct ToolAnnotations {
     std::optional<bool> open_world;
 };
 
+enum class ToolExecution { Serialized, Concurrent };
+
 class ToolDefinition {
 public:
     using Handler = std::move_only_function<ToolResult(const Json&)>;
@@ -173,6 +175,16 @@ public:
         return std::move(*this);
     }
 
+    // Concurrent callbacks must synchronize their own state.
+    ToolDefinition& execution(ToolExecution policy) & noexcept {
+        execution_ = policy;
+        return *this;
+    }
+    ToolDefinition execution(ToolExecution policy) && {
+        execution_ = policy;
+        return std::move(*this);
+    }
+
 private:
     friend class Server;
 
@@ -194,6 +206,7 @@ private:
     std::optional<Json> output_;
     ToolAnnotations annotations_;
     ContextHandler handler_;
+    ToolExecution execution_ = ToolExecution::Serialized;
 };
 
 class ToolGroup {
