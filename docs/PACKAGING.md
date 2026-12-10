@@ -322,6 +322,12 @@ do CMake anterior a 3.28, habilite `CXX_SCAN_FOR_MODULES` nos targets que
 contêm `import mcp;`. O prefixo instala a interface fonte para recompilação
 com um toolchain e uma ABI compatíveis com as bibliotecas instaladas.
 
+No Linux, o teste de importação passou com Clang 23.1.2 no build estático
+e Clang 18 no compartilhado. O teste especializa `mcp::codec<T>` após
+`import mcp;`, usa Reader/Writer, gera o schema e verifica o JSON na saída.
+Com GCC 14, o build do teste de importação falhou durante a instanciação
+de tipos do nlohmann/json. Para GCC 14, use os headers convencionais.
+
 Quando o build inclui módulos, `mcp-stdio.pc` anuncia o módulo e o caminho
 relocável da interface. O launcher recompila a interface a partir dessa
 metadata e usa as bibliotecas stdio e core do pacote para o link. O objeto

@@ -65,6 +65,27 @@ struct IntegerWriter {
 
 static_assert(mcp::Encodable<int, IntegerWriter>);
 
+struct StrongInteger {
+    int value;
+};
+
+template<>
+struct mcp::codec<StrongInteger> {
+    static mcp::Schema make_schema(mcp::SchemaDirection) {
+        return mcp::Schema{mcp::NumberSchema{true}};
+    }
+
+    template<class Reader> requires mcp::Decodable<int, Reader>
+    static StrongInteger decode(Reader& reader) {
+        return {mcp::read_value<int>(reader)};
+    }
+
+    template<class Writer> requires mcp::Encodable<int, Writer>
+    static void encode(Writer& writer, const StrongInteger& number) {
+        mcp::write_value(writer, number.value);
+    }
+};
+
 enum class Mode { compact };
 using Option = std::variant<int, Mode>;
 
@@ -107,6 +128,10 @@ int main() {
     IntegerWriter writer;
     mcp::write_value(writer, 21);
     if (writer.written != 21) return 1;
+    const StrongInteger strong{42};
+    if (mcp::decode<StrongInteger>(mcp::encode(strong)).value != 42
+        || mcp::encode_json_text(strong) != "42"
+        || mcp::schema<StrongInteger>().at("type") != "integer") return 1;
     using UntaggedOption = mcp::untagged_variant<int, Mode>;
     const auto untagged = mcp::decode<UntaggedOption>(mcp::encode(UntaggedOption{Mode::compact}));
     if (std::get<Mode>(untagged.value) != Mode::compact) return 1;
