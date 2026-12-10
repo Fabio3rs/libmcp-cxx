@@ -72,17 +72,20 @@ target_link_libraries(mcp_core PUBLIC
   "$<INSTALL_INTERFACE:mcp_cpp_deps::json>"
   Threads::Threads)
 
+add_library(mcp_stdio ${_mcp_library_type} src/stdio.cpp)
+mcp_configure_library(mcp_stdio stdio)
+target_link_libraries(mcp_stdio PUBLIC mcp_core)
+
 if(MCP_ENABLE_MODULES)
   if(CMAKE_VERSION VERSION_LESS 3.28)
     message(FATAL_ERROR "MCP_ENABLE_MODULES requires CMake 3.28 or newer")
   endif()
-  target_sources(mcp_core PUBLIC
+  add_library(mcp_module STATIC)
+  mcp_configure_library(mcp_module module)
+  target_link_libraries(mcp_module PUBLIC mcp_stdio)
+  target_sources(mcp_module PUBLIC
     FILE_SET CXX_MODULES BASE_DIRS modules FILES modules/mcp.cppm)
 endif()
-
-add_library(mcp_stdio ${_mcp_library_type} src/stdio.cpp)
-mcp_configure_library(mcp_stdio stdio)
-target_link_libraries(mcp_stdio PUBLIC mcp_core)
 
 if(MCP_ENABLE_HTTP)
   add_library(mcp_http ${_mcp_library_type} src/http.cpp src/http_client.cpp)
@@ -133,9 +136,9 @@ if(MCP_BUILD_TESTS)
   target_link_libraries(mcp_typing_tests PRIVATE mcp::core)
   add_test(NAME typing COMMAND mcp_typing_tests)
   if(MCP_ENABLE_MODULES)
-    add_executable(mcp_module_tests tests/module_tests.cpp)
+    add_executable(mcp_module_tests tests/module_tests.cpp tests/module_stdio_bridge.cpp)
     set_property(TARGET mcp_module_tests PROPERTY CXX_SCAN_FOR_MODULES ON)
-    target_link_libraries(mcp_module_tests PRIVATE mcp::core)
+    target_link_libraries(mcp_module_tests PRIVATE mcp::module)
     add_test(NAME module_import COMMAND mcp_module_tests)
   endif()
   add_executable(mcp_protocol_tests tests/protocol_tests.cpp)

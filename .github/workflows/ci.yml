@@ -88,6 +88,11 @@ jobs:
           cmake --preset stdio -DMCP_ENABLE_MODULES=ON -DMCP_BUILD_EXAMPLES=OFF
           cmake --build --preset stdio --parallel 2
           ctest --preset stdio
+          cmake --install build/stdio --prefix "${PWD}/build/module-stage"
+          cmake -S examples/consumer -B build/module-consumer -G Ninja \
+            -DCMAKE_PREFIX_PATH="${PWD}/build/module-stage" -DCONSUMER_WITH_MODULE=ON
+          cmake --build build/module-consumer --parallel 2
+          build/module-consumer/mcp_module_consumer
 
   sanitizers:
     runs-on: ubuntu-24.04

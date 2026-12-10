@@ -148,9 +148,8 @@ cxx_execute --static --package=mcp-stdio examples/consumer/main.cpp
 ```
 
 O consumo por pkg-config foi compilado e executado com o compilador diretamente.
-O comando acima documenta a integração esperada; cxx_execute não foi executado
-neste ambiente. O protótipo ainda não publica interfaces `.cppm`, manifests de
-módulos ou BMIs.
+O comando acima usa os headers instalados. A integração via `import mcp;`
+está documentada na seção de módulos.
 
 ## Conan 2
 
@@ -279,9 +278,9 @@ do módulo para o CMake compilar no ambiente do consumidor.
 cmake_minimum_required(VERSION 3.28)
 project(example LANGUAGES CXX)
 
-find_package(mcp_cpp CONFIG REQUIRED)
+find_package(mcp_cpp CONFIG REQUIRED COMPONENTS module)
 add_executable(example main.cpp)
-target_link_libraries(example PRIVATE mcp::core)
+target_link_libraries(example PRIVATE mcp::module)
 ```
 
 ```cpp
@@ -292,7 +291,33 @@ int main() {
 }
 ```
 
-O módulo expõe a API do servidor e as APIs de codecs, reflexão e argumentos.
-Os adaptadores stdio e HTTP são acessados pelos seus headers. Em projetos
-que definem uma versão mínima do CMake anterior a 3.28, habilite
-`CXX_SCAN_FOR_MODULES` nos targets que contêm `import mcp;`.
+O módulo expõe servidor, cliente, codecs, reflexão, argumentos e stdio.
+HTTP é um componente separado acessível por `<mcp/http.hpp>`.
+`mcp::module` linka stdio e core. Em projetos que definem uma versão mínima
+do CMake anterior a 3.28, habilite `CXX_SCAN_FOR_MODULES` nos targets que
+contêm `import mcp;`. O prefixo instala a interface fonte para recompilação
+com um toolchain e uma ABI compatíveis com as bibliotecas instaladas.
+
+Quando o build inclui módulos, `mcp-stdio.pc` anuncia o módulo e o caminho
+relocável da interface. O launcher recompila a interface a partir dessa
+metadata e usa as bibliotecas stdio e core do pacote para o link. O objeto
+da interface compilado pelo CMake fica no alvo `mcp::module`, separado
+das bibliotecas anunciadas pelo pkg-config.
+
+Com uma versão de `cxx_execute` que reconhece `cxx_modules` no pkg-config,
+o exemplo de servidor pode ser executado com:
+
+```sh
+export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export CXX=clang++-18
+cxx_execute modules find mcp
+./examples/cxx_execute_module_server.cpp
+```
+
+Para executar o teste via SDK oficial Python sobre o pacote estático:
+
+```sh
+.venv/bin/python tests/cxx_execute_sdk.py cxx_execute --compiler clang++-18 \
+  --auto-link --modules --static --cxxflag=-std=c++23 \
+  examples/cxx_execute_module_server.cpp
+```

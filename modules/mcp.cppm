@@ -1,6 +1,6 @@
 module;
 
-#include <mcp/server.hpp>
+#include <mcp/stdio.hpp>
 #include <mcp/client.hpp>
 #include <mcp/json_text.hpp>
 
@@ -43,6 +43,9 @@ using ::mcp::Session;
 using ::mcp::Server;
 using ::mcp::Client;
 using ::mcp::ClientTransport;
+using ::mcp::StdioOptions;
+using ::mcp::run_stdio;
+using ::mcp::stdio_client_transport;
 using ::mcp::CallError;
 using ::mcp::RemoteTool;
 using ::mcp::ToolListPage;

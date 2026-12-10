@@ -216,7 +216,7 @@ find_package(mcp_cpp 0.1 CONFIG REQUIRED COMPONENTS stdio)
 target_link_libraries(meu_servidor PRIVATE mcp::stdio)
 ```
 
-Alvos: `mcp::core`, `mcp::stdio`, `mcp::http`. Os dois transportes usam o mesmo
+Alvos: `mcp::core`, `mcp::stdio`, `mcp::http`. Para `import mcp;`, use `mcp::module` com `MCP_ENABLE_MODULES=ON`. Os dois transportes usam o mesmo
 core; o alvo HTTP só existe quando `MCP_ENABLE_HTTP=ON`. O pacote instalado
 carrega as dependências dos componentes pedidos.
 

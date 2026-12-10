@@ -3,6 +3,7 @@
 #endif
 #include <array>
 #include <optional>
+#include <sstream>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -11,6 +12,8 @@
 #include "indexed_provider.hpp"
 
 import mcp;
+
+mcp::Server make_header_server();
 
 struct Input {
     int value;
@@ -117,6 +120,13 @@ int main() {
         mcp::EmbeddedResource{mcp::TextResourceContents{"example://module", "test"}},
     });
     if (resource.json().at("content").at(0).at("resource").at("text") != "test") return 1;
+    auto header_server = make_header_server();
+    std::istringstream requests(R"({"jsonrpc":"2.0","id":7,"method":"ping"})");
+    std::ostringstream replies;
+    if (mcp::run_stdio(header_server, requests, replies) != 0 ||
+        mcp::parse_message(replies.str()).at("id") != 7) return 1;
+    std::istringstream empty;
+    mcp::Client client(mcp::stdio_client_transport(empty, replies));
     mcp::Server server{"module-test", "1"};
     server.add_tool<Input>("project", "Project the input onto the output contract",
         [](Input input) { return input; });

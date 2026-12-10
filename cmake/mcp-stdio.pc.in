@@ -2,6 +2,7 @@ prefix=${pcfiledir}/@MCP_PC_PREFIX_RELATIVE@
 exec_prefix=${prefix}
 libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
 includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+@MCP_PC_STDIO_MODULES@
 
 Name: mcp-stdio
 Description: Newline-delimited stdio transport for the MCP C++ prototype

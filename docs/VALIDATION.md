@@ -169,3 +169,25 @@ membros ausentes e desconhecidos, Unicode e chamadas concorrentes à
 tool com estado. A suíte mantém a sequência de inicialização e encerra
 as sessões de matriz e de propriedades separadamente. Os perfis de
 10.000 casos e TSan ainda não foram executados.
+
+### Módulo instalado e launcher
+
+Em 2026-12-10, o Native Lab compilou e executou consumidores CMake de
+`mcp::module` com Clang 18 e Ninja, em builds estático e compartilhado. A
+instalação compartilhada foi movida antes da configuração externa. O teste
+interno combinou uma TU que usa o header com outra que importa o módulo,
+construiu o servidor na primeira TU e chamou stdio a partir da segunda.
+
+O `cxx_execute` compilado do checkout local `ba0a39a` com Clang 23 conseguiu
+descobrir a interface e os flags via `mcp-stdio.pc`. O script compilado com
+Clang 18 executou pelo shebang e produziu apenas o JSON-RPC esperado em
+stdout. O teste via SDK oficial Python inicializou, listou e invocou a tool
+em duas execuções, com cache de binário na segunda. Avisos de depreciação de
+`aligned_storage` do libstdc++ apareceram em stderr. O executável anterior
+em `~/.local/bin` não reconheceu a descoberta por módulos do launcher atual
+e foi preservado.
+
+O teste do launcher também passou com o pacote compartilhado após
+relocação, usando o diretório lib no caminho do carregador. O build com
+GCC 14.2 configurou e compilou a interface, mas a TU consumidora falhou ao
+instanciar comparações de arrays de nlohmann/json 3.12 pelo módulo.
