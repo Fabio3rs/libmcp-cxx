@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 
 
@@ -24,6 +25,63 @@ def executable(build, name):
     raise FileNotFoundError(name)
 
 
+def verify_consumer(root, build, relocated, suffix, *, http, shared, jobs, package_config=None):
+    consumer_build = build / ("consumer-" + suffix)
+    configure = ["cmake", "-S", root / "examples/consumer", "-B", consumer_build,
+                 "-DCMAKE_BUILD_TYPE=Release",
+                 f"-DCONSUMER_WITH_HTTP={'ON' if http else 'OFF'}"]
+    if package_config is None:
+        configure.append(f"-DCMAKE_PREFIX_PATH={relocated}")
+    else:
+        configure.append(f"-Dmcp_cpp_DIR={package_config.parent}")
+    run(configure)
+    run(["cmake", "--build", consumer_build, "--config", "Release", "--parallel", jobs])
+    environment = os.environ.copy()
+    if os.name == "nt" and shared:
+        bin_dir = relocated / "bin"
+        if package_config is not None:
+            bin_dir = next(relocated.rglob("*mcp_core.dll")).parent
+        environment["PATH"] = str(bin_dir) + os.pathsep + environment.get("PATH", "")
+    run([executable(consumer_build, "mcp_consumer")], env=environment)
+    if os.name != "nt" and shutil.which("pkg-config"):
+        pc_dir = next(relocated.rglob("mcp-stdio.pc")).parent
+        environment["PKG_CONFIG_PATH"] = str(pc_dir) + os.pathsep + environment.get("PKG_CONFIG_PATH", "")
+        flags = shlex.split(subprocess.check_output(
+            ["pkg-config", "--cflags", "--libs", "--static", "mcp-stdio"], env=environment, text=True))
+        binary = build / ("pkgconfig-consumer-" + suffix)
+        compiler = shlex.split(environment.get("CXX", "c++"))
+        link_flags = []
+        if shared:
+            libdir = subprocess.check_output(["pkg-config", "--variable=libdir", "mcp-core"],
+                                             env=environment, text=True).strip()
+            link_flags.append("-Wl,-rpath," + libdir)
+        run([*compiler, "-std=c++23", root / "examples/consumer/main.cpp",
+             "-o", binary, *flags, *link_flags], env=environment)
+        run([binary], env=environment)
+
+
+def verify_archives(root, build, output, *, http, shared, jobs):
+    session = uuid.uuid4().hex[:8]
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="binary-", dir=output) as workspace:
+        generated = Path(workspace)
+        run(["cpack", "--config", build / "CPackConfig.cmake",
+             "-C", "Release", "-B", generated, "-G", "TGZ;ZIP"])
+        archives = []
+        for extension, format_name in ((".tar.gz", "tgz"), (".zip", "zip")):
+            archive, = generated.glob("*" + extension)
+            tag = session + "-" + format_name
+            unpacked = build / ("archive-" + tag)
+            unpacked.mkdir()
+            run(["cmake", "-E", "tar", "xf", archive], cwd=unpacked)
+            package_config, = unpacked.rglob("mcp_cppConfig.cmake")
+            verify_consumer(root, build, unpacked, tag, http=http, shared=shared,
+                            jobs=jobs, package_config=package_config)
+            archives.append(archive)
+        for archive in archives:
+            archive.replace(output / archive.name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python-sdk", action="store_true",
@@ -32,6 +90,8 @@ def main():
     parser.add_argument("--http", action="store_true")
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--build-dir", type=Path)
+    parser.add_argument("--archives-dir", type=Path,
+                        help="Create CPack TGZ and ZIP archives and run consumers from both")
     parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -59,30 +119,10 @@ def main():
     relocated = build / ("stage-relocated-" + suffix)
     run(["cmake", "--install", build, "--config", "Release", "--prefix", original])
     original.rename(relocated)
-    consumer_build = build / ("consumer-" + suffix)
-    run(["cmake", "-S", root / "examples/consumer", "-B", consumer_build,
-         f"-DCMAKE_PREFIX_PATH={relocated}", "-DCMAKE_BUILD_TYPE=Release",
-         f"-DCONSUMER_WITH_HTTP={'ON' if args.http else 'OFF'}"])
-    run(["cmake", "--build", consumer_build, "--config", "Release", "--parallel", args.jobs])
-    environment = os.environ.copy()
-    if os.name == "nt" and args.shared:
-        environment["PATH"] = str(relocated / "bin") + os.pathsep + environment.get("PATH", "")
-    run([executable(consumer_build, "mcp_consumer")], env=environment)
-    if os.name != "nt" and shutil.which("pkg-config"):
-        pc_dir = next(relocated.rglob("mcp-stdio.pc")).parent
-        environment["PKG_CONFIG_PATH"] = str(pc_dir) + os.pathsep + environment.get("PKG_CONFIG_PATH", "")
-        flags = shlex.split(subprocess.check_output(
-            ["pkg-config", "--cflags", "--libs", "--static", "mcp-stdio"], env=environment, text=True))
-        binary = build / ("pkgconfig-consumer-" + suffix)
-        compiler = shlex.split(environment.get("CXX", "c++"))
-        link_flags = []
-        if args.shared:
-            libdir = subprocess.check_output(["pkg-config", "--variable=libdir", "mcp-core"],
-                                             env=environment, text=True).strip()
-            link_flags.append("-Wl,-rpath," + libdir)
-        run([*compiler, "-std=c++23", root / "examples/consumer/main.cpp",
-             "-o", binary, *flags, *link_flags], env=environment)
-        run([binary], env=environment)
+    verify_consumer(root, build, relocated, suffix, http=args.http, shared=args.shared, jobs=args.jobs)
+    if args.archives_dir:
+        verify_archives(root, build, args.archives_dir.resolve(),
+                        http=args.http, shared=args.shared, jobs=args.jobs)
     print("PASS: build, protocol, installed package and relocation checks")
 
 

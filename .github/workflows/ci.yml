@@ -53,10 +53,9 @@ jobs:
           MCP_PYTHON_TEST_PROFILE: ${{ inputs.python_profile || 'quick' }}
         run: |
           read -r -a flags <<< "$VERIFY_FLAGS"
-          python scripts/verify.py --python-sdk --build-dir build/ci "${flags[@]}"
-      - name: Build CPack archives
+          python scripts/verify.py --python-sdk --build-dir build/ci --archives-dir build/packages "${flags[@]}"
+      - name: Build CPack source archives
         run: |
-          cpack --config build/ci/CPackConfig.cmake -B build/packages -G 'TGZ;ZIP'
           if [[ "$VARIANT" == http ]]; then
             cpack --config build/ci/CPackSourceConfig.cmake -B build/packages -G 'TGZ;ZIP'
           fi

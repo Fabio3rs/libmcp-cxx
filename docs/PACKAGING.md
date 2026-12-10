@@ -189,6 +189,12 @@ cpack --config build/CPackConfig.cmake -G TGZ
 cpack --config build/CPackConfig.cmake -G ZIP
 ```
 
+Use `scripts/verify.py --archives-dir DIR` para gerar os dois formatos,
+extrair cada pacote e compilar e executar consumidores externos por CMake e
+pkg-config onde disponível. O CI usa esse caminho antes de coletar os
+artefatos binários. Os pacotes validados ficam em `DIR`; os diretórios
+extraídos e os builds de consumidores ficam em `--build-dir`.
+
 O CPack também recebe configuração de pacote de fontes. Builds, prefixos de
 staging, arquivos compactados, presets locais gerados e caches Python são
 excluídos dessa configuração.

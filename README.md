@@ -1,20 +1,23 @@
-# Protótipos de MCP server em C++
+# libmcp-cxx
 
-Projeto compilável para avaliar uma biblioteca autônoma de servidor MCP, com
-registro de tools tipadas, metadados explícitos, JSON Schema, stdio e um adaptador
-opcional para **cpp-httplib**. Nome e API são provisórios.
+**A static-first, type-safe Model Context Protocol SDK for modern C++.**
 
-O foco é experimentar os padrões de tipagem discutidos a partir do GambiarraORM
-e a organização de distribuição desejada para cxx_execute/initcpp. O código está
-organizado como uma pequena biblioteca com consumidores reais. O estágio é de
-protótipo: a API/ABI ainda pode mudar e o subconjunto de protocolo está descrito
-abaixo. Os resultados efetivamente executados estão em `docs/VALIDATION.md`.
+O SDK oferece servidor e cliente MCP em C++23. Contratos C++ geram schemas e
+codecs a partir dos mesmos descritores. O cliente pode usar contratos
+compartilhados ou descobrir tools remotas e chamá-las dinamicamente. Os
+transportes incluem stdio e Streamable HTTP, com o módulo `mcp` opcional.
+
+A API e a ABI ainda estão em desenvolvimento. O [design](docs/DESIGN.md)
+descreve o subconjunto de protocolo implementado, e o
+[relatório de validação](docs/VALIDATION.md) registra as configurações
+executadas. O [guia de distribuição](docs/PACKAGING.md) cobre CMake, pkg-config,
+Conan e a verificação dos arquivos CPack.
 
 ## Começar em poucos comandos
 
 Requisitos: compilador com biblioteca padrão C++23 e `std::move_only_function`,
-CMake 3.24+, ferramenta de build e Python 3 para os testes de processo. GCC 14.2
-foi usado na validação. O CMake reutiliza dependências disponíveis localmente.
+CMake 3.24+ e ferramenta de build. Python 3 é usado apenas nas verificações
+de desenvolvimento. GCC e Clang foram usados na validação. O CMake reutiliza dependências disponíveis localmente.
 Quando precisa baixar os headers, verifica seus hashes SHA-256.
 
 ```sh

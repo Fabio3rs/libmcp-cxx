@@ -228,3 +228,13 @@ No Native Lab, Clang 18 executou os três testes CTest e mais 50.000 entradas
 por target com ASan/UBSan, semente 20251216 e limite de 4.096 bytes por entrada.
 Foram cerca de 6 segundos no JSON-RPC, 53 segundos no stdio e 5 segundos nos
 codecs e schemas. Nenhum target gerou artefato de falha nessa execução.
+
+### Arquivos CPack extraídos
+
+O Native Lab gerou TGZ e ZIP binários para GCC 13 Release estático com stdio
+e para GCC 13 Release compartilhado com HTTP. Os consumidores CMake e
+pkg-config compilaram, linkaram e executaram usando cada arquivo extraído.
+A configuração compartilhada também passou pela matriz do SDK Python.
+Um TGZ de fontes foi extraído e passou pelo manifesto SHA-256. A partir
+dos fontes extraídos, o Clang 18 compilou offline os testes de protocolo
+e metadata, que passaram. Os headers vieram de uma instalação local.
