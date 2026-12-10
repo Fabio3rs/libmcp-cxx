@@ -1,6 +1,6 @@
 # Auditoria do objetivo static-first
 
-A auditoria cobre as alterações até `64e854d`. A [execução de 64e854d](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48673961336) inclui os testes ampliados de `fa127ca`. O [CI de ea4c952](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48667993346) passou nos nove jobs, incluindo Windows com WinLibs e macOS com GCC. O [CI de 7661957](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48670462953) também passou nos nove jobs.
+A auditoria cobre as alterações até `e0d599a`. Os nove jobs passaram nas revisões [`e0d599a`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48674898030), [`64e854d`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48673961336) e [`7661957`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48670462953).
 
 | Etapa | Evidência consultada | Lacuna ou limite verificado |
 | --- | --- | --- |
@@ -19,7 +19,9 @@ A auditoria cobre as alterações até `64e854d`. A [execução de 64e854d](http
 | E8.1–E8.3 | [Cliente](../include/mcp/client.hpp) e [testes contra servidores C++ e Python](../tests/cpp_client_sdk.py). Os casos de paginação, bindings de tuplas e mapas, erros e validação de resultados estão nos [testes de protocolo](../tests/protocol_tests.cpp). | A verificação de inclusão retorna `unknown` para recursos fora do subconjunto. |
 | E9.1–E9.4 | [Módulo](../modules/mcp.cppm), [teste de unidades mistas](../tests/module_tests.cpp), [consumidor](../examples/consumer/module.cpp), [launcher](../tests/cxx_execute_sdk.py) e [job hospedado de módulos](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48663270074/job/149569548909). | GCC 14 por headers passou. A importação com GCC 14 falhou na instanciação de tipos do nlohmann/json. MSVC ficou fora dos toolchains exercitados. |
 | E10 | [Gerador opcional](../tools/mcp_metadata_gen.cpp), [fixtures](../tests/metadata) e [documentação](DESIGN.md). A mesma reflexão consome metadata manual e gerada. | O frontend Clang permanece como extensão futura, conforme o escopo da etapa. |
-| E11 | [README](../README.md), [MIT](../LICENSE), [NOTICE](../NOTICE.md), [validação](VALIDATION.md), [empacotamento](PACKAGING.md), [Windows hospedado](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48667993346/job/149586201825) e [macOS hospedado](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48667993346/job/149586201863). | Verificações dirigidas cobrem clang-tidy e includes. Uma política de clang-format do SDK ainda não foi adotada. |
+| E11 | [README](../README.md), [MIT](../LICENSE), [NOTICE](../NOTICE.md), [validação](VALIDATION.md), [empacotamento](PACKAGING.md), [Windows hospedado](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48667993346/job/149586201825) e [macOS hospedado](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48667993346/job/149586201863). | Verificações dirigidas cobrem clang-tidy e includes. O repositório inclui configurações de clang-format e clang-tidy desde `e0d599a`. O resultado do CI cobre build, testes e empacotamento. A aplicação dessas configurações a toda a árvore ainda precisa de verificação. |
+
+No Linux com GCC 14 e bibliotecas compartilhadas, o [exemplo de HTTP integrado](../examples/http_server.cpp) passou pela matriz do SDK Python em `/integrations/mcp`. O [smoke test](../tests/http_smoke.py) também verificou que a rota `/health` do host permanece acessível. A configuração passou nos 13 testes.
 
 Nenhuma versão foi publicada como release durante a auditoria. O objetivo
 permanece aberto enquanto houver lacunas sem evidência suficiente.

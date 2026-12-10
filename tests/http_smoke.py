@@ -9,7 +9,9 @@ import threading
 
 
 def main():
-    server = subprocess.Popen([sys.argv[1], "0"], stdout=subprocess.PIPE,
+    command = [sys.argv[1], "0", *sys.argv[2:]]
+    mcp_path = sys.argv[2] if len(sys.argv) > 2 else "/mcp"
+    server = subprocess.Popen(command, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True)
     startup = queue.Queue()
     stderr_lines = []
@@ -28,7 +30,7 @@ def main():
         assert port, "Server failed: " + "\n".join(stderr_lines)
         session = None
 
-        def send(method="POST", payload=None, headers=None, raw=None, use_session=True, path="/mcp"):
+        def send(method="POST", payload=None, headers=None, raw=None, use_session=True, path=mcp_path):
             sent_headers = {"Accept": "application/json, text/event-stream",
                             "Content-Type": "application/json",
                             "MCP-Protocol-Version": "2025-11-25"}

@@ -219,6 +219,10 @@ if(MCP_BUILD_TESTS)
       add_test(NAME python_sdk_http COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" http $<TARGET_FILE:mcp_http_server>)
       set_tests_properties(python_sdk_http PROPERTIES LABELS python_sdk TIMEOUT 1800)
+      add_test(NAME python_sdk_http_custom_path COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" http $<TARGET_FILE:mcp_http_server>
+        --http-path /integrations/mcp --profile quick)
+      set_tests_properties(python_sdk_http_custom_path PROPERTIES LABELS python_sdk TIMEOUT 1800)
     endif()
   endif()
 
@@ -232,7 +236,9 @@ if(MCP_BUILD_TESTS)
       if(MCP_ENABLE_HTTP)
         add_test(NAME http_smoke COMMAND ${Python3_EXECUTABLE}
           ${PROJECT_SOURCE_DIR}/tests/http_smoke.py $<TARGET_FILE:mcp_http_server>)
-        set_tests_properties(http_smoke PROPERTIES TIMEOUT 30)
+        add_test(NAME http_custom_path_smoke COMMAND ${Python3_EXECUTABLE}
+          ${PROJECT_SOURCE_DIR}/tests/http_smoke.py $<TARGET_FILE:mcp_http_server> /integrations/mcp)
+        set_tests_properties(http_smoke http_custom_path_smoke PROPERTIES TIMEOUT 30)
       endif()
     endif()
   endif()

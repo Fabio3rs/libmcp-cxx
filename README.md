@@ -187,6 +187,8 @@ http.listen("127.0.0.1", 8080);
 
 The handlers share ownership of the MCP server and transport state.
 The host controls the listener and can register additional routes.
+Run `./build/local/mcp_http_server 8080 /integrations/mcp` to try a custom
+mount alongside the example's `/health` route.
 
 ## Use as a library
 

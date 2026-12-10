@@ -6,15 +6,16 @@
 #include <charconv>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <string_view>
 
 int main(int argc, char** argv) {
     int port = 8080;
-    if (argc > 2) {
-        std::cerr << "Usage: mcp_http_server [port, 0 selects a free port]\n";
+    if (argc > 3) {
+        std::cerr << "Usage: mcp_http_server [port, 0 selects a free port] [MCP path]\n";
         return 2;
     }
-    if (argc == 2) {
+    if (argc >= 2) {
         const std::string_view argument(argv[1]);
         const auto [end, error] = std::from_chars(argument.data(), argument.data() + argument.size(), port);
         if (error != std::errc{} || end != argument.data() + argument.size() || port < 0 || port > 65535) {
@@ -32,7 +33,7 @@ int main(int argc, char** argv) {
             response.set_content(R"({"status":"ok"})", "application/json");
         });
         mcp::HttpTransport transport(rpc);
-        transport.mount(http);
+        transport.mount(http, argc == 3 ? std::string{argv[2]} : "/mcp");
         if (port == 0) {
             port = http.bind_to_any_port("127.0.0.1");
             if (port <= 0) {

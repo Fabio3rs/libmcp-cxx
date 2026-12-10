@@ -79,9 +79,12 @@ async def drain_stderr(stream):
 
 
 @asynccontextmanager
-async def http_streams(executable):
+async def http_streams(executable, path=None):
+    command = [executable, "0"]
+    if path is not None:
+        command.append(path)
     server = await asyncio.create_subprocess_exec(
-        executable, "0", stdout=asyncio.subprocess.DEVNULL,
+        *command, stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
     )
     stderr_task = None
@@ -90,7 +93,7 @@ async def http_streams(executable):
         stderr_task = asyncio.create_task(drain_stderr(server.stderr))
         prefix, _, port = line.partition(b"=")
         assert prefix == b"MCP_HTTP_PORT", line
-        async with streamable_http_client(f"http://127.0.0.1:{int(port)}/mcp") as streams:
+        async with streamable_http_client(f"http://127.0.0.1:{int(port)}{path or '/mcp'}") as streams:
             yield streams
     finally:
         if server.returncode is None:
@@ -276,13 +279,16 @@ def main():
                         default=os.environ.get("MCP_PYTHON_TEST_PROFILE", "quick"))
     parser.add_argument("--seed", type=int)
     parser.add_argument("--codec-fixture", action="store_true")
+    parser.add_argument("--http-path")
     args = parser.parse_args()
+    if args.http_path is not None and (args.transport != "http" or not args.http_path.startswith("/")):
+        parser.error("--http-path requires HTTP and a path beginning with /")
     assert version("mcp") == SDK_VERSION, f"Expected official MCP SDK {SDK_VERSION}"
 
     def connect():
         if args.transport == "stdio":
             return stdio_client(StdioServerParameters(command=args.executable))
-        return http_streams(args.executable)
+        return http_streams(args.executable, args.http_path)
 
     deterministic = args.profile == "quick" and args.seed is None
     database = {"database": None} if deterministic or args.seed is not None else {}
