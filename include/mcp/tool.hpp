@@ -102,10 +102,10 @@ public:
     static ToolResult error(std::string text);
     static ToolResult from_content(std::vector<Content> content, bool is_error = false);
 
-    [[nodiscard]] const std::vector<Content>& content() const noexcept;
+    [[nodiscard]] const std::vector<Content>& content() const noexcept MCP_LIFETIME_BOUND;
     [[nodiscard]] bool is_error() const noexcept;
     [[nodiscard]] bool has_structured_content() const noexcept;
-    [[nodiscard]] const Json& json() const;
+    [[nodiscard]] const Json& json() const MCP_LIFETIME_BOUND;
 
 private:
     friend class Server;

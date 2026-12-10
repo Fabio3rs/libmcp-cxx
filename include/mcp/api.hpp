@@ -34,3 +34,15 @@
 #else
 #  define MCP_HTTP_API
 #endif
+
+// Optional diagnostics for API values that borrow from a parameter or object.
+#if defined(__has_cpp_attribute)
+#  if __has_cpp_attribute(clang::lifetimebound)
+#    define MCP_LIFETIME_BOUND [[clang::lifetimebound]]
+#  elif __has_cpp_attribute(msvc::lifetimebound)
+#    define MCP_LIFETIME_BOUND [[msvc::lifetimebound]]
+#  endif
+#endif
+#ifndef MCP_LIFETIME_BOUND
+#  define MCP_LIFETIME_BOUND
+#endif

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mcp/api.hpp>
 #include <mcp/descriptor.hpp>
 
 #include <concepts>
@@ -193,7 +194,7 @@ template<std::size_t I, Reflected T>
     requires (I < field_count_v<T>) && requires(T&& object) {
         detail::access_field<field_t<T, I>>(std::forward<T>(object));
     }
-[[nodiscard]] constexpr decltype(auto) get_field(T&& object)
+[[nodiscard]] constexpr decltype(auto) get_field(T&& object MCP_LIFETIME_BOUND)
     noexcept(noexcept(detail::access_field<field_t<T, I>>(std::forward<T>(object)))) {
     return detail::access_field<field_t<T, I>>(std::forward<T>(object));
 }

@@ -28,7 +28,7 @@ public:
 
     [[nodiscard]] Kind kind() const noexcept { return kind_; }
     [[nodiscard]] std::optional<std::int64_t> code() const noexcept { return code_; }
-    [[nodiscard]] const Json& data() const noexcept { return data_; }
+    [[nodiscard]] const Json& data() const noexcept MCP_LIFETIME_BOUND { return data_; }
 
 private:
     Kind kind_;
@@ -75,7 +75,7 @@ class Client;
 template<class Input, class Output>
 class BoundTool {
 public:
-    [[nodiscard]] const ToolCompatibility& compatibility() const noexcept { return compatibility_; }
+    [[nodiscard]] const ToolCompatibility& compatibility() const noexcept MCP_LIFETIME_BOUND { return compatibility_; }
 
     template<class Args = Input>
         requires (!std::is_void_v<Args> && std::same_as<Args, Input>)
@@ -121,7 +121,7 @@ public:
 
     template<class Input, class Output>
         requires (!std::same_as<Output, ToolResult>)
-    [[nodiscard]] BoundTool<Input, Output> bind(std::string_view name) {
+    [[nodiscard]] BoundTool<Input, Output> bind(std::string_view name) & MCP_LIFETIME_BOUND {
         const auto input = [] {
             if constexpr (std::is_void_v<Input>) return mcp::arguments().schema();
             else return mcp::schema<Input>(SchemaDirection::Input);

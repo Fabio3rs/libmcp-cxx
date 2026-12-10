@@ -59,7 +59,8 @@ struct HttpClientOptions {
 // and finite POST event streams. The HTTP client owns timeouts and TLS policy.
 class MCP_HTTP_API HttpClientTransport {
 public:
-    explicit HttpClientTransport(httplib::Client& client, HttpClientOptions options = {});
+    // The HTTP client must outlive this adapter and any transport obtained from it.
+    explicit HttpClientTransport(httplib::Client& client MCP_LIFETIME_BOUND, HttpClientOptions options = {});
     [[nodiscard]] ClientTransport transport() const;
     void close();
 

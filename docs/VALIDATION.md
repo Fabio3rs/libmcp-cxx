@@ -32,6 +32,30 @@ Os testes são testes dos protótipos, sem certificação externa de conformidad
 
 ## Escopo dos testes
 
+### Lifetime e análise estática
+
+Em 2026-12-10, o build compartilhado com HTTP e Clang 23.1.2 passou nos
+cinco testes CTest. O build com módulos passou nos seis testes, incluindo
+`import mcp;` e as verificações de compilação do contrato de
+`Client::bind()`. Um teste manual com `-Wdangling` confirmou o diagnóstico
+para uma referência ao conteúdo de um `ToolResult` temporário.
+O build HTTP com ASan e UBSan passou nos dez testes CTest, incluindo
+quatro suítes de interoperabilidade com o SDK oficial Python.
+
+Para reproduzir a análise estática, configure um build com HTTP e
+`CMAKE_EXPORT_COMPILE_COMMANDS=ON`. Na raiz do projeto, execute com o mesmo
+Clang utilizado no build:
+
+```sh
+clang-tidy -p build/analysis \
+  --config='{Checks: "-*,clang-analyzer-*,bugprone-dangling-handle,bugprone-use-after-move", HeaderFilterRegex: ".*/include/mcp/.*"}' \
+  src/*.cpp
+```
+
+Essa seleção terminou sem diagnósticos nas seis unidades de tradução da
+biblioteca. Ela cobre os headers analisados a partir dessas unidades. Os
+testes de compilação exercitam o contrato do template `Client::bind()`.
+
 ### Tipagem
 
 Inteiros signed/unsigned, bool separado de número, limites de 8/32/64 bits,

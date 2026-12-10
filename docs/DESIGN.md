@@ -606,8 +606,9 @@ contra o servidor de exemplo C++ e o SDK oficial Python.
 ### Binding de uma tool remota
 
 `client.bind<Entrada, Saida>("nome")` procura a tool nas páginas de
-`tools/list` e devolve um objeto chamável vinculado ao cliente. O cliente
-deve sobreviver ao binding. `compatibility()` expõe a avaliação de entrada e
+`tools/list` e devolve um objeto chamável que mantém uma referência ao cliente.
+Crie o binding a partir de um cliente lvalue e mantenha esse cliente vivo
+enquanto usar o binding. `compatibility()` expõe a avaliação de entrada e
 saída separadamente. O teste de entrada verifica se o contrato remoto aceita
 os valores descritos pelo schema local. O teste de saída verifica se o
 contrato local aceita os valores descritos pelo schema remoto.

@@ -18,10 +18,19 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace {
+
+template<class Client>
+concept CanBindTool = requires(Client&& client) {
+    std::forward<Client>(client).template bind<void, std::int32_t>("example");
+};
+
+static_assert(CanBindTool<mcp::Client&>);
+static_assert(!CanBindTool<mcp::Client>);
 
 int checks = 0;
 
