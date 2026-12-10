@@ -153,7 +153,7 @@ python3 tests/schema_contract.py build/local/mcp_schema_demo build/local/mcp_typ
 O fluxo Conan está em `PACKAGING.md`. O script de verificação não roda Conan
 nem instala módulos Python por conta própria.
 
-## Limites da evidência
+## Limites da validação inicial de 2026-12-09
 
 - Não foram executados Windows, macOS, MSVC, Clang/libc++ ou cross-compilation.
 - O próprio cxx_execute não foi executado; o consumo equivalente por pkg-config
@@ -214,8 +214,7 @@ em stdio e HTTP, e Clang 18 Debug com ASan e UBSan (6/6 testes).
 Foram verificados limites signed e unsigned, números JSON como 2.0,
 membros ausentes e desconhecidos, Unicode e chamadas concorrentes à
 tool com estado. A suíte mantém a sequência de inicialização e encerra
-as sessões de matriz e de propriedades separadamente. Os perfis de
-10.000 casos e TSan ainda não foram executados.
+as sessões de matriz e de propriedades separadamente.
 
 O gerador de buscas agora combina aliases, ausência de campos, nulos,
 defaults e limites de `uint16_t`. Mutações controladas introduzem aliases
@@ -224,6 +223,14 @@ Python calcula o resultado esperado, e o validador Draft 2020-12 confere
 se o schema anunciado aceita as mesmas entradas. Com ASan e UBSan, os
 transportes stdio e HTTP passaram no perfil normal com 1.000 exemplos
 por transporte e semente 20261210.
+
+O perfil extended também passou em stdio e HTTP, com 10.000 exemplos
+por transporte, semente 20261213 e Clang 23.1.2 instrumentado com ASan e UBSan.
+
+O teste C++ de protocolo, que inclui publicação concorrente do registry
+e serialização de callbacks mutáveis, passou em dez repetições com Clang 18
+e ThreadSanitizer no Native Lab. O TSan foi aplicado ao teste de protocolo
+em processo.
 
 ### Módulo instalado e launcher
 
@@ -246,6 +253,9 @@ O teste do launcher também passou com o pacote compartilhado após
 relocação, usando o diretório lib no caminho do carregador. O build com
 GCC 14.2 configurou e compilou a interface, mas a TU consumidora falhou ao
 instanciar comparações de arrays de nlohmann/json 3.12 pelo módulo.
+
+Com Clang 23.1.2, o build estático com módulos passou nos seis testes,
+incluindo geração de metadata, importação do SDK e protocolo.
 
 ### Fuzzing nativo com libFuzzer
 
