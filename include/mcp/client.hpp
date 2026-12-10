@@ -23,7 +23,7 @@ struct ClientTransport {
 
 class MCP_CORE_API CallError : public std::runtime_error {
 public:
-    enum class Kind { transport, protocol, rpc, tool, invalid_result };
+    enum class Kind { transport, protocol, rpc, tool, invalid_result, binding };
     CallError(Kind kind, std::string message, std::optional<std::int64_t> code = {}, Json data = nullptr);
 
     [[nodiscard]] Kind kind() const noexcept { return kind_; }
@@ -58,6 +58,41 @@ struct TypedCallResult<void> {
     Json response;
 };
 
+enum class Compatibility { compatible, incompatible, unknown };
+
+struct SchemaCompatibility {
+    Compatibility status;
+    std::string reason;
+};
+
+struct ToolCompatibility {
+    SchemaCompatibility input;
+    SchemaCompatibility output;
+};
+
+class Client;
+
+template<class Input, class Output>
+class BoundTool {
+public:
+    [[nodiscard]] const ToolCompatibility& compatibility() const noexcept { return compatibility_; }
+
+    template<class Args = Input>
+        requires (!std::is_void_v<Args> && std::same_as<Args, Input>)
+    [[nodiscard]] TypedCallResult<Output> operator()(const Args& args) const;
+
+    [[nodiscard]] TypedCallResult<Output> operator()() const requires std::is_void_v<Input>;
+
+private:
+    friend class Client;
+    BoundTool(Client& client, RemoteTool tool, ToolCompatibility compatibility)
+        : client_(client), tool_(std::move(tool)), compatibility_(std::move(compatibility)) {}
+
+    Client& client_; // The binding borrows its client.
+    RemoteTool tool_;
+    ToolCompatibility compatibility_;
+};
+
 class MCP_CORE_API Client {
 public:
     explicit Client(ClientTransport transport);
@@ -84,7 +119,25 @@ public:
         return call_as<typename Contract::Output>(std::string_view(Contract::name), Json::object());
     }
 
+    template<class Input, class Output>
+        requires (!std::same_as<Output, ToolResult>)
+    [[nodiscard]] BoundTool<Input, Output> bind(std::string_view name) {
+        const auto input = [] {
+            if constexpr (std::is_void_v<Input>) return mcp::arguments().schema();
+            else return mcp::schema<Input>(SchemaDirection::Input);
+        }();
+        auto tool = find_tool(name);
+        auto comparison = compare_contract(tool, input, detail::result_contract<Output>().schema);
+        return BoundTool<Input, Output>(*this, std::move(tool), std::move(comparison));
+    }
+
 private:
+    template<class, class> friend class BoundTool;
+
+    [[nodiscard]] RemoteTool find_tool(std::string_view name);
+    [[nodiscard]] static ToolCompatibility compare_contract(const RemoteTool& tool, const Json& input,
+                                                             const std::optional<Json>& output);
+
     template<class Output>
     TypedCallResult<Output> call_as(std::string_view name, Json arguments) {
         auto response = call_dynamic(name, std::move(arguments));
@@ -118,5 +171,16 @@ private:
     bool ready_ = false;
     bool failed_ = false;
 };
+
+template<class Input, class Output>
+template<class Args> requires (!std::is_void_v<Args> && std::same_as<Args, Input>)
+TypedCallResult<Output> BoundTool<Input, Output>::operator()(const Args& args) const {
+    return client_.call_as<Output>(tool_.name, mcp::encode_input(args));
+}
+
+template<class Input, class Output>
+TypedCallResult<Output> BoundTool<Input, Output>::operator()() const requires std::is_void_v<Input> {
+    return client_.call_as<Output>(tool_.name, Json::object());
+}
 
 } // namespace mcp

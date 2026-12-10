@@ -136,6 +136,55 @@ void test_client_errors() {
     client.ping();
 }
 
+void test_binding() {
+    const auto in = mcp::Json{{"type", "object"}, {"properties", mcp::Json::object()}};
+    const auto out = mcp::Json{{"type", "object"}, {"required", {"value"}}, {"additionalProperties", false},
+                              {"properties", {{"value", {{"type", "integer"}, {"minimum", 0}, {"maximum", 100},
+                                                         {"title", "The result"}}}}}};
+    mcp::Server server{"binding", "1"};
+    const auto add_remote = [&](std::string name, mcp::Json input, std::optional<mcp::Json> output) {
+        server.add_raw_tool(std::move(name), "", std::move(input),
+                            [](const mcp::Json&) { return mcp::ToolResult::structured({{"value", 42}}); },
+                            std::move(output));
+    };
+    add_remote("compatible", in, out);
+    add_remote("missing-output", in, std::nullopt);
+    auto wide = out;
+    wide["properties"]["value"]["maximum"] = std::int64_t{3000000000};
+    add_remote("wide-output", in, wide);
+    auto required_input = in;
+    required_input["properties"]["token"] = {{"type", "string"}};
+    required_input["required"] = {"token"};
+    add_remote("required-input", required_input, out);
+    auto opaque = wide;
+    opaque["allOf"] = mcp::Json::array({out});
+    add_remote("opaque", in, opaque);
+
+    mcp::Session session;
+    std::optional<mcp::Json> pending;
+    mcp::Client client({
+        [&](const mcp::Json& message, std::optional<mcp::ProtocolVersion>) { pending = server.dispatch(session, message); },
+        [&] { return std::exchange(pending, std::nullopt); },
+    });
+    (void)client.initialize("test-binding", "1");
+    const auto bound = client.bind<void, std::int32_t>("compatible");
+    check(bound.compatibility().input.status == mcp::Compatibility::compatible &&
+          bound.compatibility().output.status == mcp::Compatibility::compatible && bound().value == 42,
+          "binding checks containment instead of schema equality");
+    const auto unknown = client.bind<void, std::int32_t>("missing-output");
+    check(unknown.compatibility().output.status == mcp::Compatibility::unknown && unknown().value == 42,
+          "missing output schema still permits runtime validation");
+    const auto opaque_bound = client.bind<void, std::int32_t>("opaque");
+    check(opaque_bound.compatibility().output.status == mcp::Compatibility::unknown && opaque_bound().value == 42,
+          "unsupported assertions cannot establish compatibility or incompatibility");
+    for (const auto* name : {"wide-output", "required-input", "missing-tool"}) {
+        bool rejected = false;
+        try { (void)client.bind<void, std::int32_t>(name); }
+        catch (const mcp::CallError& error) { rejected = error.kind() == mcp::CallError::Kind::binding; }
+        check(rejected, "binding rejects incompatible contracts and absent tools");
+    }
+}
+
 void test_request_context() {
     mcp::Server server{"context", "1"};
     server.add_tool("context", "", mcp::arguments(mcp::arg<int>("n")),
@@ -493,6 +542,7 @@ int main() {
     try {
         test_request_context();
         test_client_errors();
+        test_binding();
         test_registry_publication();
         test_tool_execution_policy();
         test_typed_result_content();

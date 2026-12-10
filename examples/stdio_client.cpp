@@ -39,7 +39,9 @@ int main() {
         if (std::ranges::none_of(tools.tools, [](const auto& tool) { return tool.name == SumTool::name; }))
             throw std::runtime_error("Remote server does not advertise sum");
         const auto result = client.call<SumTool>({.a = 20, .b = 22});
-        if (result.value.value != 42) throw std::runtime_error("Unexpected sum result");
+        auto bound = client.bind<SumInput, SumOutput>("sum");
+        if (result.value.value != 42 || bound({.a = 19, .b = 23}).value.value != 42)
+            throw std::runtime_error("Unexpected sum result");
         std::cerr << "Received 42 from " << remote.at("serverInfo").at("name").get<std::string>() << '\n';
         return 0;
     } catch (const std::exception& error) {

@@ -598,3 +598,26 @@ tool e validação do resultado. O cliente verifica IDs antes de aceitar
 respostas e deixa de reutilizar a conexão depois de erros de transporte ou
 de enquadramento JSON-RPC. O exemplo `mcp_stdio_client_demo` usa essa API
 contra o servidor de exemplo C++ e o SDK oficial Python.
+
+### Binding de uma tool remota
+
+`client.bind<Entrada, Saida>("nome")` procura a tool nas páginas de
+`tools/list` e devolve um objeto chamável vinculado ao cliente. O cliente
+deve sobreviver ao binding. `compatibility()` expõe a avaliação de entrada e
+saída separadamente. O teste de entrada verifica se o contrato remoto aceita
+os valores descritos pelo schema local. O teste de saída verifica se o
+contrato local aceita os valores descritos pelo schema remoto.
+
+A análise considera tipos simples, objetos com propriedades declaradas,
+campos obrigatórios e aceitação booleana de propriedades adicionais, arrays
+homogêneos e limites inclusivos de números, comprimento de strings e tamanho
+de arrays. Keywords de documentação e a ordem de campos obrigatórios não
+alteram o resultado. Schemas ausentes, referências, composição e outros
+recursos fora do subconjunto retornam `unknown`. Contratos demonstravelmente
+incompatíveis geram `CallError::Kind::binding`.
+
+Um binding inconclusivo continua disponível para chamadas. O cliente valida o
+`structuredContent` recebido com o decoder C++ de saída a cada chamada. A
+compatibilidade descreve os schemas anunciados no momento da descoberta e o
+subconjunto implementado da semântica de inclusão.
+[JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-validation)

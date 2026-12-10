@@ -1,8 +1,10 @@
 #include <mcp/client.hpp>
 
 #include "protocol_messages.hpp"
+#include "schema_compatibility.hpp"
 
 #include <limits>
+#include <unordered_set>
 
 namespace mcp {
 namespace {
@@ -130,6 +132,37 @@ ToolListPage Client::list_tools(std::optional<std::string> cursor) {
     }
     page.response = std::move(result);
     return page;
+}
+
+RemoteTool Client::find_tool(std::string_view name) {
+    if (name.empty()) throw std::invalid_argument("Binding requires a tool name");
+    std::optional<std::string> cursor;
+    std::unordered_set<std::string> seen;
+    do {
+        auto page = list_tools(std::move(cursor));
+        for (auto& tool : page.tools) {
+            if (tool.name == name) return std::move(tool);
+        }
+        cursor = std::move(page.next_cursor);
+        if (cursor && !seen.insert(*cursor).second)
+            throw CallError(CallError::Kind::protocol, "tools/list repeated a pagination cursor");
+    } while (cursor);
+    throw CallError(CallError::Kind::binding, "Remote tool not found: " + std::string(name));
+}
+
+ToolCompatibility Client::compare_contract(const RemoteTool& tool, const Json& input,
+                                            const std::optional<Json>& output) {
+    ToolCompatibility result{
+        detail::compare_schema_subset(input, tool.descriptor.at("inputSchema")),
+        {Compatibility::unknown, "Remote or local output schema is absent"},
+    };
+    if (output && tool.descriptor.contains("outputSchema"))
+        result.output = detail::compare_schema_subset(tool.descriptor["outputSchema"], *output);
+    if (result.input.status == Compatibility::incompatible)
+        throw CallError(CallError::Kind::binding, "Input schema: " + result.input.reason);
+    if (result.output.status == Compatibility::incompatible)
+        throw CallError(CallError::Kind::binding, "Output schema: " + result.output.reason);
+    return result;
 }
 
 Json Client::call_dynamic(std::string_view name, Json arguments) {
