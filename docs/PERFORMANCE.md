@@ -238,6 +238,40 @@ The protocol test exercised registration racing with publication, serialized
 callbacks, and opt-in overlap across sessions. It passed ten repetitions with
 Clang 18 ThreadSanitizer in the Native Lab.
 
+### End-to-end comparison
+
+The same transport driver ran against `376fad7` and `ae3bc3e` in the
+Native Lab on a Ryzen 9 5900X. Both binaries used GCC 13.3.0, C++23
+Release (`-O3 -DNDEBUG`), static libraries, nlohmann/json 3.12.0,
+cpp-httplib 0.20.1, and the same benchmark server source. Python 3.12.3
+ran three alternating before/after pairs per transport, with a fresh process
+per run, 25 warmup calls, and 250 timed calls per workload. Each cell is
+the median of the three corresponding run statistics.
+
+| Transport | Workload | Calls/s before → after | p50 before → after (µs) | p95 before → after (µs) |
+| --- | --- | ---: | ---: | ---: |
+| stdio | Trivial | 16,387 → 16,929 | 55.2 → 55.8 | 80.1 → 73.0 |
+| stdio | Small | 14,041 → 15,081 | 66.7 → 63.3 | 90.9 → 83.0 |
+| stdio | Medium | 4,230 → 4,455 | 215.4 → 212.5 | 319.0 → 270.1 |
+| stdio | Large | 420 → 434 | 2,226.0 → 2,162.4 | 2,792.2 → 2,690.9 |
+| HTTP | Trivial | 7,972 → 8,250 | 118.6 → 113.9 | 167.2 → 141.3 |
+| HTTP | Small | 7,616 → 7,358 | 123.0 → 126.0 | 160.4 → 170.6 |
+| HTTP | Medium | 4,251 → 4,104 | 227.4 → 232.7 | 269.3 → 285.3 |
+| HTTP | Large | 513 → 514 | 1,837.8 → 1,818.9 | 2,158.5 → 2,278.2 |
+
+| Transport | Startup to first ping (ms) | Initial RSS (KiB) | Peak RSS (KiB) |
+| --- | ---: | ---: | ---: |
+| stdio | 1.70 → 1.80 | 4,208 → 4,240 | 4,780 → 4,812 |
+| HTTP | 3.32 → 3.60 | 4,852 → 4,824 | 5,488 → 5,464 |
+
+The executable containing both transports went from 1,029,240 to
+1,028,312 bytes. HTTP throughput fell by about 3–4% for small and medium
+payloads in this run, and large-payload HTTP p95 rose by about 6%. These
+single-session measurements include client parsing and OS scheduling.
+Three runs show the observed direction but do not establish the cause of
+the small differences. The separate multi-worker benchmark above isolates
+registry contention.
+
 ## Direct JSON text writer
 
 Include `<mcp/json_text.hpp>` or import `mcp` and call
