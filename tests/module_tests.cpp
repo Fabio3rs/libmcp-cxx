@@ -42,6 +42,7 @@ struct NoArguments {
     Output operator()() const { return 1; }
 };
 static_assert(mcp::ToolContract<NoArguments>);
+static_assert(mcp::ToolInput<NoArguments::Input> && mcp::ToolOutput<NoArguments::Output>);
 
 #if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
 enum class Failure { unavailable };

@@ -486,6 +486,10 @@ Uma struct pode declarar `Input`, `Output`, `Error`, `name` e
 quando o callback retorna `Output` diretamente. Um tipo de erro
 declarado exige um retorno `std::expected<Output, Error>`. O Concept
 `mcp::ToolContract` confere o vínculo entre os tipos e o callback.
+`mcp::ToolInput` exige um schema de entrada e um decoder compatível com
+o servidor, e `mcp::ToolOutput` exige um schema de saída e um encoder.
+O registro aceita também `void` e saídas explícitas `ToolResult`.
+Para resultados `std::expected`, o registro verifica o tipo de sucesso.
 `mcp::make_tool(MyTool{})` também permite adicionar metadados ou compor
 um grupo antes de publicar a tool.
 

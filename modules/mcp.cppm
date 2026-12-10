@@ -30,6 +30,8 @@ using ::mcp::ToolAnnotations;
 using ::mcp::ToolDefinition;
 using ::mcp::ToolExecution;
 using ::mcp::ToolGroup;
+using ::mcp::ToolInput;
+using ::mcp::ToolOutput;
 using ::mcp::ToolContract;
 using ::mcp::expected_traits;
 using ::mcp::enum_entry;

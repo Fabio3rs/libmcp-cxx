@@ -48,20 +48,20 @@ public:
     Server& add_tools(ToolGroup group);
 
     template<class T>
-        requires ToolContract<std::decay_t<T>> && std::constructible_from<std::decay_t<T>, T>
+        requires detail::ServerToolContract<std::decay_t<T>> && std::constructible_from<std::decay_t<T>, T>
     Server& add_tool(T&& tool) {
         return add_tool(mcp::make_tool(std::forward<T>(tool)));
     }
 
     template<class Args, class F>
-        requires detail::ToolCallable<std::decay_t<F>, Args>
+        requires (!std::is_void_v<Args>) && detail::ToolCallback<std::decay_t<F>, Args>
     Server& add_tool(std::string name, std::string description, F&& callback) {
         return add_tool(mcp::make_tool<Args>(std::move(name), std::forward<F>(callback))
                             .description(std::move(description)));
     }
 
     template<class... D, class F>
-        requires detail::ToolCallable<std::decay_t<F>, typename D::value_type...>
+        requires detail::ToolCallback<std::decay_t<F>, typename D::value_type...>
     Server& add_tool(std::string name, std::string description,
                      argument_pack<D...> args, F&& callback) {
         return add_tool(mcp::make_tool(std::move(name), std::move(args), std::forward<F>(callback))
@@ -87,6 +87,8 @@ public:
             && std::constructible_from<std::decay_t<Object>, Object>
             && (detail::accepts_decoded_args<Member, std::decay_t<Object>&>(
                 typename function_traits<Member>::parameter_types{}))
+            && (detail::supports_tool_arguments(typename function_traits<Member>::parameter_types{}))
+            && (detail::supports_tool_result<typename function_traits<Member>::result_type>())
     Server& tool(std::string name, std::string description, const argument_names<N>& names,
                  Object&& receiver, Member member) {
         if (member == nullptr) throw std::invalid_argument("tool callback must not be null");

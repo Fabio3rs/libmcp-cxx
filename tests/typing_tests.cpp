@@ -32,6 +32,27 @@ concept CanBindTool = requires(Client&& client) {
 static_assert(CanBindTool<mcp::Client&>);
 static_assert(!CanBindTool<mcp::Client>);
 
+struct UnsupportedToolValue {};
+
+template<class Input, class Callback>
+concept CanRegisterTypedTool = requires(mcp::Server& server, Callback callback) {
+    server.template add_tool<Input>("example", "", callback);
+};
+
+template<class Callback>
+concept CanRegisterInferredTool = requires(mcp::Server& server, Callback callback) {
+    server.tool("example", mcp::args("value"), callback);
+};
+
+static_assert(mcp::ToolInput<int> && mcp::ToolOutput<int>);
+static_assert(mcp::ToolInput<void> && mcp::ToolOutput<void>);
+static_assert(!mcp::ToolInput<UnsupportedToolValue> && !mcp::ToolOutput<UnsupportedToolValue>);
+static_assert(mcp::ToolOutput<mcp::ToolResult>);
+static_assert(CanRegisterTypedTool<int, int(*)(int)>);
+static_assert(!CanRegisterTypedTool<UnsupportedToolValue, int(*)(UnsupportedToolValue)>);
+static_assert(!CanRegisterTypedTool<int, UnsupportedToolValue(*)(int)>);
+static_assert(!CanRegisterInferredTool<UnsupportedToolValue(*)(int)>);
+
 int checks = 0;
 
 void check(bool condition, const std::string& message) {

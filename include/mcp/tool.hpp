@@ -233,12 +233,23 @@ private:
     std::vector<ToolDefinition> tools_;
 };
 
+template<class T>
+concept ToolInput = std::is_void_v<T> || (SchemaProvider<T> && Decodable<T, detail::JsonValueReader>);
+
+template<class T>
+concept ToolOutput = std::is_void_v<T> || std::same_as<std::remove_cvref_t<T>, ToolResult>
+    || (SchemaProvider<T> && Encodable<T, detail::JsonValueWriter>);
+
 namespace detail {
 
-template<class F, std::size_t N>
-concept InferableCallable = MatchingArity<callable_traits<F>, N>
-    && std::constructible_from<std::decay_t<F>, F>
-    && accepts_decoded_args<std::decay_t<F>&>(typename callable_traits<F>::parameter_types{});
+template<class T>
+consteval bool supports_tool_result() {
+    using Value = std::remove_cvref_t<T>;
+    if constexpr (expected_traits<Value>::value)
+        return supports_tool_result<typename expected_traits<Value>::value_type>();
+    else
+        return ToolOutput<Value>;
+}
 
 struct ResultContract {
     std::optional<Json> schema;
@@ -311,6 +322,25 @@ template<class F, class... Args>
 using tool_result_t = decltype(invoke_tool(std::declval<F&>(), std::declval<const RequestContext&>(),
                                           std::declval<Args>()...));
 
+template<class F, class... Args>
+concept ToolCallback = ToolCallable<F, Args...> && (ToolInput<Args> && ...)
+    && supports_tool_result<tool_result_t<F, Args...>>();
+
+template<class... Args>
+consteval bool supports_tool_arguments(type_list<Args...>) {
+    return (ToolInput<std::remove_cvref_t<Args>> && ...);
+}
+
+template<class F, class... Args>
+consteval bool supports_inferred_tool(type_list<Args...>) {
+    return ToolCallback<F, std::remove_cvref_t<Args>...>;
+}
+
+template<class F, std::size_t N>
+concept InferableCallable = MatchingArity<callable_traits<F>, N>
+    && std::constructible_from<std::decay_t<F>, F>
+    && supports_inferred_tool<std::decay_t<F>>(typename callable_traits<F>::parameter_types{});
+
 template<class Tool, class... Args>
 consteval bool matches_tool_signature(type_list<Args...>) {
     if constexpr (ToolCallable<Tool, Args...>) {
@@ -338,8 +368,16 @@ concept ToolContract = requires {
   && (detail::matches_tool_signature<T>(std::conditional_t<std::is_void_v<typename T::Input>,
           type_list<>, type_list<typename T::Input>>{}));
 
+namespace detail {
+
+template<class T>
+concept ServerToolContract = ToolContract<T> && ToolInput<typename T::Input>
+    && supports_tool_result<typename T::Output>();
+
+} // namespace detail
+
 template<class Args, class F>
-    requires detail::ToolCallable<std::decay_t<F>, Args>
+    requires (!std::is_void_v<Args>) && detail::ToolCallback<std::decay_t<F>, Args>
 [[nodiscard]] ToolDefinition make_tool(std::string name, F&& callback) {
     using Fn = std::decay_t<F>;
     using R = detail::tool_result_t<Fn, Args>;
@@ -359,7 +397,7 @@ template<class Args, class F>
 }
 
 template<class... D, class F>
-    requires detail::ToolCallable<std::decay_t<F>, typename D::value_type...>
+    requires detail::ToolCallback<std::decay_t<F>, typename D::value_type...>
 [[nodiscard]] ToolDefinition make_tool(std::string name, argument_pack<D...> args, F&& callback) {
     using Fn = std::decay_t<F>;
     using R = detail::tool_result_t<Fn, typename D::value_type...>;
@@ -393,7 +431,7 @@ template<std::size_t N, class F>
 }
 
 template<class T>
-    requires ToolContract<std::decay_t<T>> && std::constructible_from<std::decay_t<T>, T>
+    requires detail::ServerToolContract<std::decay_t<T>> && std::constructible_from<std::decay_t<T>, T>
 [[nodiscard]] ToolDefinition make_tool(T&& tool) {
     using Contract = std::decay_t<T>;
     auto name = std::string(std::string_view(Contract::name));
