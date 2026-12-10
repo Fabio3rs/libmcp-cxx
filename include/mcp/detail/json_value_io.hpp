@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <utility>
 
 namespace mcp::detail {
@@ -20,6 +21,31 @@ long double json_number_bound() {
 class JsonValueReader {
 public:
     JsonValueReader(const Json& value, std::string path) : value_(value), path_(std::move(path)) {}
+
+    bool try_read_null() const noexcept { return value_.is_null(); }
+
+    std::optional<std::size_t> begin_array() {
+        if (!value_.is_array()) throw error("expected array");
+        array_index_ = 0;
+        return value_.size();
+    }
+
+    std::optional<JsonValueReader> next_element() {
+        if (array_index_ == value_.size()) return std::nullopt;
+        const auto index = array_index_++;
+        return JsonValueReader(value_.at(index), path_ + "[" + std::to_string(index) + "]");
+    }
+
+    ValidationError error(std::string message) const {
+        return ValidationError(path_, std::move(message));
+    }
+
+    template<class T> requires requires(const Json& value, const std::string& path) {
+        { codec<T>::decode(value, path) } -> std::same_as<T>;
+    }
+    T read_fallback() const {
+        return codec<T>::decode(value_, path_);
+    }
 
     bool read_boolean() const {
         if (!value_.is_boolean()) throw ValidationError(path_, "expected boolean");
@@ -82,11 +108,32 @@ public:
 private:
     const Json& value_;
     std::string path_;
+    std::size_t array_index_ = 0;
 };
 
 class JsonValueWriter {
 public:
     explicit JsonValueWriter(Json& output) : output_(output) {}
+
+    void write_null() { output_ = nullptr; }
+
+    void begin_array(std::size_t size_hint) {
+        output_ = Json::array();
+        output_.get_ref<Json::array_t&>().reserve(size_hint);
+    }
+
+    JsonValueWriter append_element() {
+        return JsonValueWriter(output_.emplace_back());
+    }
+
+    void end_array() const noexcept {}
+
+    template<class T> requires requires(const T& value) {
+        { codec<T>::encode(value) } -> std::same_as<Json>;
+    }
+    void write_fallback(const T& value) {
+        output_ = codec<T>::encode(value);
+    }
 
     void write_boolean(bool value) { output_ = value; }
     void write_string(std::string_view value) { output_ = value; }
@@ -112,20 +159,24 @@ private:
     Json& output_;
 };
 
-template<class T>
-struct json_scalar_codec : scalar_codec<T> {
-    using scalar_codec<T>::decode;
-    using scalar_codec<T>::encode;
+template<class T, class BackendCodec = scalar_codec<T>>
+struct json_value_codec : BackendCodec {
+    using BackendCodec::decode;
+    using BackendCodec::encode;
 
-    static T decode(const Json& value, std::string path) {
+    static T decode(const Json& value, std::string path) requires requires(JsonValueReader& reader) {
+        { BackendCodec::decode(reader) } -> std::same_as<T>;
+    } {
         JsonValueReader reader(value, std::move(path));
-        return scalar_codec<T>::decode(reader);
+        return BackendCodec::decode(reader);
     }
 
-    static Json encode(const T& value) {
+    static Json encode(const T& value) requires requires(JsonValueWriter& writer) {
+        { BackendCodec::encode(writer, value) } -> std::same_as<void>;
+    } {
         Json result;
         JsonValueWriter writer(result);
-        scalar_codec<T>::encode(writer, value);
+        BackendCodec::encode(writer, value);
         return result;
     }
 };

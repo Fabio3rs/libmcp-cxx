@@ -1,11 +1,13 @@
 #include <mcp/arguments.hpp>
 
+#include <array>
 #include <cstdint>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -45,6 +47,46 @@ struct IntegerChannel {
     T read_integer() const { return value; }
 
     void write_integer(int next) { value = next; }
+};
+
+struct ArrayReader {
+    std::span<const std::optional<int>> elements;
+    std::optional<int> scalar;
+
+    std::size_t position = 0;
+
+    std::optional<std::size_t> begin_array() {
+        position = 0;
+        return std::nullopt; // Model a stream that does not know its length upfront.
+    }
+    std::optional<ArrayReader> next_element() {
+        if (position == elements.size()) return std::nullopt;
+        return ArrayReader{{}, elements[position++]};
+    }
+    bool try_read_null() const { return !scalar.has_value(); }
+    std::runtime_error error(std::string message) const { return std::runtime_error(std::move(message)); }
+
+    template<std::same_as<int> T>
+    T read_integer() const { return scalar.value(); }
+};
+
+struct ArrayWriter {
+    std::vector<std::optional<int>>& output;
+    std::optional<std::size_t> index;
+
+    void begin_array(std::size_t size) {
+        output.clear();
+        output.reserve(size);
+    }
+
+    ArrayWriter append_element() {
+        output.emplace_back();
+        return {output, output.size() - 1};
+    }
+
+    void end_array() {}
+    void write_null() { output.at(index.value()).reset(); }
+    void write_integer(int value) { output.at(index.value()) = value; }
 };
 
 struct UnsupportedCodec {};
@@ -124,6 +166,11 @@ static_assert(!mcp::Decodable<double, IntegerChannel>);
 static_assert(!mcp::Decodable<UnsupportedCodec, IntegerChannel>);
 static_assert(!mcp::Encodable<UnsupportedCodec, IntegerChannel>);
 static_assert(!mcp::SchemaProvider<UnsupportedCodec>);
+static_assert(mcp::Decodable<std::vector<std::optional<int>>, ArrayReader>);
+static_assert(mcp::Encodable<std::array<std::optional<int>, 2>, ArrayWriter>);
+static_assert(!mcp::Decodable<std::vector<int>, IntegerChannel>);
+static_assert(!mcp::Decodable<std::vector<double>, ArrayReader>);
+static_assert(!mcp::SchemaProvider<std::vector<UnsupportedCodec>>);
 
 template<>
 struct mcp::reflect<Address> {
@@ -245,6 +292,37 @@ struct mcp::codec<Port> {
 int main() {
     try {
         using mcp::Json;
+        const std::array<std::optional<int>, 2> elements{7, std::nullopt};
+        ArrayReader sequence_reader{elements, std::nullopt};
+        const auto sequence = mcp::read_value<std::vector<std::optional<int>>>(sequence_reader);
+        check(sequence == std::vector<std::optional<int>>{7, std::nullopt},
+              "nested optional and vector decode without JSON");
+        std::vector<std::optional<int>> written;
+        ArrayWriter sequence_writer{written, std::nullopt};
+        mcp::write_value(sequence_writer, elements);
+        check(written == sequence && mcp::read_value<decltype(elements)>(sequence_reader) == elements,
+              "fixed and dynamic sequences share traversal");
+        rejects<std::runtime_error>([&] {
+            (void)mcp::read_value<std::array<std::optional<int>, 1>>(sequence_reader);
+        }, "length 1");
+        rejects<std::runtime_error>([&] {
+            (void)mcp::read_value<std::array<std::optional<int>, 3>>(sequence_reader);
+        }, "length 3");
+
+        const auto array_schema = mcp::schema<std::array<int, 2>>();
+        check(array_schema["items"]["type"] == "integer" && array_schema["minItems"] == 2
+              && array_schema["maxItems"] == 2, "array schema publishes exact length and item type");
+        check(mcp::decode<std::array<int, 2>>(Json::array({1, 2})) == std::array<int, 2>{1, 2},
+              "array JSON round-trip");
+        check(mcp::encode(std::array<int, 0>{}) == Json::array(), "zero-length array encoded as array");
+        rejects([] { (void)mcp::decode<std::array<int, 2>>(Json::array({1})); }, "length 2");
+        rejects([] { (void)mcp::decode<std::array<int, 2>>(Json::array({1, 2, 3})); }, "length 2");
+        rejects([] { (void)mcp::decode<std::array<int, 2>>(Json::array({1, false}), "$.items"); }, "$.items[1]");
+        const auto legacy_ports = mcp::decode<std::vector<std::optional<Port>>>(Json::array({443, nullptr}));
+        check(legacy_ports.at(0)->value == 443 && !legacy_ports.at(1)
+              && mcp::encode(legacy_ports) == Json::array({443, nullptr}),
+              "nested sequences preserve legacy JSON codecs");
+        rejects([] { (void)mcp::decode<std::vector<Port>>(Json::array({0}), "$.ports"); }, "$.ports[0]");
         IntegerChannel channel;
         mcp::write_value(channel, NumericId{42});
         check(channel.value == 42 && mcp::read_value<NumericId>(channel).value == 42,

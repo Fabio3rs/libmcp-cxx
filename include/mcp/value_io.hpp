@@ -10,24 +10,50 @@ namespace mcp {
 template<class T, class = void>
 struct codec;
 
+namespace detail {
+
 template<class T, class Reader>
-concept Decodable = requires(Reader& reader) {
-    { codec<std::remove_cvref_t<T>>::decode(reader) } -> std::same_as<std::remove_cvref_t<T>>;
+concept DirectlyDecodable = requires(Reader& reader) {
+    { codec<T>::decode(reader) } -> std::same_as<T>;
 };
 
 template<class T, class Writer>
-concept Encodable = requires(Writer& writer, const std::remove_cvref_t<T>& value) {
-    { codec<std::remove_cvref_t<T>>::encode(writer, value) } -> std::same_as<void>;
+concept DirectlyEncodable = requires(Writer& writer, const T& value) {
+    { codec<T>::encode(writer, value) } -> std::same_as<void>;
 };
+
+template<class T, class Reader>
+concept FallbackDecodable = requires(Reader& reader) {
+    { reader.template read_fallback<T>() } -> std::same_as<T>;
+};
+
+template<class T, class Writer>
+concept FallbackEncodable = requires(Writer& writer, const T& value) {
+    { writer.template write_fallback<T>(value) } -> std::same_as<void>;
+};
+
+} // namespace detail
+
+template<class T, class Reader>
+concept Decodable = detail::DirectlyDecodable<std::remove_cvref_t<T>, Reader>
+    || detail::FallbackDecodable<std::remove_cvref_t<T>, Reader>;
+
+template<class T, class Writer>
+concept Encodable = detail::DirectlyEncodable<std::remove_cvref_t<T>, Writer>
+    || detail::FallbackEncodable<std::remove_cvref_t<T>, Writer>;
 
 template<class T, class Reader> requires Decodable<T, Reader>
 [[nodiscard]] std::remove_cvref_t<T> read_value(Reader& reader) {
-    return codec<std::remove_cvref_t<T>>::decode(reader);
+    using U = std::remove_cvref_t<T>;
+    if constexpr (detail::DirectlyDecodable<U, Reader>) return codec<U>::decode(reader);
+    else return reader.template read_fallback<U>();
 }
 
 template<class T, class Writer> requires Encodable<T, Writer>
 void write_value(Writer& writer, const T& value) {
-    codec<std::remove_cvref_t<T>>::encode(writer, value);
+    using U = std::remove_cvref_t<T>;
+    if constexpr (detail::DirectlyEncodable<U, Writer>) codec<U>::encode(writer, value);
+    else writer.template write_fallback<U>(value);
 }
 
 namespace detail {

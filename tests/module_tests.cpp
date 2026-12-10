@@ -1,6 +1,7 @@
 #if __has_include(<expected>)
 #include <expected>
 #endif
+#include <array>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -61,6 +62,8 @@ int main() {
     IntegerWriter writer;
     mcp::write_value(writer, 21);
     if (writer.written != 21) return 1;
+    const auto sequence = mcp::encode(std::array<int, 2>{1, 2});
+    if (mcp::decode<std::array<int, 2>>(sequence) != std::array<int, 2>{1, 2}) return 1;
     mcp::Server server{"module-test", "1"};
     server.add_tool<Input>("project", "Project the input onto the output contract",
         [](Input input) { return input; });

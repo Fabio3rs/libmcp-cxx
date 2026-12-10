@@ -1,6 +1,7 @@
 #pragma once
 
 #include <mcp/detail/json_value_io.hpp>
+#include <mcp/detail/sequence_codec.hpp>
 #include <mcp/reflection.hpp>
 #include <mcp/types.hpp>
 
@@ -105,12 +106,12 @@ template<class T>
 }
 
 template<>
-struct codec<bool> : detail::json_scalar_codec<bool> {
+struct codec<bool> : detail::json_value_codec<bool> {
     static Json schema() { return {{"type", "boolean"}}; }
 };
 
 template<std::integral T> requires (!std::same_as<T, bool>)
-struct codec<T> : detail::json_scalar_codec<T> {
+struct codec<T> : detail::json_value_codec<T> {
     static Json schema() {
         return {{"type", "integer"}, {"minimum", std::numeric_limits<T>::lowest()},
                 {"maximum", std::numeric_limits<T>::max()}};
@@ -118,7 +119,7 @@ struct codec<T> : detail::json_scalar_codec<T> {
 };
 
 template<std::floating_point T>
-struct codec<T> : detail::json_scalar_codec<T> {
+struct codec<T> : detail::json_value_codec<T> {
     static Json schema() {
         const auto bound = static_cast<Json::number_float_t>(detail::json_number_bound<T>());
         return {{"type", "number"}, {"minimum", -bound}, {"maximum", bound}};
@@ -126,21 +127,14 @@ struct codec<T> : detail::json_scalar_codec<T> {
 };
 
 template<>
-struct codec<std::string> : detail::json_scalar_codec<std::string> {
+struct codec<std::string> : detail::json_value_codec<std::string> {
     static Json schema() { return {{"type", "string"}}; }
 };
 
 template<class T>
-struct codec<std::optional<T>> {
-    static Json schema() {
+struct codec<std::optional<T>> : detail::json_value_codec<std::optional<T>, detail::optional_codec<T>> {
+    static Json schema() requires SchemaProvider<T> {
         return {{"anyOf", Json::array({mcp::schema<T>(), Json{{"type", "null"}}})}};
-    }
-    static std::optional<T> decode(const Json& value, std::string path) {
-        if (value.is_null()) return std::nullopt;
-        return mcp::decode<T>(value, std::move(path));
-    }
-    static Json encode(const std::optional<T>& value) {
-        return value ? mcp::encode(*value) : Json(nullptr);
     }
 };
 
@@ -163,26 +157,17 @@ struct codec<presence<T>> {
 };
 
 template<class T, class Allocator>
-struct codec<std::vector<T, Allocator>> {
-    using vector_type = std::vector<T, Allocator>;
-    static Json schema() { return {{"type", "array"}, {"items", mcp::schema<T>()}}; }
-    static vector_type decode(const Json& value, std::string path) {
-        if (!value.is_array()) throw ValidationError(std::move(path), "expected array");
-        vector_type result;
-        result.reserve(value.size());
-        for (std::size_t i = 0; i < value.size(); ++i) {
-            result.push_back(mcp::decode<T>(value[i], path + "[" + std::to_string(i) + "]"));
-        }
-        return result;
+struct codec<std::vector<T, Allocator>> : detail::json_value_codec<
+    std::vector<T, Allocator>, detail::vector_codec<T, Allocator>> {
+    static Json schema() requires SchemaProvider<T> {
+        return {{"type", "array"}, {"items", mcp::schema<T>()}};
     }
-    static Json encode(const vector_type& value) {
-        auto result = Json::array();
-        for (const auto& item : value) {
-            // vector<bool> uses a proxy reference on some implementations.
-            if constexpr (std::same_as<T, bool>) result.push_back(mcp::encode(static_cast<bool>(item)));
-            else result.push_back(mcp::encode(item));
-        }
-        return result;
+};
+
+template<class T, std::size_t N>
+struct codec<std::array<T, N>> : detail::json_value_codec<std::array<T, N>, detail::array_codec<T, N>> {
+    static Json schema() requires SchemaProvider<T> {
+        return {{"type", "array"}, {"items", mcp::schema<T>()}, {"minItems", N}, {"maxItems", N}};
     }
 };
 

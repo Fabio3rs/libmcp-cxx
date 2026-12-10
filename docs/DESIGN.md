@@ -137,8 +137,24 @@ implementar `decode(Reader&)` e `encode(Writer&, const T&)`. As funções
 JSON `mcp::decode` e `mcp::encode` usam esse contrato quando o codec
 oferece apenas a interface por backend. As sobrecargas antigas que recebem
 e devolvem `mcp::Json` continuam disponíveis. A geração de schema é
-detectada separadamente por `SchemaProvider<T>`. As operações de navegação
-para containers e objetos refletidos ainda usam o DOM JSON.
+detectada separadamente por `SchemaProvider<T>`.
+
+`std::optional<T>` usa `try_read_null()` para consumir null quando
+presente e `write_null()` para produzi-lo. `std::vector<T>` e
+`std::array<T, N>` leem sequencialmente com `begin_array()` e
+`next_element()`. O reader pode informar o tamanho no início ou
+devolver `std::nullopt` no caso de um stream sem contagem prévia.
+Cada chamada a `next_element()` obtém um reader filho, com o caminho
+da posição correspondente no backend JSON. O vetor usa o tamanho
+informado para reservar memória. O array exige exatamente `N` itens
+e publica `minItems` e `maxItems`.
+
+O writer abre a sequência com a contagem de elementos, obtém cada
+writer filho com `append_element()` e conclui com `end_array()`.
+O filho é usado antes de avançar a sequência. Codecs legados que
+recebem e devolvem `mcp::Json` também funcionam como elementos de
+containers no backend JSON. Objetos refletidos e `presence<T>`
+continuam usando sua implementação JSON existente.
 
 ## Política de conversão
 
