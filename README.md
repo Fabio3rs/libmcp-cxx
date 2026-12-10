@@ -2,23 +2,23 @@
 
 **A static-first, type-safe Model Context Protocol SDK for modern C++.**
 
-O SDK oferece servidor e cliente MCP em C++23. Contratos C++ geram schemas e
-codecs a partir dos mesmos descritores. O cliente pode usar contratos
-compartilhados ou descobrir tools remotas e chamá-las dinamicamente. Os
-transportes incluem stdio e Streamable HTTP, com o módulo `mcp` opcional.
+This experimental SDK is currently maintained for personal use. It has never
+been tested in production. The API and ABI are still evolving. Development
+used assistance from large language model (LLM) agents. The project is
+licensed under the [MIT License](LICENSE).
 
-A API e a ABI ainda estão em desenvolvimento. O [design](docs/DESIGN.md)
-descreve o subconjunto de protocolo implementado, e o
-[relatório de validação](docs/VALIDATION.md) registra as configurações
-executadas. O [guia de distribuição](docs/PACKAGING.md) cobre CMake, pkg-config,
-Conan e a verificação dos arquivos CPack.
+The C++23 SDK provides an MCP server and client. C++ descriptors define tool
+schemas, codecs, and validation. Clients can share typed contracts with the
+server or discover and call remote tools dynamically. The SDK supports stdio
+and Streamable HTTP, with an optional C++ module.
 
-## Começar em poucos comandos
+## Quick start
 
-Requisitos: compilador com biblioteca padrão C++23 e `std::move_only_function`,
-CMake 3.24+ e ferramenta de build. Python 3 é usado apenas nas verificações
-de desenvolvimento. GCC e Clang foram usados na validação. O CMake reutiliza dependências disponíveis localmente.
-Quando precisa baixar os headers, verifica seus hashes SHA-256.
+Build with a compiler and standard library that support C++23 and
+`std::move_only_function`, CMake 3.24 or later, and a build tool. Python
+is used only for development tests, including interoperability with the
+official MCP Python SDK. CMake reuses dependencies found locally and
+checks SHA-256 hashes when downloading pinned headers.
 
 ```sh
 cmake -S . -B build/local -DCMAKE_BUILD_TYPE=Release -DMCP_ENABLE_HTTP=ON
@@ -26,7 +26,7 @@ cmake --build build/local --parallel 2
 ctest --test-dir build/local --output-on-failure
 ```
 
-Com Ninja instalado também há presets `stdio`, `http` e `shared`:
+With Ninja, you can also use the `stdio`, `http`, or `shared` preset.
 
 ```sh
 cmake --preset http
@@ -34,38 +34,25 @@ cmake --build --preset http --parallel 2
 ctest --preset http
 ```
 
-O gerador de múltiplas configurações do Visual Studio exige `--config Release`
-no build e `-C Release` no CTest; os binários ficam em `Release/`.
-O suporte de Windows/macOS está preparado no build, mas não foi executado nesta
-entrega. A validação disponível é Linux x86_64.
+The validated environment is Linux x86-64 with GCC or Clang. The GitHub
+Actions workflow also defines Windows and macOS jobs. See the
+[validation report](docs/VALIDATION.md) for the configurations actually run.
+For multi-configuration generators, select Release with `--config Release`
+when building and `-C Release` when running CTest.
 
-Para repetir também a instalação, relocação e consumo externo:
+To verify installation, relocation, and consumption by another project:
 
 ```sh
 python3 scripts/verify.py --http
 python3 scripts/verify.py --http --shared
 ```
 
-Se o módulo Python `jsonschema` estiver disponível, esse script verifica os
-schemas e respostas com um validador independente Draft 2020-12. A ausência desse
-módulo não impede compilar ou executar o SDK; o script informa o teste opcional
-ignorado. Não há instalação automática de pacotes nesse script.
+When Python's `jsonschema` module is available, the verifier also checks
+schemas and wire responses with an independent Draft 2020-12 validator.
 
-## O que comparar nos protótipos
+## Define a tool
 
-| Protótipo | Arquivo principal | O que demonstra |
-| --- | --- | --- |
-| Argumentos nomeados | `examples/tools.hpp`, tool `sum` | Tipos explícitos no descritor, callback C++ comum, schema e conversão automáticos |
-| Entrada e saída por structs | `examples/tools.hpp`, tool `search` | Membros registrados por ponteiros, defaults, optional e saída estruturada |
-| Tipo semântico customizado | `examples/tools.hpp`, `Percent` | Um codec fornece schema, leitura e escrita com faixa de 0 a 100 |
-| Acesso direto ao JSON | `examples/tools.hpp`, tool `echo` | A aplicação controla o schema e a validação manualmente |
-| Callback com ownership | `examples/tools.hpp`, `count_calls` | Captura de `unique_ptr` com `std::move_only_function` |
-| Transporte stdio | `examples/typed_stdio.cpp` | Executável filho com JSON-RPC delimitado por linhas |
-| HTTP embarcado | `examples/http_server.cpp` | Montagem de `/mcp` em um `httplib::Server` do consumidor |
-| Instalação/consumo | `examples/consumer/` | `find_package` e alvos exportados |
-| C++ como script | `examples/cxx_execute_server.cpp` | Consumidor independente usando o pacote `mcp-stdio` |
-
-### 1. Tool com argumentos nomeados
+### Named arguments
 
 ```cpp
 #include <mcp/stdio.hpp>
@@ -73,7 +60,7 @@ ignorado. Não há instalação automática de pacotes nesse script.
 
 int main() {
     mcp::Server server{"example", "0.1.0"};
-    server.tool("sum", "Soma dois inteiros de 32 bits",
+    server.tool("sum", "Add two 32-bit integers",
         mcp::args("a", "b"),
         [](std::int32_t a, std::int32_t b) {
             return static_cast<std::int64_t>(a) + b;
@@ -82,12 +69,10 @@ int main() {
 }
 ```
 
-Os nomes são explícitos. `server.tool` infere os tipos da assinatura do
-callback. Use `add_tool` com `mcp::arguments(mcp::arg<T>(...))` para
-lambdas genéricas, overloads ambíguos ou argumentos com metadados adicionais.
-O registro monta e guarda os schemas. A chamada converte todos os argumentos
-antes de executar o callback. A soma usa resultado de 64 bits para evitar
-overflow na operação do exemplo. O retorno escalar aparece como objeto:
+`server.tool` infers argument types from the callback signature. Use
+`add_tool` with `mcp::arguments(mcp::arg<T>(...))` for generic lambdas,
+ambiguous overloads, or argument metadata. The server converts arguments
+before invoking the callback. Scalar results are wrapped in an object.
 
 ```json
 {
@@ -97,7 +82,7 @@ overflow na operação do exemplo. O retorno escalar aparece como objeto:
 }
 ```
 
-### 2. Tool por struct
+### Reflected structs
 
 ```cpp
 struct SearchArgs {
@@ -115,44 +100,35 @@ template<> struct mcp::reflect<SearchArgs> {
     };
 };
 
-// Uma função SearchResult search(const SearchArgs&) pode ser registrada assim:
-server.add_tool<SearchArgs>("search", "Busca no catálogo", search);
+// Register a function with signature SearchResult search(const SearchArgs&):
+server.add_tool<SearchArgs>("search", "Search the catalog", search);
 ```
 
-O exemplo completo define também os campos públicos de `SearchResult`. O membro
-`internal_note` fica fora dos metadados e não aparece no schema nem no JSON.
-Não é necessário um codec para membros que não são expostos.
+The full example also describes the public fields of `SearchResult`.
+Members omitted from the descriptors stay out of the schema and wire format.
+C++23 infers the member and return types from the declarations. Field and
+argument names are supplied explicitly.
 
-Os nomes continuam explícitos. C++23 permite inferir os tipos dos membros e do
-retorno, mas este protótipo não descobre automaticamente o nome de todo membro de
-uma struct ou o nome original dos parâmetros de uma lambda.
+### Presence and defaults
 
-### Optional, ausência e default
-
-| Declaração | Ausente no JSON | `null` no JSON |
+| Declaration | Missing in JSON | JSON `null` |
 | --- | --- | --- |
-| `field<int>(...)` via membro ou `arg<int>` | Erro | Erro |
-| Tipo `optional<int>` | Erro | `nullopt` |
-| Tipo `optional<int>` + `.omittable()` | `nullopt` | `nullopt` |
-| Tipo `int` + `.default_value(10)` | `10` | Erro |
-| Tipo `optional<int>` + default `10` | `10` | `nullopt` |
-| Tipo `mcp::presence<int>` | `is_missing()` | `is_null()` |
-| Tipo `mcp::presence<int>` + `.require_presence()` | Erro | `is_null()` |
+| `int` | Error | Error |
+| `std::optional<int>` | Error | `std::nullopt` |
+| `std::optional<int>` with `.omittable()` | `std::nullopt` | `std::nullopt` |
+| `int` with `.default_value(10)` | `10` | Error |
+| `std::optional<int>` with a default of `10` | `10` | `std::nullopt` |
+| `mcp::presence<int>` | `is_missing()` | `is_null()` |
+| `mcp::presence<int>` with `.require_presence()` | Error | `is_null()` |
 
-Na primeira coluna, o descritor de membro tem a forma real
-`field<&Tipo::membro>("nome")`; seu tipo é inferido do ponteiro.
-Um default do inicializador da struct só é aplicado como política de entrada se
-for declarado no descritor. O atributo JSON Schema `default` sozinho não executa
-nenhuma transformação em validadores externos.
+Use `mcp::presence<T>` to distinguish a missing field, an explicit null,
+and a concrete value. Input defaults come from the descriptor and apply
+when the field is absent.
 
-Em um descritor de `std::optional<T>` com `.omittable()`, ausência e null
-explícito se tornam o mesmo `nullopt`. Use `mcp::presence<T>` quando a
-aplicação precisar distinguir os dois estados. Um valor concreto pode ser
-consultado com `has_value()` e acessado com `value()`.
+### Custom codecs
 
-### 3. Tipos customizados
-
-`mcp::codec<Percent>` possui três funções:
+The [`Percent` example](examples/tools.hpp) keeps its schema and range
+checks together in a codec.
 
 ```cpp
 static mcp::Json schema();
@@ -160,25 +136,21 @@ static Percent decode(const mcp::Json&, const std::string& path);
 static mcp::Json encode(const Percent&);
 ```
 
-O exemplo valida faixa tanto na entrada quanto na saída. Esse é o ponto de
-extensão para identificadores, datas, enums ou caminhos validados pela aplicação.
-O autor de um codec deve manter as três funções coerentes. Não existe um
-validador universal de JSON Schema arbitrário embutido nesta versão.
+For format-independent codecs, see the [Reader/Writer contracts](docs/DESIGN.md).
 
-## Rodar os exemplos
+## Run the examples
 
-| Exemplo | O que exercita |
+| Example | What it shows |
 | --- | --- |
-| [Servidor stdio mínimo](examples/minimal_stdio.cpp) | Função livre, argumentos inferidos e erro de domínio com `ToolError`. |
-| [Servidor stdio tipado](examples/typed_stdio.cpp) | Structs refletidas, codec customizado e tool com estado, definidos em [tools.hpp](examples/tools.hpp). |
-| [Servidor HTTP](examples/http_server.cpp) | MCP montado em `/mcp` no mesmo host que atende `/health`. |
-| [Cliente stdio](examples/stdio_client.cpp) | Chamada tipada e binding. Use `--dynamic` para descoberta e chamada sem contrato C++ local. |
-| [Cliente HTTP](examples/http_client.cpp) | Chamada tipada por Streamable HTTP e encerramento da sessão. |
-| [Consumidor CMake de módulo](examples/consumer/module.cpp) | `import mcp;` a partir do pacote instalado. |
-| [Servidor via cxx_execute](examples/cxx_execute_module_server.cpp) | Script C++23 executável com `import mcp;` e descoberta via pkg-config. |
+| [Minimal stdio server](examples/minimal_stdio.cpp) | Free functions, inferred arguments, and `ToolError`. |
+| [Typed stdio server](examples/typed_stdio.cpp) | Reflected structs, a custom codec, and a stateful tool. |
+| [HTTP server](examples/http_server.cpp) | MCP at `/mcp` alongside a `/health` route. |
+| [Stdio client](examples/stdio_client.cpp) | Typed calls, binding, and dynamic discovery with `--dynamic`. |
+| [HTTP client](examples/http_client.cpp) | Typed Streamable HTTP calls and session shutdown. |
+| [CMake module consumer](examples/consumer/module.cpp) | `import mcp;` from an installed package. |
+| [cxx_execute server](examples/cxx_execute_module_server.cpp) | An executable C++23 script using modules and pkg-config discovery. |
 
-`mcp_schema_demo` imprime as cinco definições de tools, incluindo inputSchema e
-outputSchema gerados. Esse executável é um utilitário de inspeção.
+`mcp_schema_demo` prints the five tool definitions and their schemas.
 
 ```sh
 ./build/local/mcp_schema_demo
@@ -187,8 +159,8 @@ outputSchema gerados. Esse executável é um utilitário de inspeção.
 ./build/local/mcp_http_server 8080
 ```
 
-O executável stdio espera um cliente MCP. Um fluxo manual mínimo pode ser salvo
-em um arquivo e redirecionado para stdin, com **uma mensagem por linha**:
+The stdio server expects one JSON-RPC message per line. This sequence
+initializes a session and calls the `sum` tool.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}
@@ -196,29 +168,24 @@ em um arquivo e redirecionado para stdin, com **uma mensagem por linha**:
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sum","arguments":{"a":20,"b":22}}}
 ```
 
-O exemplo HTTP escuta em `127.0.0.1`. Com argumento `0` ele escolhe uma porta
-livre e informa `MCP_HTTP_PORT=...` em stderr. O caminho é `/mcp`. Para testar
-o cliente C++ contra esse servidor, rode `./build/local/mcp_http_client_demo 8080`
-em outro terminal. O teste
-`tests/http_smoke.py` é também um cliente HTTP pequeno e executável que mostra o
-handshake, os cabeçalhos e o uso de sessões.
-
-Para montagem em um servidor já existente:
+The HTTP example listens on `127.0.0.1`. Pass `0` to select a free
+port, printed as `MCP_HTTP_PORT=...` on stderr. Run
+`./build/local/mcp_http_client_demo 8080` in another terminal to call
+the server on port 8080. To mount MCP in an existing HTTP server:
 
 ```cpp
 auto core = std::make_shared<mcp::Server>("embedded", "0.1.0");
-demo::register_tools(*core); // função dos exemplos; substitua pelos seus registros
+demo::register_tools(*core); // example tools
 httplib::Server http;
 mcp::HttpTransport transport{core};
 transport.mount(http, "/mcp");
 http.listen("127.0.0.1", 8080);
 ```
 
-Os handlers mantêm o core e o estado do transporte vivos por `shared_ptr`.
-É possível acrescentar outras rotas do host. O adaptador não inicia a thread de
-escuta nem altera opções globais de I/O do processo.
+The handlers share ownership of the MCP server and transport state.
+The host controls the listener and can register additional routes.
 
-## Consumo como biblioteca
+## Use as a library
 
 ```sh
 cmake --install build/local --prefix "$PWD/install"
@@ -229,44 +196,33 @@ cmake --build build/consumer
 
 ```cmake
 find_package(mcp_cpp 0.1 CONFIG REQUIRED COMPONENTS stdio)
-target_link_libraries(meu_servidor PRIVATE mcp::stdio)
+target_link_libraries(my_server PRIVATE mcp::stdio)
 ```
 
-Alvos: `mcp::core`, `mcp::stdio`, `mcp::http`. Para `import mcp;`, use `mcp::module` com `MCP_ENABLE_MODULES=ON`. Os dois transportes usam o mesmo
-core; o alvo HTTP só existe quando `MCP_ENABLE_HTTP=ON`. O pacote instalado
-carrega as dependências dos componentes pedidos.
+The installed package provides `mcp::core` and `mcp::stdio`.
+Enable `MCP_ENABLE_HTTP` for `mcp::http`, or `MCP_ENABLE_MODULES` for
+`mcp::module` and `import mcp;`. The pkg-config names are `mcp-core`,
+`mcp-stdio`, and `mcp-http`. See the [packaging guide](docs/PACKAGING.md)
+for CMake subprojects, Conan, CPack, and cxx_execute.
 
-Pacotes pkg-config: `mcp-core`, `mcp-stdio`, `mcp-http`. A localização real de
-`lib/pkgconfig` pode variar conforme `GNUInstallDirs`. Consulte
-`docs/PACKAGING.md` para CMake como subdiretório/submódulo, dependências já
-definidas pelo host, Conan 2, CPack e cxx_execute.
+## Current protocol scope
 
-## Limites deste protótipo
+- Implements `initialize`, `notifications/initialized`, `ping`,
+  `tools/list`, and `tools/call` for MCP revision **2025-11-25**.
+- Streamable HTTP supports JSON responses, expiring sessions, and DELETE.
+  The client accepts finite SSE streams from POST. Long-lived GET streams
+  and resumption are outside the current transport scope.
+- Callbacks run synchronously. A host can pass in a `std::stop_token`.
+  Transport-driven cancellation, tasks, sampling, elicitation, resources,
+  and prompts are outside the current implementation.
+- Tool registration freezes when the server starts dispatching. Callbacks
+  are serialized per tool by default. `ToolExecution::Concurrent` is an
+  opt-in for thread-safe callbacks.
+- The module and cxx_execute examples have been verified with Clang.
+  See the [validation report](docs/VALIDATION.md) for toolchain details.
+- The SDK pins nlohmann/json 3.12.0 and cpp-httplib 0.20.1. Consumers
+  exchanging these types across the SDK boundary need compatible versions
+  and feature macros.
 
-- Implementa `initialize`, `notifications/initialized`, `ping`, `tools/list`
-  e `tools/call` para a revisão **2025-11-25**.
-- O servidor HTTP retorna JSON e usa sessões com expiração e DELETE. O cliente
-  também recebe SSE finito no POST. Streams permanentes por GET e retomada
-  ainda estão fora do escopo do transporte síncrono.
-- O host pode fornecer `std::stop_token` aos callbacks. Os transportes atuais
-  processam chamadas sincronamente e não conectam notificações de cancelamento
-  a esse token. Tasks, sampling, elicitation, resources e prompts ficam fora
-  das operações implementadas.
-- O registro é congelado ao começar a atender. A política padrão serializa os
-  callbacks de cada tool. `ToolExecution::Concurrent` permite sobreposição
-  quando o callback for thread-safe.
-- Schemas recursivos usam `$defs` e `$ref`. A metadata pode ser escrita
-  manualmente ou gerada por uma ferramenta opcional. Um frontend de AST do
-  Clang ainda não faz parte do SDK.
-- `import mcp;` e o exemplo cxx_execute foram validados com Clang em C++23.
-  Consulte a [validação](docs/VALIDATION.md) para os resultados de GCC e as
-  versões do launcher testadas.
-- `nlohmann/json` **3.12.0** e `cpp-httplib` **0.20.1** estão fixados neste
-  experimento. Ambos atravessam a API pública; host e biblioteca precisam usar
-  versões e configurações de macros compatíveis. O build verifica as versões.
-- A receita Conan é local; nenhum pacote/repositório foi publicado. A licença do
-  projeto definitivo e o nome final ainda precisam ser definidos. As licenças
-  MIT acompanham os headers baixados nas instalações do SDK.
-
-Mais detalhes: `docs/DESIGN.md`, `docs/PACKAGING.md`, `docs/VALIDATION.md`,
-`docs/SOURCES.md`.
+See the [design](docs/DESIGN.md), [performance results](docs/PERFORMANCE.md),
+and [third-party notices](NOTICE.md) for more detail.

@@ -1,22 +1,18 @@
-# Notas da entrega
+# Project notice
 
-Este arquivo contém protótipos de API, implementação e distribuição preparados
-para Fabio RS avaliar um projeto autônomo de MCP server em C++.
+libmcp-cxx is an experimental C++ MCP SDK maintained for personal use.
+It has never been tested in production. The software was developed with
+assistance from large language model (LLM) agents.
 
-Nome, versão 0.1.0 e namespace são provisórios. A licença pública do projeto
-definitivo não foi escolhida nesta entrega. Os projetos de terceiros mantêm
-seus avisos e licenças originais:
+The project is licensed under the [MIT License](LICENSE). Third-party
+dependencies retain their original notices and licenses:
 
 - JSON for Modern C++, Niels Lohmann (`LICENSE.MIT`).
 - cpp-httplib, Yuji Hirose (`LICENSE`).
 
-Quando o CMake baixa os headers para uma instalação do SDK, também baixa e
-verifica as licenças correspondentes. A receita Conan usa os pacotes
-das dependências fornecidos pelo Conan.
+When CMake downloads headers for an SDK installation, it also downloads and
+verifies the corresponding licenses. The Conan recipe uses the dependency
+packages resolved by Conan.
 
-As técnicas discutidas a partir de GambiarraORM, etl2md-mcp, cpprequests,
-cxx_execute e initcpp estão descritas em `docs/DESIGN.md` e `docs/SOURCES.md`.
-Os fontes desta entrega não exigem esses repositórios no runtime.
-
-Para publicar um projeto definitivo, substitua este status provisório pela
-política de licença escolhida e preserve os avisos das dependências utilizadas.
+The [design](docs/DESIGN.md) and [source notes](docs/SOURCES.md) describe the
+ideas drawn from GambiarraORM, etl2md-mcp, cpprequests, cxx_execute, and initcpp.

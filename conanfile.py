@@ -6,11 +6,12 @@ import os
 
 
 class McpCppConan(ConanFile):
-    """Local prototype recipe; choose the final name/license before publishing."""
+    """Local recipe for the experimental MCP SDK."""
 
     name = "mcp-cpp"
     version = "0.1.0"
     package_type = "library"
+    license = "MIT"
     description = "C++23 typed tools and MCP server prototypes"
     settings = "os", "arch", "compiler", "build_type"
     options = {"shared": [True, False], "fPIC": [True, False], "with_http": [True, False]}

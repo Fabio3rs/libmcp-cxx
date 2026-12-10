@@ -62,6 +62,7 @@ if(MCP_ENABLE_HTTP AND MCP_HTTPLIB_VENDOR_LICENSE)
 endif()
 install(FILES README.md NOTICE.md
   DESTINATION "${CMAKE_INSTALL_DOCDIR}" OPTIONAL)
+install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/mcp_cpp")
 
 configure_package_config_file(
   "${PROJECT_SOURCE_DIR}/cmake/mcp_cppConfig.cmake.in"

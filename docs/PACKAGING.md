@@ -233,10 +233,9 @@ Os resultados adicionais de build e protocolo estão em `VALIDATION.md`.
 
 ## Publicação futura
 
-Nome definitivo, licença do código próprio, política de versões e repositório de
-publicação ainda precisam ser definidos para o projeto autônomo. As licenças
-MIT das dependências incluídas foram preservadas. O protótipo não escolhe a
-licença do novo projeto em seu nome.
+O SDK experimental é distribuído sob a [licença MIT](../LICENSE). A
+instalação CMake inclui a licença do SDK em `share/licenses/mcp_cpp`.
+As dependências mantêm suas licenças e seus avisos próprios.
 
 Receitas vcpkg, pacotes DEB/RPM, interfaces de módulos C++20, manifests para
 cxx_execute e publicação automatizada em registries ficam fora deste arquivo.
