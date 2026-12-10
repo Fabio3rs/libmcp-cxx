@@ -28,20 +28,69 @@ bool valid_tool_name(std::string_view name) {
 }
 }
 
+struct ToolResult::State {
+    State(std::vector<Content> items, bool error, std::optional<Json> object)
+        : content(std::move(items)), is_error(error), structured(std::move(object)) {}
+
+    const std::vector<Content> content;
+    const bool is_error;
+    const std::optional<Json> structured;
+    std::once_flag wire_once;
+    Json wire;
+};
+
+ToolResult::ToolResult(std::vector<Content> content, bool is_error, std::optional<Json> structured)
+    : state_(std::make_shared<State>(std::move(content), is_error, std::move(structured))) {}
+
 ToolResult ToolResult::structured(Json object) {
     if (!object.is_object()) throw std::invalid_argument("structuredContent must be an object");
     auto text = object.dump();
-    return ToolResult(Json{{"content", Json::array({{{"type", "text"}, {"text", std::move(text)}}})},
-                           {"structuredContent", std::move(object)}, {"isError", false}});
+    return ToolResult({TextContent{std::move(text)}}, false, std::move(object));
 }
+
 ToolResult ToolResult::text(std::string text) {
-    return ToolResult(Json{{"content", Json::array({{{"type", "text"}, {"text", std::move(text)}}})},
-                           {"isError", false}});
+    return from_content({TextContent{std::move(text)}});
 }
+
 ToolResult ToolResult::error(std::string text) {
-    return ToolResult(Json{{"content", Json::array({{{"type", "text"}, {"text", std::move(text)}}})},
-                           {"isError", true}});
+    return from_content({TextContent{std::move(text)}}, true);
 }
+
+ToolResult ToolResult::from_content(std::vector<Content> content, bool is_error) {
+    return ToolResult(std::move(content), is_error, std::nullopt);
+}
+
+const std::vector<Content>& ToolResult::content() const noexcept {
+    static const std::vector<Content> empty;
+    return state_ ? state_->content : empty;
+}
+
+bool ToolResult::is_error() const noexcept {
+    return state_ && state_->is_error;
+}
+
+bool ToolResult::has_structured_content() const noexcept {
+    return state_ && state_->structured.has_value();
+}
+
+Json ToolResult::to_wire() const {
+    if (!state_) return nullptr;
+    auto items = Json::array();
+    for (const auto& item : content()) {
+        items.push_back(std::visit([](const auto& value) { return protocol::write_content(value); }, item));
+    }
+    Json result{{"content", std::move(items)}, {"isError", is_error()}};
+    if (has_structured_content()) result["structuredContent"] = *state_->structured;
+    return result;
+}
+
+const Json& ToolResult::json() const {
+    static const Json empty;
+    if (!state_) return empty;
+    std::call_once(state_->wire_once, [this] { state_->wire = to_wire(); });
+    return state_->wire;
+}
+
 Json rpc_error(Json id, int code, std::string message) {
     return {{"jsonrpc", "2.0"}, {"id", std::move(id)},
             {"error", {{"code", code}, {"message", std::move(message)}}}};
@@ -199,18 +248,18 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request) cons
             // Callbacks must not recursively invoke that same registered tool.
             std::lock_guard lock(entry->mutex);
             auto result = entry->handler(invocation->arguments);
-            if (entry->descriptor.output_schema && !result.json().value("isError", false) &&
-                !result.json().contains("structuredContent"))
+            if (entry->descriptor.output_schema && !result.is_error() &&
+                !result.has_structured_content())
                 throw std::runtime_error("Missing structured result");
-            return success(id, result.json());
+            return success(id, result.to_wire());
         } catch (const ValidationError& e) {
-            return success(id, ToolResult::error(e.what()).json());
+            return success(id, ToolResult::error(e.what()).to_wire());
         } catch (const ToolError& e) {
-            return success(id, ToolResult::error(e.what()).json());
+            return success(id, ToolResult::error(e.what()).to_wire());
         } catch (const std::exception&) {
-            return success(id, ToolResult::error("Tool execution failed").json());
+            return success(id, ToolResult::error("Tool execution failed").to_wire());
         } catch (...) {
-            return success(id, ToolResult::error("Tool execution failed").json());
+            return success(id, ToolResult::error("Tool execution failed").to_wire());
         }
     }
     return fail(-32601, "Method not found: " + std::string(method_name));

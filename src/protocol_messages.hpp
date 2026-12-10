@@ -157,6 +157,18 @@ inline Json write_result(const ListToolsResult& result) {
     return {{"tools", std::move(tools)}};
 }
 
+inline Json write_content(const TextContent& content) {
+    return {{"type", "text"}, {"text", content.text}};
+}
+
+inline Json write_content(const ImageContent& content) {
+    return {{"type", "image"}, {"data", content.data}, {"mimeType", content.mime_type}};
+}
+
+inline Json write_content(const AudioContent& content) {
+    return {{"type", "audio"}, {"data", content.data}, {"mimeType", content.mime_type}};
+}
+
 struct CallToolRequest { std::string_view name; const Json& arguments; };
 
 inline std::optional<CallToolRequest> read_call_tool(const Json& params) {

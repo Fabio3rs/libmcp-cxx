@@ -72,6 +72,32 @@ static_assert(!AcceptsNamedTool<Overloaded, 1>);
 static_assert(!AcceptsNamedTool<decltype([](auto) {}), 1>);
 static_assert(!AcceptsNamedTool<decltype([](int&) {}), 1>);
 
+void test_typed_result_content() {
+    const auto output = mcp::ToolResult::from_content({
+        mcp::TextContent{"description"},
+        mcp::ImageContent{"AQID", "image/png"},
+        mcp::AudioContent{"BAUG", "audio/wav"},
+    });
+    check(std::get<mcp::TextContent>(output.content().front()).text == "description",
+          "typed content access");
+    check(!output.is_error() && !output.has_structured_content(), "mixed result flags");
+    const auto copy = output;
+    const auto& wire = copy.json();
+    check(&wire == &output.json(), "copies share a stable JSON projection");
+    check(wire["content"] == mcp::Json::array({
+        {{"type", "text"}, {"text", "description"}},
+        {{"type", "image"}, {"data", "AQID"}, {"mimeType", "image/png"}},
+        {{"type", "audio"}, {"data", "BAUG"}, {"mimeType", "audio/wav"}},
+    }), "typed content wire shape");
+
+    mcp::Server server{"content", "1"};
+    server.tool("mixed", mcp::args(), [output] { return output; });
+    mcp::Session session;
+    ready(server, session);
+    const auto result = server.dispatch(session, request("tools/call", {{"name", "mixed"}}));
+    check((*result)["result"] == wire, "dispatch serializes typed content");
+}
+
 void test_inferred_tools() {
     Counter borrowed;
     mcp::Server server{"inferred", "1"};
@@ -273,6 +299,7 @@ void test_standalone_tool() {
 
 int main() {
     try {
+        test_typed_result_content();
         test_inferred_tools();
         test_tool_groups();
         test_standalone_tool();

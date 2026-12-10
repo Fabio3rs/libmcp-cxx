@@ -21,7 +21,12 @@ dispatch. A negociação continua anunciando a revisão 2025-11-25. O registro
 mantém descritores e anotações de tools em C++. A listagem serializa esses
 descritores na fronteira e preserva os schemas JSON, inclusive extensões de
 schemas fornecidos por consumidores. O servidor anuncia a lista completa e
-rejeita cursores, pois não emite tokens de paginação.
+rejeita cursores, pois não emite tokens de paginação. O resultado de uma
+tool carrega itens de texto, imagem e áudio como tipos C++. O servidor serializa
+o resultado no despacho. A API de compatibilidade `ToolResult::json()` mantém
+o retorno por referência e materializa a projeção sob demanda, o que permite
+falhas de alocação na primeira chamada. `structuredContent` segue aceitando
+objetos JSON para os payloads das tools.
 
 ## Relação com os projetos existentes
 

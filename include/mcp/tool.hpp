@@ -6,12 +6,14 @@
 #include <mcp/expected_traits.hpp>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace mcp {
@@ -32,15 +34,31 @@ struct tool_error_traits<ToolError> {
     static std::string message(const ToolError& error) { return error.what(); }
 };
 
+struct TextContent { std::string text; };
+struct ImageContent { std::string data; std::string mime_type; };
+struct AudioContent { std::string data; std::string mime_type; };
+
+using Content = std::variant<TextContent, ImageContent, AudioContent>;
+
 class MCP_CORE_API ToolResult {
 public:
     static ToolResult structured(Json object);
     static ToolResult text(std::string text);
     static ToolResult error(std::string text);
-    const Json& json() const noexcept { return value_; }
+    static ToolResult from_content(std::vector<Content> content, bool is_error = false);
+
+    [[nodiscard]] const std::vector<Content>& content() const noexcept;
+    [[nodiscard]] bool is_error() const noexcept;
+    [[nodiscard]] bool has_structured_content() const noexcept;
+    [[nodiscard]] const Json& json() const;
+
 private:
-    explicit ToolResult(Json value) : value_(std::move(value)) {}
-    Json value_;
+    friend class Server;
+    struct State;
+
+    ToolResult(std::vector<Content> content, bool is_error, std::optional<Json> structured);
+    [[nodiscard]] Json to_wire() const;
+    std::shared_ptr<State> state_;
 };
 
 struct ToolAnnotations {
