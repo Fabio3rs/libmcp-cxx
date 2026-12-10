@@ -19,7 +19,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -48,6 +47,76 @@ std::vector<Content> single_text_content(std::string text) {
     content.emplace_back(TextContent{std::move(text)});
     return content;
 }
+
+class MessageDomBuilder {
+public:
+    explicit MessageDomBuilder(std::size_t max_depth) : max_depth_(max_depth) {}
+
+    bool null() { return scalar(nullptr); }
+    bool boolean(bool value) { return scalar(value); }
+    bool number_integer(Json::number_integer_t value) { return scalar(value); }
+    bool number_unsigned(Json::number_unsigned_t value) { return scalar(value); }
+    bool number_float(Json::number_float_t value, const Json::string_t&) { return scalar(value); }
+    bool string(Json::string_t& value) { return scalar(std::move(value)); }
+    bool binary(Json::binary_t& value) { return scalar(std::move(value)); }
+
+    bool start_object(std::size_t) { return start(Json::object()); }
+    bool start_array(std::size_t) { return start(Json::array()); }
+    bool end_object() { return end(); }
+    bool end_array() { return end(); }
+
+    bool key(Json::string_t& name) {
+        check_depth();
+        auto& frame = frames_.back();
+        auto [entry, inserted] = frame.container->emplace(std::move(name), nullptr);
+        if (!inserted) throw ParseError("Duplicate JSON object key");
+        frame.member = &entry.value();
+        return true;
+    }
+
+    bool parse_error(std::size_t, const std::string&, const Json::exception&) const { return false; }
+
+    Json finish() && { return std::move(result_); }
+
+private:
+    struct Frame {
+        Json* container;
+        Json* member = nullptr;
+    };
+
+    void check_depth() const {
+        if (frames_.size() > max_depth_) throw ParseError("Maximum JSON nesting depth exceeded");
+    }
+
+    Json& append(Json value) {
+        check_depth();
+        if (frames_.empty()) return result_ = std::move(value);
+        auto& frame = frames_.back();
+        if (frame.container->is_array()) return frame.container->emplace_back(std::move(value));
+        return *std::exchange(frame.member, nullptr) = std::move(value);
+    }
+
+    bool scalar(Json value) {
+        append(std::move(value));
+        return true;
+    }
+
+    bool start(Json value) {
+        auto& container = append(std::move(value));
+        // A parent receives no more elements until this container is closed.
+        frames_.push_back({&container});
+        return true;
+    }
+
+    bool end() {
+        frames_.pop_back();
+        return true;
+    }
+
+    Json result_;
+    std::vector<Frame> frames_;
+    std::size_t max_depth_;
+};
 }
 
 struct ToolResult::State {
@@ -134,21 +203,13 @@ Json rpc_error(Json id, int code, std::string message) {
 }
 
 Json parse_message(std::string_view bytes, std::size_t max_depth) {
-    std::vector<std::unordered_set<std::string>> objects;
-    auto callback = [&](int depth, Json::parse_event_t event, Json& parsed) {
-        if (depth < 0 || static_cast<std::size_t>(depth) > max_depth)
-            throw ParseError("Maximum JSON nesting depth exceeded");
-        if (event == Json::parse_event_t::object_start) objects.emplace_back();
-        else if (event == Json::parse_event_t::object_end) objects.pop_back();
-        else if (event == Json::parse_event_t::key && !objects.back().insert(parsed.get<std::string>()).second)
-            throw ParseError("Duplicate JSON object key");
-        return true;
-    };
     try {
-        return Json::parse(bytes.begin(), bytes.end(), callback);
+        MessageDomBuilder builder(max_depth);
+        if (Json::sax_parse(bytes.begin(), bytes.end(), &builder)) return std::move(builder).finish();
     } catch (const Json::exception&) {
         throw ParseError("Invalid JSON message");
     }
+    throw ParseError("Invalid JSON message");
 }
 
 struct Server::Impl {

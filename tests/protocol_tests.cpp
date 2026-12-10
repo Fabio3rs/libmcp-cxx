@@ -801,6 +801,18 @@ int main() {
             try { (void)mcp::parse_message(malformed); } catch (const mcp::ParseError&) { rejected = true; }
             check(rejected, "duplicate or depth violation accepted");
         }
+        const auto nested = R"([{"key":1},{"key":[true,null]}])";
+        check(mcp::parse_message(nested, 3) == mcp::Json::parse(nested),
+              "sibling objects can reuse keys and parse at the depth boundary");
+        check(mcp::parse_message("[]", 0).is_array(), "empty root array fits at depth zero");
+        for (const auto malformed : {R"({"key":1,"\u006bey":2})", R"([1] [2])", "1e999", "\"\xff\""}) {
+            bool rejected = false;
+            try { (void)mcp::parse_message(malformed); } catch (const mcp::ParseError&) { rejected = true; }
+            check(rejected, "invalid escape-equivalent key, suffix, number or UTF-8 accepted");
+        }
+        bool depth_rejected = false;
+        try { (void)mcp::parse_message(nested, 2); } catch (const mcp::ParseError&) { depth_rejected = true; }
+        check(depth_rejected, "nested scalar exceeds the depth boundary");
         std::istringstream input(std::string(200, 'x') + "\n{bad}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
         std::ostringstream output;
         check(mcp::run_stdio(server, input, output, {.max_message_bytes = 100}) == 0, "stdio return");

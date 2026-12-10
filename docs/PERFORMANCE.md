@@ -103,6 +103,32 @@ from 7,689 to 4,611 allocations per operation. Across the mixed benchmark,
 the median `perf stat` count dropped from 110.72 to 98.35 billion instructions.
 The fixtures have unescaped ASCII keys. These results quantify that case.
 
+## Building the JSON DOM from SAX events
+
+The parser now uses the nlohmann/json SAX interface to build the existing
+wire DOM. Insertion into the destination object detects duplicate keys,
+eliminating the second per-object key set used by the callback parser.
+UTF-8 and numbers still pass through the same library lexer. The fuzz
+target compares acceptance and serialized results against the previous
+callback parser. It passed 50,000 input runs with ASan and UBSan.
+
+Native Lab, GCC 14 Release, static libraries. Timings are the median
+p50 across three alternating before/after runs with ten samples per row.
+Allocation counts use the separate instrumented benchmark.
+
+| Workload | Parse p50 (µs) | Parse allocations | Round-trip p50 (µs) |
+| --- | ---: | ---: | ---: |
+| Trivial | 1.70 → 1.08 | 46 → 24 | 4.49 → 3.74 |
+| Small | 2.79 → 1.91 | 67 → 38 | 7.79 → 6.71 |
+| Medium | 25.51 → 19.31 | 478 → 294 | 74.33 → 66.20 |
+| Large | 448.64 → 325.63 | 6,726 → 4,142 | 1,130.83 → 991.40 |
+
+The DOM still holds fields until the dispatcher selects a tool. A direct
+typed reader would need an indexing or buffering strategy for arguments
+that arrive before the tool name, including when their keys appear in any
+order. The measured change keeps the same dispatch interface and arbitrary
+JSON extension payloads.
+
 ## Initial measurement
 
 Native Lab, AMD Ryzen 9 5900X (24 logical CPUs visible), x86-64 Linux
