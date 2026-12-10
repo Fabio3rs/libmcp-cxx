@@ -158,3 +158,14 @@ hospedado.
    módulos e pelo launcher conforme os exemplos forem migrados.
 6. Preparar contratos para descritores gerados e revisar o empacotamento e a
    documentação após a validação dos consumidores.
+
+### Matriz Python com sessões reutilizadas
+
+Em 2026-12-10, o Native Lab executou o perfil quick com Clang 18 e
+`import mcp;` (7/7 testes), o perfil normal com a semente 20251215
+em stdio e HTTP, e Clang 18 Debug com ASan e UBSan (6/6 testes).
+Foram verificados limites signed e unsigned, números JSON como 2.0,
+membros ausentes e desconhecidos, Unicode e chamadas concorrentes à
+tool com estado. A suíte mantém a sequência de inicialização e encerra
+as sessões de matriz e de propriedades separadamente. Os perfis de
+10.000 casos e TSan ainda não foram executados.

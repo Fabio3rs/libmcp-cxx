@@ -248,7 +248,22 @@ ctest --preset http -L python_sdk
 
 O CI também roda a verificação de instalação relocada via CMake e
 pkg-config, gera arquivos CPack e valida a receita Conan 2 com e sem HTTP.
-O preset `stdio` exercita somente stdio. Os testes negociam MCP 2025-11-25,
+O preset `stdio` exercita somente stdio. O CI roda uma configuração Clang
+Debug com ASan e UBSan. O perfil Hypothesis pode ser escolhido no disparo
+manual do workflow ou via `MCP_PYTHON_TEST_PROFILE` no ambiente do CTest.
+
+| Perfil | Casos gerados por propriedade e transporte | Reprodução |
+| --- | ---: | --- |
+| `quick` | 100 | Determinístico, sem banco de exemplos |
+| `normal` | 1.000 | Banco local do Hypothesis |
+| `extended` | 10.000 | Banco local do Hypothesis |
+| `release` | 10.000 | Banco local do Hypothesis |
+
+Casos explícitos de fronteira são executados além da contagem da tabela.
+Use `--seed` ao chamar `tests/python_sdk.py` diretamente para fixar a
+sequência sem consultar o banco. A falha inclui o contraexemplo reduzido
+e o blob de reprodução do Hypothesis. Os testes de matriz inicializam
+uma sessão própria. Os casos gerados compartilham uma segunda sessão. Os testes negociam MCP 2025-11-25,
 consultam os schemas publicados, validam presença e limites e usam Hypothesis
 para gerar chamadas com valores fora do contrato e strings Unicode.
 

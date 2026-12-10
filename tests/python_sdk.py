@@ -2,15 +2,32 @@
 """Exercise the same typed tool contracts through both official SDK transports."""
 import argparse
 import asyncio
+import os
+import sys
 from contextlib import asynccontextmanager
+from importlib.metadata import version
 
-from hypothesis import given, settings, strategies as st
+from anyio.from_thread import start_blocking_portal
+from hypothesis import example, given, seed, settings, strategies as st
+from jsonschema import Draft202012Validator
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
+SDK_VERSION = "2.3.0"
+PROFILES = {"quick": 100, "normal": 1_000, "extended": 10_000, "release": 10_000}
+
+
+def is_json_integer(value):
+    return type(value) is int or (type(value) is float and value.is_integer())
+
+
+async def drain_stderr(stream):
+    while chunk := await stream.read(4096):
+        sys.stderr.buffer.write(chunk)
+        sys.stderr.buffer.flush()
 
 
 @asynccontextmanager
@@ -19,8 +36,10 @@ async def http_streams(executable):
         executable, "0", stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
     )
+    stderr_task = None
     try:
-        line = await server.stderr.readline()
+        line = await asyncio.wait_for(server.stderr.readline(), 10)
+        stderr_task = asyncio.create_task(drain_stderr(server.stderr))
         prefix, _, port = line.partition(b"=")
         assert prefix == b"MCP_HTTP_PORT", line
         async with streamable_http_client(f"http://127.0.0.1:{int(port)}/mcp") as streams:
@@ -36,6 +55,8 @@ async def http_streams(executable):
             except TimeoutError:
                 server.kill()
                 await server.wait()
+        if stderr_task is not None:
+            await stderr_task
 
 
 async def call(session, name, arguments=None):
@@ -50,14 +71,27 @@ async def matrix(session):
     assert set(tools["sum"].input_schema["required"]) == {"a", "b"}
     assert tools["sum"].output_schema["properties"]["value"]["type"] == "integer"
 
+    for tool in tools.values():
+        Draft202012Validator.check_schema(tool.input_schema)
+        if tool.output_schema is not None:
+            Draft202012Validator.check_schema(tool.output_schema)
+    for arguments in ({"a": 1}, {"a": 1, "b": 2, "third": 3}):
+        result = await call(session, "sum", arguments)
+        assert result.is_error and result.structured_content is None
+
     for limit in ({}, {"limit": None}, {"limit": 1}, {"limit": 0}):
         result = await call(session, "search", {"query": "CMAKE", **limit})
         matches = [] if limit.get("limit") == 0 else ["CMake"]
         assert not result.is_error
         assert result.structured_content == {"matches": matches, "count": len(matches)}
-    for value in (0, 100, -1, 101, True):
+    for limit in (65535, 65535.0, 65536, -1, False, 1.5):
+        result = await call(session, "search", {"query": "CMake", "limit": limit})
+        valid = is_json_integer(limit) and 0 <= limit <= 65535
+        assert bool(result.is_error) == (not valid)
+        assert result.structured_content == ({"matches": ["CMake"], "count": 1} if valid else None)
+    for value in (0, 100, 0.0, 100.0, -1, 101, True, 1.25):
         result = await call(session, "validate_percent", {"value": value})
-        valid = type(value) is int and 0 <= value <= 100
+        valid = is_json_integer(value) and 0 <= value <= 100
         assert bool(result.is_error) == (not valid)
         assert result.structured_content == ({"value": value} if valid else None)
     for count in (1, 2):
@@ -65,42 +99,66 @@ async def matrix(session):
         assert not result.is_error
         assert result.structured_content == {"value": count}
 
+    concurrent = await asyncio.gather(*(call(session, "count_calls") for _ in range(8)))
+    assert all(not result.is_error for result in concurrent)
+    assert sorted(result.structured_content["value"] for result in concurrent) == list(range(3, 11))
 
-async def run(connection, exercise):
-    async with asyncio.timeout(20):
-        async with connection as streams:
-            async with ClientSession(*streams, read_timeout_seconds=5) as session:
+
+@asynccontextmanager
+async def open_session(connection):
+    async with connection as streams:
+        async with ClientSession(*streams, read_timeout_seconds=5) as session:
+            async with asyncio.timeout(15):
                 initialized = await session.initialize()
                 assert initialized.protocol_version == "2025-11-25"
                 assert initialized.capabilities.tools is not None
                 await session.send_ping()
-                await exercise(session)
+            yield session
+
+
+async def run_matrix(connection):
+    async with open_session(connection) as session:
+        await matrix(session)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("transport", choices=("stdio", "http"))
     parser.add_argument("executable")
+    parser.add_argument("--profile", choices=PROFILES,
+                        default=os.environ.get("MCP_PYTHON_TEST_PROFILE", "quick"))
+    parser.add_argument("--seed", type=int)
     args = parser.parse_args()
+    assert version("mcp") == SDK_VERSION, f"Expected official MCP SDK {SDK_VERSION}"
 
     def connect():
         if args.transport == "stdio":
             return stdio_client(StdioServerParameters(command=args.executable))
         return http_streams(args.executable)
 
-    asyncio.run(run(connect(), matrix))
+    asyncio.run(run_matrix(connect()))
 
     operands = st.one_of(
         st.integers(INT32_MIN, INT32_MAX),
         st.integers(INT32_MIN - 1024, INT32_MIN - 1),
         st.integers(INT32_MAX + 1, INT32_MAX + 1024),
+        st.integers(INT32_MIN, INT32_MAX).map(float),
         st.booleans(),
         st.none(),
         st.floats(allow_nan=False, allow_infinity=False),
         st.text(max_size=12),
     )
 
-    @settings(max_examples=30, deadline=None, derandomize=True)
+    deterministic = args.profile == "quick" and args.seed is None
+    database = {"database": None} if deterministic or args.seed is not None else {}
+
+    @settings(max_examples=PROFILES[args.profile], deadline=None, print_blob=True,
+              derandomize=deterministic, **database)
+    @example(a=INT32_MIN, b=INT32_MAX, message="")
+    @example(a=float(INT32_MIN), b=float(INT32_MAX), message="a\x00\n😀")
+    @example(a=INT32_MAX + 1, b=0, message="overflow")
+    @example(a=INT32_MIN - 1, b=0, message="underflow")
+    @example(a=True, b=2, message="boolean")
     @given(
         a=operands,
         b=operands,
@@ -108,21 +166,27 @@ def main():
     )
     def fuzz_tools(a, b, message):
         async def exercise(session):
-            result = await call(session, "sum", {"a": a, "b": b})
-            valid = all(type(value) is int and INT32_MIN <= value <= INT32_MAX
+            result, echoed = await asyncio.gather(
+                call(session, "sum", {"a": a, "b": b}),
+                call(session, "echo", {"message": message}),
+            )
+            valid = all(is_json_integer(value) and INT32_MIN <= value <= INT32_MAX
                         for value in (a, b))
             assert bool(result.is_error) == (not valid)
-            assert result.structured_content == ({"value": a + b} if valid else None)
+            assert result.structured_content == ({"value": int(a) + int(b)} if valid else None)
 
-            echoed = await call(session, "echo", {"message": message})
             assert not echoed.is_error
             assert len(echoed.content) == 1
             assert isinstance(echoed.content[0], types.TextContent)
             assert echoed.content[0].text == message
 
-        asyncio.run(run(connect(), exercise))
+        portal.call(exercise, session)
 
-    fuzz_tools()
+    if args.seed is not None:
+        fuzz_tools = seed(args.seed)(fuzz_tools)
+    with start_blocking_portal() as portal:
+        with portal.wrap_async_context_manager(open_session(connect())) as session:
+            fuzz_tools()
     print(f"{args.transport}: official SDK matrix and Hypothesis checks passed")
 
 

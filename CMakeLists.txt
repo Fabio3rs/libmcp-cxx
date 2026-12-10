@@ -128,11 +128,11 @@ if(MCP_BUILD_TESTS)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
     add_test(NAME python_sdk_stdio COMMAND "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" stdio $<TARGET_FILE:mcp_typed_stdio>)
-    set_tests_properties(python_sdk_stdio PROPERTIES LABELS python_sdk TIMEOUT 180)
+    set_tests_properties(python_sdk_stdio PROPERTIES LABELS python_sdk TIMEOUT 1800)
     if(MCP_ENABLE_HTTP)
       add_test(NAME python_sdk_http COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" http $<TARGET_FILE:mcp_http_server>)
-      set_tests_properties(python_sdk_http PROPERTIES LABELS python_sdk TIMEOUT 180)
+      set_tests_properties(python_sdk_http PROPERTIES LABELS python_sdk TIMEOUT 1800)
     endif()
   endif()
 
