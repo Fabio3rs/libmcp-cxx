@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -159,6 +160,16 @@ void test_binding() {
     auto opaque = wide;
     opaque["allOf"] = mcp::Json::array({out});
     add_remote("opaque", in, opaque);
+    using Map = std::map<std::string, std::int32_t>;
+    const auto map_schema = mcp::schema<Map>();
+    add_remote("map", map_schema, out);
+    add_remote("map-output", in, map_schema);
+    add_remote("wider-map-output", in, in);
+    add_remote("named-map-output", in, out);
+    add_remote("wide-named-map-output", in, wide);
+    auto constrained_map = map_schema;
+    constrained_map["properties"] = {{"value", {{"type", "integer"}, {"minimum", 0}}}};
+    add_remote("constrained-map-input", constrained_map, out);
 
     mcp::Session session;
     std::optional<mcp::Json> pending;
@@ -177,6 +188,24 @@ void test_binding() {
     const auto opaque_bound = client.bind<void, std::int32_t>("opaque");
     check(opaque_bound.compatibility().output.status == mcp::Compatibility::unknown && opaque_bound().value == 42,
           "unsupported assertions cannot establish compatibility or incompatibility");
+    const auto map_input = client.bind<Map, std::int32_t>("map");
+    check(map_input.compatibility().input.status == mcp::Compatibility::compatible &&
+          map_input(Map{{"value", 15}}).value == 42, "binding compares typed map inputs");
+    for (const auto* name : {"map-output", "named-map-output"}) {
+        const auto map_bound = client.bind<void, Map>(name);
+        check(map_bound.compatibility().output.status == mcp::Compatibility::compatible &&
+              map_bound().value.at("value") == 42, "binding accepts compatible typed map outputs");
+    }
+    for (const auto* name : {"wider-map-output", "wide-named-map-output"}) {
+        bool rejected = false;
+        try { (void)client.bind<void, Map>(name); }
+        catch (const mcp::CallError& error) { rejected = error.kind() == mcp::CallError::Kind::binding; }
+        check(rejected, "binding rejects wider additional or named map values");
+    }
+    bool rejected_map_input = false;
+    try { (void)client.bind<Map, std::int32_t>("constrained-map-input"); }
+    catch (const mcp::CallError& error) { rejected_map_input = error.kind() == mcp::CallError::Kind::binding; }
+    check(rejected_map_input, "binding rejects map values outside named property restrictions");
     for (const auto* name : {"wide-output", "required-input", "missing-tool"}) {
         bool rejected = false;
         try { (void)client.bind<void, std::int32_t>(name); }

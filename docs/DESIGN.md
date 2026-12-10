@@ -614,7 +614,8 @@ os valores descritos pelo schema local. O teste de saída verifica se o
 contrato local aceita os valores descritos pelo schema remoto.
 
 A análise considera tipos simples, objetos com propriedades declaradas,
-campos obrigatórios e aceitação booleana de propriedades adicionais, arrays
+campos obrigatórios e propriedades adicionais (booleanas ou regidas por
+um schema do subconjunto, como em mapas tipados), arrays
 homogêneos e limites inclusivos de números, comprimento de strings e tamanho
 de arrays. Keywords de documentação e a ordem de campos obrigatórios não
 alteram o resultado. Schemas ausentes, referências, composição e outros

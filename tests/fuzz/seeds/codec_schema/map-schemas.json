@@ -1,0 +1,1 @@
+[{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":240}},{"type":"object","additionalProperties":{"type":"number"},"properties":{"limit":{"type":"integer","minimum":0}}}]

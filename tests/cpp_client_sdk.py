@@ -9,16 +9,23 @@ import socket
 import subprocess
 import sys
 import threading
+from typing import Annotated
 
 
 def python_server(mode="stdio"):
     from mcp.server.mcpserver import MCPServer
+    from pydantic import BaseModel, ConfigDict, Field
 
     server = MCPServer("official-python-sdk", version="1")
+    Int32 = Annotated[int, Field(ge=-(2**31), le=2**31 - 1)]
+
+    class SumOutput(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        value: int = Field(ge=-(2**32), le=2**32 - 2)
 
     @server.tool()
-    def sum(a: int, b: int) -> dict[str, int]:
-        return {"value": a + b}
+    def sum(a: Int32, b: Int32) -> SumOutput:
+        return SumOutput(value=a + b)
 
     if mode == "stdio":
         server.run(transport="stdio")

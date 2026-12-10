@@ -30,7 +30,12 @@ const Json& property_map(const Json& schema) {
     return it == schema.end() ? empty_schema() : *it;
 }
 
-bool open_object(const Json& schema) { return schema.value("additionalProperties", true); }
+const Json* additional_schema(const Json& schema) {
+    const auto it = schema.find("additionalProperties");
+    if (it == schema.end() || *it == true) return &empty_schema();
+    if (*it == false) return nullptr;
+    return &*it;
+}
 
 bool required(const Json& schema, std::string_view name) {
     const auto it = schema.find("required");
@@ -79,7 +84,12 @@ std::optional<std::string> unsupported(const Json& schema, const std::string& pa
         if (key == "type" || annotation(key)) continue;
         if (key == "$schema" && value == "https://json-schema.org/draft/2020-12/schema") continue;
         if (kind == "object") {
-            if (key == "additionalProperties" && value.is_boolean()) continue;
+            if (key == "additionalProperties") {
+                if (!value.is_boolean()) {
+                    if (auto error = unsupported(value, child_path(path, key), depth + 1)) return error;
+                }
+                continue;
+            }
             if (key == "required" && value.is_array() &&
                 std::ranges::all_of(value, [&](const Json& name) {
                     return name.is_string() && property_map(schema).contains(name.get_ref<const std::string&>());
@@ -149,21 +159,26 @@ std::optional<std::string> schema_mismatch(const Json& source, const Json& targe
     if (from == "object") {
         const auto& from_props = property_map(source);
         const auto& to_props = property_map(target);
-        if (open_object(source) && !open_object(target)) return path + ": additional properties may be rejected";
+        const auto* from_extra = additional_schema(source);
+        const auto* to_extra = additional_schema(target);
+        if (from_extra) {
+            if (!to_extra) return path + ": additional properties may be rejected";
+            if (auto error = schema_mismatch(*from_extra, *to_extra, child_path(path, "additionalProperties")))
+                return error;
+        }
         for (auto property = from_props.begin(); property != from_props.end(); ++property) {
-            if (!open_object(target) && !to_props.contains(property.key()))
-                return child_path(path, property.key()) + ": property may be rejected";
+            const auto target_property = to_props.find(property.key());
+            const auto* accepted = target_property == to_props.end() ? to_extra : &*target_property;
+            const auto child = child_path(path, property.key());
+            if (!accepted) return child + ": property may be rejected";
+            if (auto error = schema_mismatch(*property, *accepted, child)) return error;
         }
         for (auto property = to_props.begin(); property != to_props.end(); ++property) {
             const auto child = child_path(path, property.key());
             if (required(target, property.key()) && !required(source, property.key()))
                 return child + ": required property is not guaranteed";
-            const auto from_prop = from_props.find(property.key());
-            if (from_prop != from_props.end()) {
-                if (auto error = schema_mismatch(*from_prop, *property, child)) return error;
-            } else if (open_object(source)) {
-                if (auto error = schema_mismatch(empty_schema(), *property, child)) return error;
-            }
+            if (from_extra && !from_props.contains(property.key()))
+                if (auto error = schema_mismatch(*from_extra, *property, child)) return error;
         }
     }
     return std::nullopt;
