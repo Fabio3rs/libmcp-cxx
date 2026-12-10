@@ -276,6 +276,13 @@ por target com ASan/UBSan, semente 20251216 e limite de 4.096 bytes por entrada.
 Foram cerca de 6 segundos no JSON-RPC, 53 segundos no stdio e 5 segundos nos
 codecs e schemas. Nenhum target gerou artefato de falha nessa execução.
 
+Com o corpus ampliado em 2026-12-10, os três targets voltaram a passar
+no CTest. O fixture de codecs inclui agora uma variante com tag que
+transporta uma tupla ou um mapa de arrays de tamanho fixo. As sementes
+incluem limites inteiros, valores nulos e chaves Unicode e com aspas.
+O target de codecs e schemas completou mais 50.000 execuções com Clang 18,
+ASan/UBSan, semente 20261210 e limite de 4.096 bytes, sem artefatos de falha.
+
 ### Arquivos CPack extraídos
 
 O Native Lab gerou TGZ e ZIP binários para GCC 13 Release estático com stdio
