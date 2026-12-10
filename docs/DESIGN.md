@@ -225,7 +225,20 @@ template<> struct mcp::variant_tags<Setting> {
 };
 ```
 
-Variantes sem essa tabela ainda precisam de um codec customizado.
+Use `mcp::untagged_variant<Ts...>` para representar uma alternativa sem
+tag. O JSON contém o valor diretamente. O codec do DOM tenta decodificar
+o mesmo valor em cada alternativa e exige exatamente um sucesso.
+Uma falha de validação permite tentar a alternativa seguinte. Uma
+exceção inesperada continua sendo erro de execução. O schema usa
+`oneOf` com os contratos das alternativas.
+
+A saída precisa voltar à mesma alternativa quando lida. O SDK rejeita
+uma saída ambígua ou uma variante cujos schemas de entrada e saída
+sejam diferentes. Use tags para alternativas com projeções diferentes.
+Restrições de representação C++, como underflow de ponto flutuante,
+continuam sendo verificadas pelo decoder. Os codecs usados em variantes
+sem tag devem permitir tentativas de leitura repetidas sem efeitos
+externos.
 
 ## Política de conversão
 

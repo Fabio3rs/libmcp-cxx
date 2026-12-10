@@ -19,6 +19,7 @@ using ::mcp::enum_entry;
 using ::mcp::enum_traits;
 using ::mcp::variant_traits;
 using ::mcp::variant_tags;
+using ::mcp::untagged_variant;
 using ::mcp::tool_error_traits;
 using ::mcp::make_tool;
 using ::mcp::Session;

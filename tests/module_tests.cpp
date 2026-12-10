@@ -77,6 +77,9 @@ int main() {
     IntegerWriter writer;
     mcp::write_value(writer, 21);
     if (writer.written != 21) return 1;
+    using UntaggedOption = mcp::untagged_variant<int, Mode>;
+    const auto untagged = mcp::decode<UntaggedOption>(mcp::encode(UntaggedOption{Mode::compact}));
+    if (std::get<Mode>(untagged.value) != Mode::compact) return 1;
     const Option option = Mode::compact;
     if (mcp::decode<Option>(mcp::encode(option)) != option) return 1;
     const auto tuple = std::tuple{1, false};

@@ -144,6 +144,8 @@ enum class Mode { fast, reliable };
 enum class Unmapped { value };
 enum class InvalidNames { one, two };
 using Choice = std::variant<int, int, Mode, std::monostate>;
+using UntaggedChoice = mcp::untagged_variant<int, std::string>;
+using OverlappingChoice = mcp::untagged_variant<int, double>;
 using Token = std::variant<std::monostate, std::string, int>;
 
 struct TokenReader {
@@ -262,6 +264,8 @@ struct mcp::variant_tags<Choice> {
 };
 
 static_assert(mcp::variant_traits<const Choice&>::size == 4);
+static_assert(mcp::variant_traits<UntaggedChoice>::size == 2);
+static_assert(!mcp::Decodable<UntaggedChoice, TokenReader>);
 static_assert(std::same_as<mcp::variant_traits<Choice>::alternative_type<2>, Mode>);
 static_assert(!mcp::SchemaProvider<Unmapped>);
 static_assert(!mcp::SchemaProvider<std::variant<int, std::string>>);
@@ -440,10 +444,37 @@ int main(int argc, char** argv) {
                 {"unordered_map", mcp::schema<std::unordered_map<std::string, std::pair<int, int>>>()},
                 {"enum", mcp::schema<Mode>()},
                 {"variant", mcp::schema<Choice>()},
+                {"untagged", mcp::schema<UntaggedChoice>(mcp::SchemaDirection::Output)},
+                {"untagged_overlap", mcp::schema<OverlappingChoice>()},
             }.dump() << '\n';
             return 0;
         }
 
+        {
+            const auto number = mcp::decode<UntaggedChoice>(Json(17));
+            const auto text = mcp::decode<UntaggedChoice>(Json("hello"));
+            check(std::get<int>(number.value) == 17 && mcp::encode(number) == 17,
+                  "untagged integer round-trip");
+            check(std::get<std::string>(text.value) == "hello" && mcp::encode(text) == "hello",
+                  "untagged string round-trip");
+            rejects([] { (void)mcp::decode<UntaggedChoice>(Json(true), "$.choice"); }, "$.choice");
+            rejects([] { (void)mcp::decode<UntaggedChoice>(Json::object()); }, "no matching untagged");
+            rejects([] { (void)mcp::decode<OverlappingChoice>(Json(17)); }, "ambiguous untagged");
+            rejects([] { (void)mcp::decode<mcp::untagged_variant<double, int>>(Json(17)); }, "ambiguous untagged");
+            const auto decimal = mcp::decode<OverlappingChoice>(Json(1.5));
+            check(std::get<double>(decimal.value) == 1.5 && mcp::encode(decimal) == 1.5,
+                  "only one match for fractional numbers");
+            rejects([] { (void)mcp::encode(OverlappingChoice{17}); }, "ambiguous untagged");
+            rejects([] { (void)mcp::encode(OverlappingChoice{17.0}); }, "ambiguous untagged");
+
+            using ProjectedChoice = mcp::untagged_variant<Projected, int>;
+            const auto projected = mcp::decode<ProjectedChoice>(Json{{"label", "request"}});
+            check(std::get<Projected>(projected.value).input == "request",
+                  "untagged input can use directional fields");
+            rejects<std::logic_error>([] {
+                (void)mcp::schema<ProjectedChoice>(mcp::SchemaDirection::Output);
+            }, "identical input and output schemas");
+        }
         {
             check(mcp::encode(Mode::fast) == "fast" && mcp::decode<Mode>(Json("reliable")) == Mode::reliable,
                   "enum round-trips declared strings");

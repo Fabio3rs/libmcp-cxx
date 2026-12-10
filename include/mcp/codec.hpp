@@ -8,6 +8,7 @@
 #include <mcp/types.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
@@ -153,6 +154,67 @@ struct codec<std::variant<Ts...>> : detail::json_value_codec<
         (alternatives.push_back(Json{{"prefixItems", Json::array({
                 Json{{"const", Codec::names[index++]}}, mcp::schema<Ts>()})}}), ...);
         return {{"type", "array"}, {"minItems", 2}, {"maxItems", 2}, {"oneOf", std::move(alternatives)}};
+    }
+};
+
+template<class... Ts>
+struct codec<untagged_variant<Ts...>> {
+    using Value = untagged_variant<Ts...>;
+    using Variant = decltype(Value::value);
+
+    static Json schema(SchemaDirection direction) requires (SchemaProvider<Ts> && ...) {
+        if (direction == SchemaDirection::Output) validate_output_contract();
+        return {{"oneOf", Json::array({mcp::schema<Ts>(direction)...})}};
+    }
+
+    static Value decode(const Json& value, std::string path)
+        requires (Decodable<Ts, detail::JsonValueReader> && ...) {
+        return {decode_unique(value, path, std::index_sequence_for<Ts...>{})};
+    }
+
+    static Json encode(const Value& value)
+        requires ((SchemaProvider<Ts> && Decodable<Ts, detail::JsonValueReader>
+                   && Encodable<Ts, detail::JsonValueWriter>) && ...) {
+        validate_output_contract();
+        if (value.value.valueless_by_exception()) throw ValidationError("$", "variant has no value");
+        auto encoded = std::visit([](const auto& item) { return mcp::encode(item); }, value.value);
+        if (decode_unique(encoded, "$", std::index_sequence_for<Ts...>{}).index() != value.value.index()) {
+            throw ValidationError("$", "encoded value selects a different untagged alternative");
+        }
+        return encoded;
+    }
+
+private:
+    inline static std::atomic_bool symmetric_{false};
+
+    static void validate_output_contract() {
+        if (symmetric_.load(std::memory_order_relaxed)) return;
+        if (!((mcp::schema<Ts>(SchemaDirection::Input) == mcp::schema<Ts>(SchemaDirection::Output)) && ...)) {
+            throw std::logic_error("untagged variant output requires identical input and output schemas");
+        }
+        symmetric_.store(true, std::memory_order_relaxed);
+    }
+
+    template<std::size_t... I>
+    static Variant decode_unique(const Json& value, const std::string& path, std::index_sequence<I...>) {
+        std::optional<Variant> match;
+        const auto try_alternative = [&]<std::size_t Index>() {
+            using T = std::variant_alternative_t<Index, Variant>;
+            std::optional<Variant> candidate;
+            try {
+                candidate.emplace(std::in_place_index<Index>, mcp::decode<T>(value, path));
+            } catch (const ValidationError&) {
+                return true;
+            }
+            if (match) return false;
+            match.emplace(std::move(*candidate));
+            return true;
+        };
+        if (!(try_alternative.template operator()<I>() && ...)) {
+            throw ValidationError(path, "ambiguous untagged variant");
+        }
+        if (!match) throw ValidationError(path, "no matching untagged variant alternative");
+        return std::move(*match);
     }
 };
 

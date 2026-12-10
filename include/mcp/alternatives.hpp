@@ -20,6 +20,11 @@ struct enum_traits;
 template<class V>
 struct variant_tags;
 
+template<class... Ts>
+struct untagged_variant {
+    std::variant<Ts...> value;
+};
+
 namespace detail {
 
 template<class T>
@@ -33,6 +38,9 @@ struct variant_traits_impl<std::variant<Ts...>> : std::true_type {
     template<std::size_t I>
     using alternative_type = typename alternatives::template get<I>;
 };
+
+template<class... Ts>
+struct variant_traits_impl<untagged_variant<Ts...>> : variant_traits_impl<std::variant<Ts...>> {};
 
 } // namespace detail
 

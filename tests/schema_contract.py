@@ -23,6 +23,8 @@ def verify_container_schemas(executable):
         "variant": [(["left", 1], True), (["right", 1], True), (["mode", "reliable"], True),
                     (["empty", None], True), (["right"], False), (["mode", 1], False),
                     (["empty", None, 0], False), (["unknown", 1], False), (["right", True], False)],
+        "untagged": [(1, True), ("example", True), (1.5, False), (True, False)],
+        "untagged_overlap": [(1, False), (1.0, False), (1.5, True), (True, False)],
     }
     for name, values in cases.items():
         schema = schemas[name]
