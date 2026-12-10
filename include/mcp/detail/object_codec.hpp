@@ -77,6 +77,12 @@ constexpr bool participates(SchemaDirection direction) {
     return direction == SchemaDirection::Input ? accepts_input_v<D> : produces_output_v<D>;
 }
 
+template<class IO, SchemaDirection Default>
+inline constexpr auto schema_direction_v = [] {
+    if constexpr (requires { IO::schema_direction; }) return IO::schema_direction;
+    else return Default;
+}();
+
 template<class D>
 bool output_required(const D& descriptor) {
     using T = typename D::value_type;
@@ -165,38 +171,43 @@ decoded_member_t<D> read_descriptor_value(const D& descriptor, Reader& reader) {
     return value;
 }
 
-template<class D>
+template<SchemaDirection Direction, class D>
 decoded_member_t<D> read_missing_member(const D& descriptor, const std::string& path) {
     using T = decoded_member_t<D>;
-    if (descriptor.default_value_storage) {
-        if constexpr (std::constructible_from<T, const typename D::value_type&>) {
-            validate_descriptor_value(descriptor, *descriptor.default_value_storage, path);
-            return *descriptor.default_value_storage;
-        } else {
-            throw std::logic_error("default value must be copyable for property " + descriptor.name);
+    if constexpr (Direction == SchemaDirection::Input) {
+        if (descriptor.default_value_storage) {
+            if constexpr (std::constructible_from<T, const typename D::value_type&>) {
+                validate_descriptor_value(descriptor, *descriptor.default_value_storage, path);
+                return *descriptor.default_value_storage;
+            } else {
+                throw std::logic_error("default value must be copyable for property " + descriptor.name);
+            }
         }
     }
-    if constexpr (is_optional_v<T>) {
-        if (descriptor.allow_omission) return std::nullopt;
+    const bool required = Direction == SchemaDirection::Input
+        ? !descriptor.allow_omission : output_required(descriptor);
+    if (required) {
+        throw ValidationError(path, "required property is missing");
     }
-    if constexpr (is_presence_v<T>) {
-        if (descriptor.allow_omission) return {};
-    }
+    if constexpr (is_optional_v<T>) return std::nullopt;
+    if constexpr (is_presence_v<T>) return {};
     throw ValidationError(path, "required property is missing");
 }
 
-template<ObjectReader Reader, class Tuple, class Store>
+template<SchemaDirection Direction = SchemaDirection::Input, ObjectReader Reader, class Tuple, class Store>
 void read_object(Reader& reader, const Tuple& descriptors, Store&& store) {
     constexpr auto count = std::tuple_size_v<Tuple>;
-    validate_descriptors(descriptors, SchemaDirection::Input);
+    validate_descriptors(descriptors, Direction);
     reader.begin_object();
     std::array<bool, count> seen{};
 
     const auto read_field = [&]<std::size_t I>(std::string_view key, Reader& child) {
         using D = std::remove_cvref_t<std::tuple_element_t<I, Tuple>>;
-        if constexpr (accepts_input_v<D>) {
+        if constexpr (participates<D>(Direction)) {
             const auto& descriptor = std::get<I>(descriptors);
-            if (matches_input_name(descriptor, key)) {
+            const bool matches = Direction == SchemaDirection::Input
+                ? matches_input_name(descriptor, key) : descriptor.name == key;
+            if (matches) {
                 if (seen[I]) {
                     throw ValidationError(std::string(child.path()),
                                           "multiple names supplied for property " + descriptor.name);
@@ -210,10 +221,10 @@ void read_object(Reader& reader, const Tuple& descriptors, Store&& store) {
     };
     const auto fill_field = [&]<std::size_t I>() {
         using D = std::remove_cvref_t<std::tuple_element_t<I, Tuple>>;
-        if constexpr (accepts_input_v<D>) {
+        if constexpr (participates<D>(Direction)) {
             if (!seen[I]) {
                 const auto& descriptor = std::get<I>(descriptors);
-                store.template operator()<I>(read_missing_member(descriptor, reader.property_path(descriptor.name)));
+                store.template operator()<I>(read_missing_member<Direction>(descriptor, reader.property_path(descriptor.name)));
             }
         }
     };
@@ -231,43 +242,51 @@ void read_object(Reader& reader, const Tuple& descriptors, Store&& store) {
 template<class Tuple, std::size_t I>
 using object_descriptor_t = std::remove_cvref_t<std::tuple_element_t<I, Tuple>>;
 
-template<class Tuple>
-inline constexpr auto input_indices = []<std::size_t... I>(std::index_sequence<I...>) {
-    constexpr auto count = (std::size_t{0} + ... + accepts_input_v<object_descriptor_t<Tuple, I>>);
+template<class Tuple, SchemaDirection Direction>
+inline constexpr auto field_indices = []<std::size_t... I>(std::index_sequence<I...>) {
+    constexpr auto count = (std::size_t{0} + ... + participates<object_descriptor_t<Tuple, I>>(Direction));
     std::array<std::size_t, count> indices{};
     std::size_t next = 0;
-    ((accepts_input_v<object_descriptor_t<Tuple, I>> ? void(indices[next++] = I) : void()), ...);
+    ((participates<object_descriptor_t<Tuple, I>>(Direction) ? void(indices[next++] = I) : void()), ...);
     return indices;
 }(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
 
-template<class Tuple, std::size_t... I>
-auto select_input_indices(std::index_sequence<I...>) -> std::index_sequence<input_indices<Tuple>[I]...>;
+template<class Tuple, SchemaDirection Direction, std::size_t... I>
+auto select_field_indices(std::index_sequence<I...>) -> std::index_sequence<field_indices<Tuple, Direction>[I]...>;
 
-template<class Tuple>
-using input_indices_t = decltype(select_input_indices<Tuple>(std::make_index_sequence<input_indices<Tuple>.size()>{}));
+template<class T, SchemaDirection Direction>
+using reflected_indices_t = decltype(select_field_indices<typename reflected_type_traits<T>::tuple_type, Direction>(
+    std::make_index_sequence<field_indices<typename reflected_type_traits<T>::tuple_type, Direction>.size()>{}));
 
-template<class D>
-using input_slot_t = std::conditional_t<accepts_input_v<D>, std::optional<decoded_member_t<D>>, std::tuple<>>;
+template<class D, SchemaDirection Direction>
+using decoded_slot_t = std::conditional_t<participates<D>(Direction), std::optional<decoded_member_t<D>>, std::tuple<>>;
 
-template<ObjectReader Reader, class Tuple>
+template<SchemaDirection Direction = SchemaDirection::Input, ObjectReader Reader, class Tuple>
 auto read_object_values(Reader& reader, const Tuple& descriptors) {
     auto values = []<std::size_t... I>(std::index_sequence<I...>) {
-        return std::tuple<input_slot_t<object_descriptor_t<Tuple, I>>...>{};
+        return std::tuple<decoded_slot_t<object_descriptor_t<Tuple, I>, Direction>...>{};
     }(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
-    read_object(reader, descriptors, [&]<std::size_t I>(auto&& value) {
+    read_object<Direction>(reader, descriptors, [&]<std::size_t I>(auto&& value) {
         std::get<I>(values).emplace(std::forward<decltype(value)>(value));
     });
     return values;
 }
 
-template<class T>
-using reflected_input_indices_t = input_indices_t<typename mcp::reflected_type_traits<T>::tuple_type>;
-
-template<class T, std::size_t... I>
+template<class T, SchemaDirection Direction, std::size_t... I>
 consteval bool has_reflected_factory(std::index_sequence<I...>) {
-    return requires(decoded_member_t<mcp::field_t<T, I>>&&... values) {
-        { mcp::reflect<T>::construct(std::move(values)...) } -> std::same_as<T>;
-    };
+    if constexpr (Direction == SchemaDirection::Output &&
+                  requires(decoded_member_t<mcp::field_t<T, I>>&&... values) {
+                      { mcp::reflect<T>::construct_output(std::move(values)...) } -> std::same_as<T>;
+                  }) {
+        return true;
+    } else if constexpr (Direction == SchemaDirection::Input ||
+                         std::same_as<std::index_sequence<I...>, reflected_indices_t<T, SchemaDirection::Input>>) {
+        return requires(decoded_member_t<mcp::field_t<T, I>>&&... values) {
+            { mcp::reflect<T>::construct(std::move(values)...) } -> std::same_as<T>;
+        };
+    } else {
+        return false;
+    }
 }
 
 template<class T, std::size_t... I>
@@ -276,9 +295,9 @@ consteval bool reflected_fields_assignable(std::index_sequence<I...>) {
                                 decoded_member_t<mcp::field_t<T, I>>> && ...);
 }
 
-template<class T>
-concept ReflectedInput = has_reflected_factory<T>(reflected_input_indices_t<T>{})
-    || (std::default_initializable<T> && reflected_fields_assignable<T>(reflected_input_indices_t<T>{}));
+template<class T, SchemaDirection Direction>
+concept ReflectedDecodable = has_reflected_factory<T, Direction>(reflected_indices_t<T, Direction>{})
+    || (std::default_initializable<T> && reflected_fields_assignable<T>(reflected_indices_t<T, Direction>{}));
 
 template<class Map, class... Policies>
 struct string_map_codec {
@@ -315,17 +334,27 @@ struct string_map_codec {
 
 template<class T>
 struct reflected_codec {
-    template<ObjectReader Reader> requires ReflectedInput<T>
+    template<ObjectReader Reader>
+        requires ReflectedDecodable<T, schema_direction_v<Reader, SchemaDirection::Input>>
     static T decode(Reader& reader) {
-        using Indices = reflected_input_indices_t<T>;
-        if constexpr (has_reflected_factory<T>(Indices{})) {
-            auto values = read_object_values(reader, mcp::describe<T>());
+        constexpr auto direction = schema_direction_v<Reader, SchemaDirection::Input>;
+        using Indices = reflected_indices_t<T, direction>;
+        if constexpr (has_reflected_factory<T, direction>(Indices{})) {
+            auto values = read_object_values<direction>(reader, mcp::describe<T>());
             return [&]<std::size_t... I>(std::index_sequence<I...>) {
-                return mcp::reflect<T>::construct(std::move(*std::get<I>(values))...);
+                if constexpr (direction == SchemaDirection::Output &&
+                              requires {
+                                  { mcp::reflect<T>::construct_output(std::move(*std::get<I>(values))...) }
+                                      -> std::same_as<T>;
+                              }) {
+                    return mcp::reflect<T>::construct_output(std::move(*std::get<I>(values))...);
+                } else {
+                    return mcp::reflect<T>::construct(std::move(*std::get<I>(values))...);
+                }
             }(Indices{});
         } else {
             T result{};
-            read_object(reader, mcp::describe<T>(), [&]<std::size_t I>(auto&& value) {
+            read_object<direction>(reader, mcp::describe<T>(), [&]<std::size_t I>(auto&& value) {
                 mcp::get_field<I>(result) = std::forward<decltype(value)>(value);
             });
             return result;
@@ -334,18 +363,21 @@ struct reflected_codec {
 
     template<ObjectWriter Writer>
     static void encode(Writer& writer, const T& value) {
-        validate_descriptors(mcp::describe<T>(), SchemaDirection::Output);
+        constexpr auto direction = schema_direction_v<Writer, SchemaDirection::Output>;
+        validate_descriptors(mcp::describe<T>(), direction);
         writer.begin_object();
         mcp::visit_fields(value, [&](const auto& descriptor, const auto& member) {
             using D = std::remove_cvref_t<decltype(descriptor)>;
-            if constexpr (produces_output_v<D>) {
+            if constexpr (participates<D>(direction)) {
                 using V = typename D::value_type;
+                const bool required = direction == SchemaDirection::Input
+                    ? descriptor.required() : output_required(descriptor);
                 if constexpr (is_optional_v<V>) {
-                    if (!member && !output_required(descriptor)) return;
+                    if (!member && !required) return;
                 }
                 if constexpr (is_presence_v<V>) {
                     if (member.is_missing()) {
-                        if (output_required(descriptor)) {
+                        if (required) {
                             throw ValidationError(writer.property_path(descriptor.name), "required property is missing");
                         }
                         return;

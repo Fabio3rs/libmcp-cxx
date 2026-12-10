@@ -1,4 +1,5 @@
 #include <mcp/arguments.hpp>
+#include <mcp/client.hpp>
 #include <mcp/json_text.hpp>
 #include <mcp/server.hpp>
 
@@ -403,6 +404,12 @@ struct mcp::reflect<ImmutableRange> {
         ++constructions;
         return ImmutableRange(start, stop);
     }
+    static ImmutableRange construct_output(int width, int start, int stop) {
+        auto range = ImmutableRange(start, stop);
+        if (width != range.width) throw mcp::ValidationError("inconsistent width");
+        return range;
+    }
+
 };
 
 template<>
@@ -649,9 +656,59 @@ static void test_json_text_writer() {
     check(rejected, "text writer rejects non-finite numbers");
 }
 
+struct DirectionalContract {
+    using Input = RecordIo;
+    using Output = std::vector<RecordIo>;
+    using Error = void;
+    static constexpr auto name = "directional";
+    static constexpr auto description = "Exercise directional contracts";
+    Output operator()(Input input) const {
+        input.output_only = input.input_only * 2;
+        return {input};
+    }
+};
+
+static void test_directional_io() {
+    using mcp::Json;
+    const RecordIo record{3, {}, 7, 42};
+    check(mcp::encode_input(record) == Json{{"count", 3}, {"input", 7}}, "encode input selects request fields");
+    const auto projection = mcp::encode(record);
+    const auto rows = mcp::decode_output<std::vector<RecordIo>>(Json::array({projection}));
+    check(rows[0].count == 3 && rows[0].output_only == 42 && !rows[0].limit && rows[0].input_only == 0,
+          "decode output selects response fields recursively");
+
+    for (const auto& wrong : {Json{{"n", 3}, {"output", 5}}, Json{{"output", 5}},
+                              Json{{"count", 0}, {"output", 5}}, Json{{"count", 3}, {"input", 5}, {"output", 5}}}) {
+        bool rejected = false;
+        try { (void)mcp::decode_output<RecordIo>(wrong); }
+        catch (const mcp::ValidationError&) { rejected = true; }
+        check(rejected, "output rejects input aliases/defaults, invalid bounds and input-only keys");
+    }
+    const auto range = mcp::decode_output<ImmutableRange>(Json{{"width", 7}, {"start", 1}, {"stop", 8}});
+    check(range.width == 7 && range.start == 1, "output factory hydrates immutable model");
+    bool rejected = false;
+    try { (void)mcp::decode_output<ImmutableRange>(Json{{"width", 6}, {"start", 1}, {"stop", 8}}); }
+    catch (const mcp::ValidationError&) { rejected = true; }
+    check(rejected, "output factory can reject an inconsistent response");
+
+    mcp::Server server{"directional", "1"};
+    server.add_tool(DirectionalContract{});
+    mcp::Session session;
+    std::optional<Json> pending;
+    mcp::Client client({
+        [&](const Json& message, std::optional<mcp::ProtocolVersion>) { pending = server.dispatch(session, message); },
+        [&] { return std::exchange(pending, std::nullopt); },
+    });
+    (void)client.initialize("directional-client", "1");
+    const auto result = client.call<DirectionalContract>(record);
+    check(result.value[0].output_only == 14 && result.value[0].input_only == 0,
+          "typed client respects both projections in the same RPC");
+}
+
 int main(int argc, char** argv) {
     try {
         test_json_text_writer();
+        test_directional_io();
         using mcp::Json;
         {
             const auto native = mcp::schema_model<NativeSchemaOnly>(mcp::SchemaDirection::Output);

@@ -585,10 +585,13 @@ pela aplicação e reaproveita os limites de framing e parsing do servidor.
 próxima chamada e os schemas recebidos preservados como JSON. `call_dynamic()`
 devolve o resultado de wire, incluindo campos de extensão. `call<Contrato>()`
 codifica a entrada e decodifica `structuredContent` no tipo de saída declarado.
-A primeira implementação usa o decoder de entrada do tipo de saída, então o
-tipo deve aceitar os campos anunciados para saída. O resultado tipado também
-carrega a resposta completa para quem precisa de conteúdo adicional ou
-metadata.
+`encode_input()` serializa campos de entrada nas requisições, inclusive
+em estruturas aninhadas. `decode_output()` valida os campos de saída sem aplicar
+aliases ou defaults de entrada. Modelos imutáveis podem definir
+`reflect<T>::construct_output(...)`; a construção de entrada pode ser
+reutilizada quando as duas direções selecionam os mesmos campos. Codecs legados
+usam suas funções JSON existentes. O resultado tipado carrega a resposta
+completa para preservar conteúdo adicional e metadata.
 
 `CallError` distingue falhas de transporte, protocolo, JSON-RPC, execução da
 tool e validação do resultado. O cliente verifica IDs antes de aceitar

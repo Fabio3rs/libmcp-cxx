@@ -201,6 +201,22 @@ template<class T>
     }
 }
 
+template<class T>
+    requires Decodable<T, detail::BasicJsonValueReader<SchemaDirection::Output>>
+[[nodiscard]] std::remove_cvref_t<T> decode_output(const Json& value, std::string path = "$") {
+    detail::BasicJsonValueReader<SchemaDirection::Output> reader(value, std::move(path));
+    return mcp::read_value<T>(reader);
+}
+
+template<class T>
+    requires Encodable<T, detail::BasicJsonValueWriter<SchemaDirection::Input>>
+[[nodiscard]] Json encode_input(const T& value) {
+    Json result;
+    detail::BasicJsonValueWriter<SchemaDirection::Input> writer(result);
+    mcp::write_value(writer, value);
+    return result;
+}
+
 template<>
 struct codec<bool> : detail::json_value_codec<bool> {
     static Schema make_schema(SchemaDirection) { return Schema{BooleanSchema{}}; }

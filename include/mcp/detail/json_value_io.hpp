@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mcp/schema.hpp>
 #include <mcp/types.hpp>
 #include <mcp/value_io.hpp>
 
@@ -33,9 +34,11 @@ inline std::string member_path(const std::string& parent, std::string_view membe
     return parent + "[" + Json(std::string(member)).dump() + "]";
 }
 
-class JsonValueReader {
+template<SchemaDirection Direction>
+class BasicJsonValueReader {
 public:
-    JsonValueReader(const Json& value, std::string path) : value_(value), path_(std::move(path)) {}
+    static constexpr auto schema_direction = Direction;
+    BasicJsonValueReader(const Json& value, std::string path) : value_(value), path_(std::move(path)) {}
 
     bool try_read_null() const noexcept { return value_.is_null(); }
 
@@ -45,10 +48,10 @@ public:
         return value_.size();
     }
 
-    std::optional<JsonValueReader> next_element() {
+    std::optional<BasicJsonValueReader> next_element() {
         if (array_index_ == value_.size()) return std::nullopt;
         const auto index = array_index_++;
-        return JsonValueReader(value_.at(index), path_ + "[" + std::to_string(index) + "]");
+        return BasicJsonValueReader(value_.at(index), path_ + "[" + std::to_string(index) + "]");
     }
 
     void begin_object() {
@@ -56,11 +59,11 @@ public:
         member_ = value_.begin();
     }
 
-    std::optional<std::pair<std::string_view, JsonValueReader>> next_member() {
+    std::optional<std::pair<std::string_view, BasicJsonValueReader>> next_member() {
         if (member_ == value_.end()) return std::nullopt;
         auto current = member_++;
         const auto& key = current.key();
-        return std::pair{std::string_view(key), JsonValueReader(current.value(), property_path(key))};
+        return std::pair{std::string_view(key), BasicJsonValueReader(current.value(), property_path(key))};
     }
 
     const std::string& path() const noexcept { return path_; }
@@ -75,7 +78,9 @@ public:
         return ValidationError(path_, std::move(message));
     }
 
-    template<class T> requires requires(const Json& value, const std::string& path) {
+    template<class T> requires
+        (Direction == SchemaDirection::Input || !requires { typename codec<T>::json_backend_codec; }) &&
+        requires(const Json& value, const std::string& path) {
         { codec<T>::decode(value, path) } -> std::same_as<T>;
     }
     T read_fallback() const {
@@ -147,9 +152,13 @@ private:
     Json::const_iterator member_;
 };
 
-class JsonValueWriter {
+using JsonValueReader = BasicJsonValueReader<SchemaDirection::Input>;
+
+template<SchemaDirection Direction>
+class BasicJsonValueWriter {
 public:
-    explicit JsonValueWriter(Json& output, std::string path = "$")
+    static constexpr auto schema_direction = Direction;
+    explicit BasicJsonValueWriter(Json& output, std::string path = "$")
         : output_(output), path_(std::move(path)) {}
 
     const std::string& path() const noexcept { return path_; }
@@ -157,8 +166,8 @@ public:
 
     void begin_object() { output_ = Json::object(); }
 
-    JsonValueWriter member(std::string_view name) {
-        return JsonValueWriter(output_[name], property_path(name));
+    BasicJsonValueWriter member(std::string_view name) {
+        return BasicJsonValueWriter(output_[name], property_path(name));
     }
 
     void end_object() const noexcept {}
@@ -171,14 +180,16 @@ public:
         output_.get_ref<Json::array_t&>().reserve(size_hint);
     }
 
-    JsonValueWriter append_element() {
+    BasicJsonValueWriter append_element() {
         const auto index = output_.size();
-        return JsonValueWriter(output_.emplace_back(), path_ + "[" + std::to_string(index) + "]");
+        return BasicJsonValueWriter(output_.emplace_back(), path_ + "[" + std::to_string(index) + "]");
     }
 
     void end_array() const noexcept {}
 
-    template<class T> requires requires(const T& value) {
+    template<class T> requires
+        (Direction == SchemaDirection::Output || !requires { typename codec<T>::json_backend_codec; }) &&
+        requires(const T& value) {
         { codec<T>::encode(value) } -> std::same_as<Json>;
     }
     void write_fallback(const T& value) {
@@ -204,8 +215,11 @@ private:
     std::string path_;
 };
 
+using JsonValueWriter = BasicJsonValueWriter<SchemaDirection::Output>;
+
 template<class T, class BackendCodec = scalar_codec<T>>
 struct json_value_codec : BackendCodec {
+    using json_backend_codec = void;
     using BackendCodec::decode;
     using BackendCodec::encode;
 

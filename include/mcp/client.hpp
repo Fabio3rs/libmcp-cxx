@@ -74,7 +74,7 @@ public:
         requires (!std::is_void_v<typename Contract::Input> &&
                   !std::same_as<typename Contract::Output, ToolResult>)
     [[nodiscard]] TypedCallResult<typename Contract::Output> call(const typename Contract::Input& arguments) {
-        return call_as<typename Contract::Output>(std::string_view(Contract::name), mcp::encode(arguments));
+        return call_as<typename Contract::Output>(std::string_view(Contract::name), mcp::encode_input(arguments));
     }
 
     template<ToolContract Contract>
@@ -96,8 +96,8 @@ private:
                 return {std::move(response)};
             } else {
                 static const bool wrap = detail::result_contract<Output>().wrap;
-                auto decoded = wrap ? mcp::decode<Output>(value->at("value"), "$.structuredContent.value")
-                                    : mcp::decode<Output>(*value, "$.structuredContent");
+                auto decoded = wrap ? mcp::decode_output<Output>(value->at("value"), "$.structuredContent.value")
+                                    : mcp::decode_output<Output>(*value, "$.structuredContent");
                 return {std::move(decoded), std::move(response)};
             }
         } catch (const ValidationError& error) {
