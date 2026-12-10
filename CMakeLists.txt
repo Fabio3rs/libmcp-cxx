@@ -85,7 +85,7 @@ mcp_configure_library(mcp_stdio stdio)
 target_link_libraries(mcp_stdio PUBLIC mcp_core)
 
 if(MCP_ENABLE_HTTP)
-  add_library(mcp_http ${_mcp_library_type} src/http.cpp)
+  add_library(mcp_http ${_mcp_library_type} src/http.cpp src/http_client.cpp)
   mcp_configure_library(mcp_http http)
   target_link_libraries(mcp_http PUBLIC mcp_core
     "$<BUILD_INTERFACE:httplib::httplib>"
@@ -104,6 +104,8 @@ if(MCP_BUILD_EXAMPLES)
   add_executable(mcp_schema_demo examples/schema_demo.cpp)
   target_link_libraries(mcp_schema_demo PRIVATE mcp::core)
   if(MCP_ENABLE_HTTP)
+    add_executable(mcp_http_client_demo examples/http_client.cpp)
+    target_link_libraries(mcp_http_client_demo PRIVATE mcp::http)
     add_executable(mcp_http_server examples/http_server.cpp)
     target_link_libraries(mcp_http_server PRIVATE mcp::http)
   endif()
@@ -153,6 +155,10 @@ if(MCP_BUILD_TESTS)
     set_tests_properties(cpp_client_sdk PROPERTIES LABELS python_sdk TIMEOUT 60)
     set_tests_properties(python_sdk_stdio PROPERTIES LABELS python_sdk TIMEOUT 1800)
     if(MCP_ENABLE_HTTP)
+      add_test(NAME cpp_http_client_sdk COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/cpp_client_sdk.py" --http
+        $<TARGET_FILE:mcp_http_client_demo> $<TARGET_FILE:mcp_http_server>)
+      set_tests_properties(cpp_http_client_sdk PROPERTIES LABELS python_sdk TIMEOUT 90)
       add_test(NAME python_sdk_http COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" http $<TARGET_FILE:mcp_http_server>)
       set_tests_properties(python_sdk_http PROPERTIES LABELS python_sdk TIMEOUT 1800)

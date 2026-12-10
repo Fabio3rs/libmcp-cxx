@@ -621,3 +621,21 @@ Um binding inconclusivo continua disponível para chamadas. O cliente valida o
 compatibilidade descreve os schemas anunciados no momento da descoberta e o
 subconjunto implementado da semântica de inclusão.
 [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-validation)
+
+### Cliente Streamable HTTP
+
+Com `MCP_ENABLE_HTTP=ON`, `HttpClientTransport` adapta um
+`httplib::Client` para o mesmo cliente MCP. Ele envia uma mensagem por POST,
+envia o cabeçalho da revisão negociada e reutiliza o ID de sessão fornecido
+pelo servidor. Aceita respostas JSON e streams SSE que terminam no POST,
+com limites configuráveis de bytes e profundidade JSON. `close()` encerra a
+sessão por DELETE quando há um ID de sessão. Um HTTP 404 encerra localmente
+a sessão, e um HTTP 405 é aceito como término local quando o servidor não
+oferece DELETE.
+
+O aplicativo mantém o cliente HTTP vivo, configura timeouts e TLS, e
+mantém redirecionamentos desabilitados para o endpoint. Esse adaptador
+síncrono usa os streams das respostas POST. Streams GET permanentes,
+reconexão SSE por último ID de evento e chamadas iniciadas pelo servidor
+que esperam uma resposta antes de concluir o POST requerem outro fluxo.
+[Streamable HTTP no MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http)

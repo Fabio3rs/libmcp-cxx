@@ -2,6 +2,7 @@
 
 #include <mcp/api.hpp>
 #include <mcp/server.hpp>
+#include <mcp/client.hpp>
 #include <httplib.h>
 
 #include <chrono>
@@ -41,6 +42,25 @@ public:
     explicit HttpTransport(std::shared_ptr<const Server> server,
                            HttpOptions options = {});
     void mount(httplib::Server& http, const std::string& path = "/mcp") const;
+
+private:
+    struct State;
+    std::shared_ptr<State> state_;
+};
+
+struct HttpClientOptions {
+    std::string path = "/mcp";
+    std::size_t max_body_bytes = 1024 * 1024;
+    std::size_t max_json_depth = 64;
+};
+
+// One synchronous MCP session over a caller-owned HTTP client. Supports JSON
+// and finite POST event streams. The HTTP client owns timeouts and TLS policy.
+class MCP_HTTP_API HttpClientTransport {
+public:
+    explicit HttpClientTransport(httplib::Client& client, HttpClientOptions options = {});
+    [[nodiscard]] ClientTransport transport() const;
+    void close();
 
 private:
     struct State;
