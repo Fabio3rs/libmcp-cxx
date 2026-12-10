@@ -3,10 +3,13 @@
 #include <mcp/server.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace mcp::detail::protocol {
 
@@ -111,6 +114,47 @@ inline Json write_result(const InitializeResult& result) {
     return {{"protocolVersion", result.version.value},
             {"capabilities", {{"tools", {{"listChanged", result.capabilities.tool_list_changed}}}}},
             {"serverInfo", {{"name", result.server.name}, {"version", result.server.version}}}};
+}
+
+struct ToolDescriptor {
+    std::string name;
+    std::string description;
+    std::optional<std::string> title;
+    Json input_schema;
+    std::optional<Json> output_schema;
+    ToolAnnotations annotations;
+};
+
+inline Json write_tool(const ToolDescriptor& tool) {
+    Json result{{"name", tool.name}, {"description", tool.description}, {"inputSchema", tool.input_schema}};
+    if (tool.title) result["title"] = *tool.title;
+    if (tool.output_schema) result["outputSchema"] = *tool.output_schema;
+
+    auto annotations = Json::object();
+    const auto& hints = tool.annotations;
+    if (hints.title) annotations["title"] = *hints.title;
+    if (hints.read_only) annotations["readOnlyHint"] = *hints.read_only;
+    if (hints.destructive) annotations["destructiveHint"] = *hints.destructive;
+    if (hints.idempotent) annotations["idempotentHint"] = *hints.idempotent;
+    if (hints.open_world) annotations["openWorldHint"] = *hints.open_world;
+    if (!annotations.empty()) result["annotations"] = std::move(annotations);
+    return result;
+}
+
+struct ListToolsRequest { std::optional<std::string_view> cursor; };
+
+inline std::optional<ListToolsRequest> read_list_tools(const Json& params) {
+    if (!params.contains("cursor")) return ListToolsRequest{};
+    if (const auto* cursor = read_string(params, "cursor")) return ListToolsRequest{*cursor};
+    return std::nullopt;
+}
+
+struct ListToolsResult { std::vector<std::reference_wrapper<const ToolDescriptor>> tools; };
+
+inline Json write_result(const ListToolsResult& result) {
+    auto tools = Json::array();
+    for (const auto& tool : result.tools) tools.push_back(write_tool(tool.get()));
+    return {{"tools", std::move(tools)}};
 }
 
 struct CallToolRequest { std::string_view name; const Json& arguments; };

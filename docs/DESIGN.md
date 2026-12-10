@@ -17,7 +17,11 @@ erro antes de encaminhar a operação. IDs preservam strings e todo o intervalo
 dos inteiros signed e unsigned aceitos pelo parser. Initialize e tools/call
 extraem campos conhecidos para tipos C++. As capabilities do cliente e os
 argumentos da tool são payloads de extensão lidos por referência durante o
-dispatch. A negociação continua anunciando a revisão 2025-11-25.
+dispatch. A negociação continua anunciando a revisão 2025-11-25. O registro
+mantém descritores e anotações de tools em C++. A listagem serializa esses
+descritores na fronteira e preserva os schemas JSON, inclusive extensões de
+schemas fornecidos por consumidores. O servidor anuncia a lista completa e
+rejeita cursores, pois não emite tokens de paginação.
 
 ## Relação com os projetos existentes
 

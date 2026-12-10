@@ -67,10 +67,10 @@ Json parse_message(std::string_view bytes, std::size_t max_depth) {
 
 struct Server::Impl {
     struct Entry {
-        Json metadata;
+        const protocol::ToolDescriptor descriptor;
         Handler handler;
         std::mutex mutex;
-        Entry(Json meta, Handler fn) : metadata(std::move(meta)), handler(std::move(fn)) {}
+        Entry(protocol::ToolDescriptor tool, Handler fn) : descriptor(std::move(tool)), handler(std::move(fn)) {}
     };
     std::string name, version;
     mutable std::shared_mutex registry_mutex;
@@ -113,22 +113,11 @@ Server& Server::register_tools(std::span<ToolDefinition> tools) {
         }
         if (prepared.contains(tool.name_)) throw std::invalid_argument("Duplicate tool name: " + tool.name_);
 
-        Json metadata{{"name", tool.name_}, {"description", std::move(tool.description_)},
-                      {"inputSchema", std::move(tool.input_)}};
-        if (tool.title_) metadata["title"] = std::move(*tool.title_);
-        if (tool.output_) metadata["outputSchema"] = std::move(*tool.output_);
-
-        auto annotations = Json::object();
-        auto& hints = tool.annotations_;
-        if (hints.title) annotations["title"] = std::move(*hints.title);
-        if (hints.read_only) annotations["readOnlyHint"] = *hints.read_only;
-        if (hints.destructive) annotations["destructiveHint"] = *hints.destructive;
-        if (hints.idempotent) annotations["idempotentHint"] = *hints.idempotent;
-        if (hints.open_world) annotations["openWorldHint"] = *hints.open_world;
-        if (!annotations.empty()) metadata["annotations"] = std::move(annotations);
-
+        protocol::ToolDescriptor descriptor{tool.name_, std::move(tool.description_), std::move(tool.title_),
+                                            std::move(tool.input_), std::move(tool.output_),
+                                            std::move(tool.annotations_)};
         prepared.emplace(std::move(tool.name_),
-                         std::make_shared<Impl::Entry>(std::move(metadata), std::move(tool.handler_)));
+                         std::make_shared<Impl::Entry>(std::move(descriptor), std::move(tool.handler_)));
     }
 
     std::unique_lock lock(impl_->registry_mutex);
@@ -146,10 +135,14 @@ void Server::seal() const {
 }
 
 Json Server::list_tools() const {
-    Json tools = Json::array();
-    std::shared_lock lock(impl_->registry_mutex);
-    for (const auto& [name, entry] : impl_->tools) tools.push_back(entry->metadata);
-    return {{"tools", std::move(tools)}};
+    protocol::ListToolsResult result;
+    {
+        std::shared_lock lock(impl_->registry_mutex);
+        result.tools.reserve(impl_->tools.size());
+        for (const auto& [name, entry] : impl_->tools) result.tools.emplace_back(entry->descriptor);
+    }
+    // Entries are immutable and registration only inserts new entries.
+    return protocol::write_result(result);
 }
 
 std::optional<Json> Server::dispatch(Session& session, const Json& request) const {
@@ -179,13 +172,15 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request) cons
         if (!protocol::read_initialize(params))
             return fail(-32602, "initialize requires protocolVersion, capabilities and clientInfo");
         session.phase = Session::Phase::initialized;
-        return success(id, protocol::write_result({
+        return success(id, protocol::write_result(protocol::InitializeResult{
             {protocol_version}, {false}, {impl_->name, impl_->version}}));
     }
     if (session.phase != Session::Phase::ready)
         return fail(-32002, "Complete initialize and notifications/initialized first");
     if (method == protocol::Method::list_tools) {
-        if (params.contains("cursor")) return fail(-32602, "This prototype does not issue pagination cursors");
+        const auto listing = protocol::read_list_tools(params);
+        if (!listing || listing->cursor)
+            return fail(-32602, "This prototype does not issue pagination cursors");
         return success(id, list_tools());
     }
     if (method == protocol::Method::call_tool) {
@@ -204,7 +199,7 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request) cons
             // Callbacks must not recursively invoke that same registered tool.
             std::lock_guard lock(entry->mutex);
             auto result = entry->handler(invocation->arguments);
-            if (entry->metadata.contains("outputSchema") && !result.json().value("isError", false) &&
+            if (entry->descriptor.output_schema && !result.json().value("isError", false) &&
                 !result.json().contains("structuredContent"))
                 throw std::runtime_error("Missing structured result");
             return success(id, result.json());

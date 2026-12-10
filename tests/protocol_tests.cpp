@@ -299,6 +299,10 @@ int main() {
         check((*server.dispatch(session, request("ping")))["result"].empty(), "ping");
         ready(server, session);
         check((*server.dispatch(session, request("tools/list")))["result"]["tools"].size() == 4, "list size");
+        for (const auto& cursor : {mcp::Json("unknown"), mcp::Json(42), mcp::Json(nullptr)}) {
+            const auto listing = server.dispatch(session, request("tools/list", {{"cursor", cursor}}));
+            check((*listing)["error"]["code"] == -32602, "unsupported tool list cursor");
+        }
         auto call = [&](const mcp::Json& args) {
             return *server.dispatch(session, request("tools/call", {{"name", "small"}, {"arguments", args}}));
         };
