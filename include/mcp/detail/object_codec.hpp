@@ -332,6 +332,13 @@ struct string_map_codec {
     }
 };
 
+// Keep runtime writes out of the generic lambda's constexpr evaluation.
+// GCC 14 can ICE there when a provider returns an indexed field by reference.
+template<std::size_t I, class T, class V>
+void assign_reflected_field(T& result, V&& value) {
+    mcp::get_field<I>(result) = std::forward<V>(value);
+}
+
 template<class T>
 struct reflected_codec {
     template<ObjectReader Reader>
@@ -355,7 +362,7 @@ struct reflected_codec {
         } else {
             T result{};
             read_object<direction>(reader, mcp::describe<T>(), [&]<std::size_t I>(auto&& value) {
-                mcp::get_field<I>(result) = std::forward<decltype(value)>(value);
+                assign_reflected_field<I>(result, std::forward<decltype(value)>(value));
             });
             return result;
         }

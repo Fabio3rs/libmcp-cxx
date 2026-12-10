@@ -81,6 +81,11 @@ tradução, com os diagnósticos do check tratados como erros.
 
 ### Tipagem
 
+O build Release por headers com GCC 14 passou nos testes de tipagem e
+protocolo após separar a atribuição de campos por índice em uma função
+de runtime. Antes da mudança, o compilador emitia um erro interno em
+`cxx_eval_indirect_ref` durante a compilação do teste de reflexão.
+
 Inteiros signed/unsigned, bool separado de número, limites de 8/32/64 bits,
 frações, `2.0` integral, infinidades, NaN e os limites arredondados próximos de
 `2^63` e `2^64`. Também optional required, omissão explícita, defaults incluindo
