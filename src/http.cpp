@@ -1,4 +1,6 @@
 #include <mcp/http.hpp>
+#include <mcp/protocol.hpp>
+#include <mcp/server.hpp>
 
 #include "http_wire.hpp"
 
@@ -12,15 +14,21 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cctype>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <limits>
+#include <exception>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
+#include <utility>
 
 namespace mcp {
 namespace {

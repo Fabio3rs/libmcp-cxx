@@ -1,12 +1,27 @@
 #include <mcp/server.hpp>
+#include <mcp/protocol.hpp>
+#include <mcp/tool.hpp>
+#include <mcp/types.hpp>
+#include <mcp/validation_error.hpp>
 
 #include "protocol_messages.hpp"
 
 #include <atomic>
+#include <cstddef>
+#include <exception>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_set>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace mcp {

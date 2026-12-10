@@ -1,10 +1,21 @@
 #include <mcp/client.hpp>
+#include <mcp/protocol.hpp>
+#include <mcp/server.hpp>
+#include <mcp/types.hpp>
 
 #include "protocol_messages.hpp"
 #include "schema_compatibility.hpp"
 
+#include <cstdint>
+#include <exception>
 #include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_set>
+#include <utility>
+#include <variant>
 
 namespace mcp {
 namespace {

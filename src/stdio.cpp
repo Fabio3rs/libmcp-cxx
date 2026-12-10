@@ -1,5 +1,12 @@
 #include <mcp/stdio.hpp>
+#include <mcp/client.hpp>
+#include <mcp/protocol.hpp>
+#include <mcp/server.hpp>
+#include <mcp/types.hpp>
+#include <cstddef>
 #include <iostream>
+#include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace mcp {

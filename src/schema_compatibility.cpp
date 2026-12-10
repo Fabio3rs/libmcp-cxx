@@ -1,8 +1,14 @@
 #include "schema_compatibility.hpp"
+#include <mcp/client.hpp>
+#include <mcp/types.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace mcp::detail {
 namespace {

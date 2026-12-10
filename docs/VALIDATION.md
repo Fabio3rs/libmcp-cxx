@@ -56,6 +56,16 @@ Essa seleção terminou sem diagnósticos nas seis unidades de tradução da
 biblioteca. Ela cobre os headers analisados a partir dessas unidades. Os
 testes de compilação exercitam o contrato do template `Client::bind()`.
 
+### Includes públicos
+
+Os 20 headers em `include/mcp/` compilaram individualmente como único
+`#include` da unidade de tradução, com Clang 23.1.2 e GCC 14 em C++23 e
+`-Wall -Wextra -Wpedantic -Werror`. O teste usou os caminhos de inclusão
+do SDK e das dependências selecionadas no build com HTTP.
+Após declarar as dependências diretas em `src/*.cpp`, o check
+`misc-include-cleaner` do Clang 23.1.2 passou nas seis unidades de
+tradução, com os diagnósticos do check tratados como erros.
+
 ### Tipagem
 
 Inteiros signed/unsigned, bool separado de número, limites de 8/32/64 bits,

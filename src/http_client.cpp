@@ -1,11 +1,23 @@
 #include <mcp/http.hpp>
+#include <mcp/client.hpp>
+#include <mcp/protocol.hpp>
+#include <mcp/server.hpp>
+#include <mcp/types.hpp>
+#include <httplib.h>
 
 #include "http_wire.hpp"
 #include "protocol_messages.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <memory>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
 
 namespace mcp {
 namespace {
