@@ -34,7 +34,7 @@ def python_server(mode="stdio"):
             uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 
-def verify(client, command):
+def verify(client, command, *client_args):
     with ExitStack() as pipes:
         server_read_fd, client_write_fd = os.pipe()
         server_input = pipes.enter_context(os.fdopen(server_read_fd, "rb"))
@@ -44,7 +44,7 @@ def verify(client, command):
         server_output = pipes.enter_context(os.fdopen(server_write_fd, "wb"))
         with subprocess.Popen(command, stdin=server_input, stdout=server_output) as server:
             try:
-                with subprocess.Popen([client], stdin=client_input, stdout=client_output) as peer:
+                with subprocess.Popen([client, *client_args], stdin=client_input, stdout=client_output) as peer:
                     try:
                         for stream in (server_input, client_output, client_input, server_output):
                             stream.close()
@@ -121,3 +121,5 @@ if __name__ == "__main__":
         client, cpp_server = [str(Path(arg).resolve()) for arg in sys.argv[1:]]
         verify(client, [cpp_server])
         verify(client, [sys.executable, __file__, "--server"])
+        verify(client, [cpp_server], "--dynamic")
+        verify(client, [sys.executable, __file__, "--server"], "--dynamic")

@@ -28,7 +28,7 @@ def main():
         assert port, "Server failed: " + "\n".join(stderr_lines)
         session = None
 
-        def send(method="POST", payload=None, headers=None, raw=None, use_session=True):
+        def send(method="POST", payload=None, headers=None, raw=None, use_session=True, path="/mcp"):
             sent_headers = {"Accept": "application/json, text/event-stream",
                             "Content-Type": "application/json",
                             "MCP-Protocol-Version": "2025-11-25"}
@@ -39,7 +39,7 @@ def main():
             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             try:
                 body = raw if raw is not None else json.dumps(payload) if payload is not None else None
-                connection.request(method, "/mcp", body=body, headers=sent_headers)
+                connection.request(method, path, body=body, headers=sent_headers)
                 response = connection.getresponse()
                 body = response.read()
                 parsed = json.loads(body) if body else None
@@ -49,6 +49,9 @@ def main():
 
         def request(method, request_id=1, **params):
             return {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+
+        status, _, body = send(method="GET", path="/health")
+        assert status == 200 and body == {"status": "ok"}
 
         initial = request("initialize", protocolVersion="2025-11-25", capabilities={},
                           clientInfo={"name": "http-smoke", "version": "1"})

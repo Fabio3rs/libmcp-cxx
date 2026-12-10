@@ -167,11 +167,22 @@ validador universal de JSON Schema arbitrário embutido nesta versão.
 
 ## Rodar os exemplos
 
+| Exemplo | O que exercita |
+| --- | --- |
+| [Servidor stdio mínimo](examples/minimal_stdio.cpp) | Função livre, argumentos inferidos e erro de domínio com `ToolError`. |
+| [Servidor stdio tipado](examples/typed_stdio.cpp) | Structs refletidas, codec customizado e tool com estado, definidos em [tools.hpp](examples/tools.hpp). |
+| [Servidor HTTP](examples/http_server.cpp) | MCP montado em `/mcp` no mesmo host que atende `/health`. |
+| [Cliente stdio](examples/stdio_client.cpp) | Chamada tipada e binding. Use `--dynamic` para descoberta e chamada sem contrato C++ local. |
+| [Cliente HTTP](examples/http_client.cpp) | Chamada tipada por Streamable HTTP e encerramento da sessão. |
+| [Consumidor CMake de módulo](examples/consumer/module.cpp) | `import mcp;` a partir do pacote instalado. |
+| [Servidor via cxx_execute](examples/cxx_execute_module_server.cpp) | Script C++23 executável com `import mcp;` e descoberta via pkg-config. |
+
 `mcp_schema_demo` imprime as cinco definições de tools, incluindo inputSchema e
 outputSchema gerados. Esse executável é um utilitário de inspeção.
 
 ```sh
 ./build/local/mcp_schema_demo
+./build/local/mcp_minimal_stdio
 ./build/local/mcp_typed_stdio
 ./build/local/mcp_http_server 8080
 ```
@@ -186,7 +197,9 @@ em um arquivo e redirecionado para stdin, com **uma mensagem por linha**:
 ```
 
 O exemplo HTTP escuta em `127.0.0.1`. Com argumento `0` ele escolhe uma porta
-livre e informa `MCP_HTTP_PORT=...` em stderr. O caminho é `/mcp`. O teste
+livre e informa `MCP_HTTP_PORT=...` em stderr. O caminho é `/mcp`. Para testar
+o cliente C++ contra esse servidor, rode `./build/local/mcp_http_client_demo 8080`
+em outro terminal. O teste
 `tests/http_smoke.py` é também um cliente HTTP pequeno e executável que mostra o
 handshake, os cabeçalhos e o uso de sessões.
 
@@ -230,24 +243,24 @@ definidas pelo host, Conan 2, CPack e cxx_execute.
 
 ## Limites deste protótipo
 
-- Implementa um subconjunto de servidor MCP com `initialize`,
-  `notifications/initialized`, `ping`, `tools/list` e `tools/call`, usando a revisão
-  **2025-11-25** como alvo explícito. Não há declaração de conformidade com todas
-  as funcionalidades dessa revisão ou revisões posteriores.
-- HTTP usa respostas JSON. GET retorna 405 porque não há SSE. Há sessões com
-  limite/expiração/DELETE, checagem de Origin, versão e limites de corpo; OAuth,
-  TLS, CORS completo e implantação pública não fazem parte do exemplo local.
-- Callbacks são síncronos. Não há cancelamento de execução, progressos, tasks,
-  sampling, elicitation, resources, prompts, paginação, streaming ou retomada.
-- O registro é congelado ao começar a atender. Cada tool serializa suas próprias
-  invocações; tools diferentes podem executar em paralelo via HTTP. Estado
-  compartilhado entre callbacks é responsabilidade da aplicação. Callbacks não
-  devem reentrar em `Server::dispatch`.
-- Tipos recursivos com `$defs/$ref` e reflexão via Clang ainda são futuros.
-  O módulo opcional `import mcp;` usa C++23. A instalação fornece a interface
-  de módulo como fonte. O exemplo cxx_execute usa headers e
-  pkg-config; o próprio launcher não estava disponível para executar nesta
-  validação.
+- Implementa `initialize`, `notifications/initialized`, `ping`, `tools/list`
+  e `tools/call` para a revisão **2025-11-25**.
+- O servidor HTTP retorna JSON e usa sessões com expiração e DELETE. O cliente
+  também recebe SSE finito no POST. Streams permanentes por GET e retomada
+  ainda estão fora do escopo do transporte síncrono.
+- O host pode fornecer `std::stop_token` aos callbacks. Os transportes atuais
+  processam chamadas sincronamente e não conectam notificações de cancelamento
+  a esse token. Tasks, sampling, elicitation, resources e prompts ficam fora
+  das operações implementadas.
+- O registro é congelado ao começar a atender. A política padrão serializa os
+  callbacks de cada tool. `ToolExecution::Concurrent` permite sobreposição
+  quando o callback for thread-safe.
+- Schemas recursivos usam `$defs` e `$ref`. A metadata pode ser escrita
+  manualmente ou gerada por uma ferramenta opcional. Um frontend de AST do
+  Clang ainda não faz parte do SDK.
+- `import mcp;` e o exemplo cxx_execute foram validados com Clang em C++23.
+  Consulte a [validação](docs/VALIDATION.md) para os resultados de GCC e as
+  versões do launcher testadas.
 - `nlohmann/json` **3.12.0** e `cpp-httplib` **0.20.1** estão fixados neste
   experimento. Ambos atravessam a API pública; host e biblioteca precisam usar
   versões e configurações de macros compatíveis. O build verifica as versões.

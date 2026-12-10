@@ -28,8 +28,11 @@ int main(int argc, char** argv) {
         httplib::Server http;
         http.set_read_timeout(5, 0);
         http.set_write_timeout(5, 0);
+        http.Get("/health", [](const httplib::Request&, httplib::Response& response) {
+            response.set_content(R"({"status":"ok"})", "application/json");
+        });
         mcp::HttpTransport transport(rpc);
-        transport.mount(http); // Also works inside an application's existing httplib server.
+        transport.mount(http);
         if (port == 0) {
             port = http.bind_to_any_port("127.0.0.1");
             if (port <= 0) {

@@ -5,14 +5,38 @@ import subprocess
 import sys
 
 
+def exchange(messages, suffix=""):
+    payload = "\n".join(json.dumps(message) for message in messages) + "\n" + suffix
+    proc = subprocess.run([sys.argv[1]], input=payload, text=True, capture_output=True, timeout=15)
+    if proc.returncode:
+        raise RuntimeError(f"server failed: {proc.stderr}")
+    return [json.loads(line) for line in proc.stdout.splitlines()]
+
+
 def main():
     def request(i, method, params=None):
         return {"jsonrpc": "2.0", "id": i, "method": method, "params": params or {}}
 
-    messages = [
+    handshake = [
         request(1, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                   "clientInfo": {"name": "python-smoke", "version": "1"}}),
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    ]
+    if sys.argv[2:] == ["--minimal"]:
+        calls = [
+            request(2, "tools/list"),
+            request(3, "tools/call", {"name": "reciprocal", "arguments": {"value": 4}}),
+            request(4, "tools/call", {"name": "reciprocal", "arguments": {"value": 0}}),
+        ]
+        responses = exchange(handshake + calls)
+        assert len(responses) == 4
+        assert [tool["name"] for tool in responses[1]["result"]["tools"]] == ["reciprocal"]
+        assert responses[2]["result"]["structuredContent"] == {"value": 0.25}
+        assert responses[3]["result"]["isError"] is True
+        assert responses[3]["result"]["content"][0]["text"] == "Zero has no reciprocal"
+        return
+
+    messages = handshake + [
         request(2, "tools/list"),
         request(3, "tools/call", {"name": "sum", "arguments": {"a": 20, "b": 22}}),
         request(4, "tools/call", {"name": "search", "arguments": {"query": "C"}}),
@@ -23,11 +47,7 @@ def main():
         request(9, "tools/call", {"name": "sum", "arguments": {"a": 1.1, "b": 2}}),
         request(10, "tools/call", {"name": "search", "arguments": {"query": "", "limit": 0}}),
     ]
-    payload = "\n".join(json.dumps(m) for m in messages) + "\n{broken json}\n"
-    proc = subprocess.run([sys.argv[1]], input=payload, text=True, capture_output=True, timeout=15)
-    if proc.returncode:
-        raise RuntimeError(f"server failed: {proc.stderr}")
-    responses = [json.loads(line) for line in proc.stdout.splitlines()]
+    responses = exchange(messages, suffix="{broken json}\n")
     assert len(responses) == 11, responses
     by_id = {m["id"]: m for m in responses}
     assert by_id[1]["result"]["protocolVersion"] == "2025-11-25"
