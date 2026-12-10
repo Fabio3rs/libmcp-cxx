@@ -339,6 +339,15 @@ O arquivo fonte local também incluiu os arquivos de configuração Clang
 presentes na raiz do workspace e fora do manifesto. O CPack lê a árvore
 de trabalho ao gerar o arquivo fonte.
 
+As regras de exclusão agora se aplicam após o caminho da raiz do checkout.
+O Native Lab gerou TGZ e ZIP a partir de uma cópia em um diretório
+`build`, com espaços, pontos, parênteses e `+` no caminho. Os dois
+arquivos passaram pela verificação SHA-256 após a extração, preservaram
+a licença MIT e excluíram os diretórios temporários do fixture.
+No mesmo CPack, um caminho com colchetes ainda produziu arquivos vazios.
+O job Linux verifica o manifesto dentro de cada arquivo de fontes antes
+do upload.
+
 ### Projeto pai e submodule
 
 No Native Lab, `verify.py --subproject --http --shared` compilou e executou

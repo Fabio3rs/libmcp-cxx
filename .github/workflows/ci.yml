@@ -58,6 +58,11 @@ jobs:
         run: |
           if [[ "$VARIANT" == http ]]; then
             cpack --config build/ci/CPackSourceConfig.cmake -B build/packages -G 'TGZ;ZIP'
+            for archive in build/packages/*-Source.tar.gz build/packages/*-Source.zip; do
+              unpacked="$(mktemp -d "$RUNNER_TEMP/mcp-source.XXXXXX")"
+              cmake -E chdir "$unpacked" cmake -E tar xf "$PWD/$archive"
+              (cd "$unpacked"/*-Source && sha256sum --check --quiet SHA256SUMS)
+            done
           fi
         env:
           VARIANT: ${{ matrix.variant }}

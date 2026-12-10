@@ -132,7 +132,12 @@ if(PROJECT_IS_TOP_LEVEL)
   set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "C++23 MCP server and typed tools prototypes")
   set(CPACK_GENERATOR "TGZ;ZIP")
   set(CPACK_SOURCE_GENERATOR "TGZ;ZIP")
-  set(CPACK_SOURCE_IGNORE_FILES "/build[^/]*/;/_stage[^/]*/;/[.][^/]+/;CMakeUserPresets[.]json$;[.]zip$;[.]tar[.]gz$;[.]pyc$;/__pycache__/;")
+  # CPack matches absolute paths. Ignore directories inside the source tree only.
+  string(REGEX REPLACE [[([][+.*^$()|?\\])]] [[\\\1]] _mcp_source_pattern "${PROJECT_SOURCE_DIR}")
+  set(CPACK_VERBATIM_VARIABLES ON)
+  set(CPACK_SOURCE_IGNORE_FILES
+    "^${_mcp_source_pattern}/(.*/)?(build[^/]*|_stage[^/]*|[.][^/]+|__pycache__)/"
+    "/[.]git$" "CMakeUserPresets[.]json$" "[.]zip$" "[.]tar[.]gz$" "[.]pyc$")
   include(CPack)
 endif()
 message(STATUS "MCP JSON dependency: ${MCP_JSON_PROVIDER}")
