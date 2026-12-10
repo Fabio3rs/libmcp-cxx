@@ -31,7 +31,18 @@ Json::number_float_t checked_json_number(T value, const std::string& path) {
 }
 
 inline std::string member_path(const std::string& parent, std::string_view member) {
-    return parent + "[" + Json(std::string(member)).dump() + "]";
+    const bool unescaped = std::ranges::all_of(member, [](unsigned char byte) {
+        return byte >= 0x20 && byte < 0x80 && byte != '"' && byte != '\\';
+    });
+    if (!unescaped) return parent + "[" + Json(std::string(member)).dump() + "]";
+
+    std::string path;
+    path.reserve(parent.size() + member.size() + 4);
+    path.append(parent);
+    path.append("[\"");
+    path.append(member);
+    path.append("\"]");
+    return path;
 }
 
 template<SchemaDirection Direction>

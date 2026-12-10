@@ -910,6 +910,11 @@ int main(int argc, char** argv) {
             rejects([&] { (void)mcp::read_value<Map>(duplicate_reader); }, "duplicate map key");
             rejects([] { (void)mcp::decode<Map>(Json::array()); }, "expected object");
             rejects([] { (void)mcp::decode<Map>(Json{{"a", false}}, "$.m"); }, R"($.m["a"])");
+            for (const auto& key : {std::string{}, std::string("quote\"slash\\"),
+                                    std::string("line\n\0", 6), std::string("β")}) {
+                const auto path = "$.m[" + Json(key).dump() + "]";
+                rejects([&] { (void)mcp::decode<Map>(Json{{key, false}}, "$.m"); }, path);
+            }
             using Unordered = std::unordered_map<std::string, std::pair<int, int>>;
             const Unordered unordered{{"ab", {1, 2}}, {"cd", {3, 4}}};
             check(mcp::decode<Unordered>(mcp::encode(unordered)) == unordered,

@@ -80,6 +80,29 @@ blocks. No blocks remained live at process exit. These counts include
 benchmark setup and warmup. The instrumented per-operation counts below
 use a separate measurement boundary.
 
+## Formatting diagnostic paths
+
+The JSON value reader and writer now append unescaped ASCII member names
+directly to diagnostic paths. Names with quotes, backslashes, control bytes
+or non-ASCII bytes still use the JSON serializer to quote and validate them.
+
+Native Lab, GCC 14 Release, static libraries and the same dependencies as
+the profiling run. Timings are medians of the p50 and p95 results from three
+alternating before/after pairs with 15 samples per row. C++ allocation counts
+use one instrumented run per version with 10 samples per row.
+
+| Round-trip workload | Before p50 / p95 (µs) | After p50 / p95 (µs) | Allocations per call | Requested bytes per call |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 4.70 / 4.82 | 4.45 / 4.87 | 115 → 109 | 7,666 → 6,512 |
+| Small | 8.76 / 9.20 | 7.79 / 7.87 | 198 → 172 | 14,325 → 9,593 |
+| Medium | 94.31 / 97.96 | 73.91 / 75.85 | 1,919 → 1,459 | 166,168 → 86,336 |
+| Large | 1,428.44 / 1,470.56 | 1,144.41 / 1,170.87 | 28,339 → 21,159 | 2,546,024 → 1,304,456 |
+
+Large-payload decode alone went from 331.04 to 203.88 µs p50 and
+from 7,689 to 4,611 allocations per operation. Across the mixed benchmark,
+the median `perf stat` count dropped from 110.72 to 98.35 billion instructions.
+The fixtures have unescaped ASCII keys. These results quantify that case.
+
 ## Initial measurement
 
 Native Lab, AMD Ryzen 9 5900X (24 logical CPUs visible), x86-64 Linux
