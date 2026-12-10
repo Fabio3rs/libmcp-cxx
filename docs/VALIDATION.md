@@ -238,3 +238,14 @@ A configuração compartilhada também passou pela matriz do SDK Python.
 Um TGZ de fontes foi extraído e passou pelo manifesto SHA-256. A partir
 dos fontes extraídos, o Clang 18 compilou offline os testes de protocolo
 e metadata, que passaram. Os headers vieram de uma instalação local.
+
+### Projeto pai e submodule
+
+No Native Lab, `verify.py --subproject --http --shared` compilou e executou
+o consumidor com GCC a partir de `add_subdirectory`. O projeto pai
+forneceu os dois alvos de dependência e o configure executou com downloads
+desabilitados. Em um segundo teste, um submodule Git local do SDK foi
+compilado com Clang 18 em modo estático com HTTP e módulos. Os consumidores
+por header e por `import mcp;` executaram. O configure reutilizou os alvos
+do pai mesmo com os caminhos de busca explícitos do SDK apontando para
+diretórios inexistentes.

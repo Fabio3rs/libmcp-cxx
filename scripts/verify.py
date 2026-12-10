@@ -60,6 +60,25 @@ def verify_consumer(root, build, relocated, suffix, *, http, shared, jobs, packa
         run([binary], env=environment)
 
 
+def verify_subproject(root, build, relocated, suffix, *, http, shared, jobs):
+    consumer = build / ("subproject-" + suffix)
+    headers = next(relocated.rglob("mcp_cpp/vendor"), None)
+    configure = ["cmake", "-S", root / "examples/consumer", "-B", consumer,
+                 "-DCMAKE_BUILD_TYPE=Release", f"-DCONSUMER_MCP_SOURCE={root}",
+                 "-DMCP_FETCH_DEPENDENCIES=OFF",
+                 f"-DMCP_BUILD_SHARED={'ON' if shared else 'OFF'}",
+                 f"-DCONSUMER_WITH_HTTP={'ON' if http else 'OFF'}"]
+    if headers is not None:
+        configure.append(f"-DCONSUMER_DEPENDENCY_HEADERS={headers}")
+    run(configure)
+    run(["cmake", "--build", consumer, "--config", "Release", "--parallel", jobs])
+    environment = os.environ.copy()
+    if os.name == "nt" and shared:
+        core_dll = next(consumer.rglob("*mcp_core.dll"))
+        environment["PATH"] = str(core_dll.parent) + os.pathsep + environment.get("PATH", "")
+    run([executable(consumer, "mcp_consumer")], env=environment)
+
+
 def verify_archives(root, build, output, *, http, shared, jobs):
     session = uuid.uuid4().hex[:8]
     output.mkdir(parents=True, exist_ok=True)
@@ -90,6 +109,8 @@ def main():
     parser.add_argument("--http", action="store_true")
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--build-dir", type=Path)
+    parser.add_argument("--subproject", action="store_true",
+                        help="Build a parent project that owns the dependency targets")
     parser.add_argument("--archives-dir", type=Path,
                         help="Create CPack TGZ and ZIP archives and run consumers from both")
     parser.add_argument("--jobs", type=int, default=2)
@@ -120,6 +141,8 @@ def main():
     run(["cmake", "--install", build, "--config", "Release", "--prefix", original])
     original.rename(relocated)
     verify_consumer(root, build, relocated, suffix, http=args.http, shared=args.shared, jobs=args.jobs)
+    if args.subproject:
+        verify_subproject(root, build, relocated, suffix, http=args.http, shared=args.shared, jobs=args.jobs)
     if args.archives_dir:
         verify_archives(root, build, args.archives_dir.resolve(),
                         http=args.http, shared=args.shared, jobs=args.jobs)

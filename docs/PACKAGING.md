@@ -86,6 +86,24 @@ Os exports instalados usam pequenos alvos internos de dependência para preserva
 essa separação mesmo quando os alvos do projeto pai são alvos locais, e não
 importados. Esses alvos internos não fazem parte da API pública do SDK.
 
+O consumidor externo em `examples/consumer` também pode usar uma cópia
+local do SDK, inclusive um submodule. O projeto pai cria os alvos canônicos
+de dependências antes de chamar `add_subdirectory`.
+
+```sh
+cmake -S examples/consumer -B build/embedded \
+  -DCONSUMER_MCP_SOURCE=/caminho/para/submodule/libmcp-cxx \
+  -DCONSUMER_WITH_HTTP=ON -DMCP_FETCH_DEPENDENCIES=OFF
+cmake --build build/embedded
+build/embedded/mcp_consumer
+```
+
+Use `CONSUMER_DEPENDENCY_HEADERS` para apontar para a raiz comum dos
+headers quando o host já os fornece por alvos `INTERFACE`. Sem esse
+parâmetro, o exemplo resolve os pacotes do host por CMake ou pkg-config.
+`scripts/verify.py --subproject` exercita a mesma montagem. O CI inclui
+esse teste na configuração Linux com HTTP.
+
 ## Instalar e consumir com CMake
 
 ```sh
