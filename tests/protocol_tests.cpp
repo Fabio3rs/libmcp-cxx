@@ -78,6 +78,64 @@ static_assert(!AcceptsNamedTool<Overloaded, 1>);
 static_assert(!AcceptsNamedTool<decltype([](auto) {}), 1>);
 static_assert(!AcceptsNamedTool<decltype([](int&) {}), 1>);
 
+struct MalformedResultContract {
+    using Input = void;
+    using Output = int;
+    using Error = void;
+    static constexpr auto name = "malformed";
+    static constexpr auto description = "Return a number";
+    int operator()() const { return 0; }
+};
+
+struct EmptyResultContract {
+    using Input = void;
+    using Output = void;
+    using Error = void;
+    static constexpr auto name = "empty";
+    static constexpr auto description = "Return an empty result";
+    void operator()() const {}
+};
+
+void test_client_errors() {
+    mcp::Server server{"client-test", "1"};
+    server.tool("malformed", mcp::args(), [] {
+        return mcp::ToolResult::structured({{"value", "not an integer"}});
+    });
+    server.add_tool(EmptyResultContract{});
+    server.tool("failure", mcp::args(), [] { return mcp::ToolResult::error("Tool failed"); });
+    mcp::Session session;
+    std::optional<mcp::Json> pending;
+    mcp::Client client({
+        [&](const mcp::Json& message, std::optional<mcp::ProtocolVersion>) {
+            pending = server.dispatch(session, message);
+        },
+        [&] { return std::exchange(pending, std::nullopt); },
+    });
+    (void)client.initialize("test", "1");
+    check(client.call<EmptyResultContract>().response["structuredContent"].empty(), "void client contract");
+    try {
+        (void)client.call<MalformedResultContract>();
+        check(false, "malformed structured result accepted");
+    } catch (const mcp::CallError& error) {
+        check(error.kind() == mcp::CallError::Kind::invalid_result, "typed client validates remote results");
+    }
+    try {
+        (void)client.call_dynamic("failure");
+        check(false, "tool error accepted as success");
+    } catch (const mcp::CallError& error) {
+        check(error.kind() == mcp::CallError::Kind::tool && error.data()["isError"] == true,
+              "tool failure preserves the remote result");
+    }
+    try {
+        (void)client.call_dynamic("missing");
+        check(false, "JSON-RPC error accepted as success");
+    } catch (const mcp::CallError& error) {
+        check(error.kind() == mcp::CallError::Kind::rpc && error.code() == -32602,
+              "client distinguishes JSON-RPC errors");
+    }
+    client.ping();
+}
+
 void test_request_context() {
     mcp::Server server{"context", "1"};
     server.add_tool("context", "", mcp::arguments(mcp::arg<int>("n")),
@@ -434,6 +492,7 @@ void test_standalone_tool() {
 int main() {
     try {
         test_request_context();
+        test_client_errors();
         test_registry_publication();
         test_tool_execution_policy();
         test_typed_result_content();

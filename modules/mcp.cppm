@@ -1,6 +1,7 @@
 module;
 
 #include <mcp/server.hpp>
+#include <mcp/client.hpp>
 #include <mcp/json_text.hpp>
 
 export module mcp;
@@ -40,6 +41,12 @@ using ::mcp::tool_error_traits;
 using ::mcp::make_tool;
 using ::mcp::Session;
 using ::mcp::Server;
+using ::mcp::Client;
+using ::mcp::ClientTransport;
+using ::mcp::CallError;
+using ::mcp::RemoteTool;
+using ::mcp::ToolListPage;
+using ::mcp::TypedCallResult;
 using ::mcp::protocol_version;
 using ::mcp::ProtocolVersion;
 using ::mcp::protocol_version_name;

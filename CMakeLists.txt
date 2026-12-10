@@ -65,7 +65,7 @@ function(mcp_configure_library target component)
   add_library(mcp::${component} ALIAS ${target})
 endfunction()
 
-add_library(mcp_core ${_mcp_library_type} src/server.cpp)
+add_library(mcp_core ${_mcp_library_type} src/server.cpp src/client.cpp)
 mcp_configure_library(mcp_core core)
 target_link_libraries(mcp_core PUBLIC
   "$<BUILD_INTERFACE:nlohmann_json::nlohmann_json>"
@@ -97,6 +97,8 @@ if(MCP_ENABLE_HTTP)
 endif()
 
 if(MCP_BUILD_EXAMPLES)
+  add_executable(mcp_stdio_client_demo examples/stdio_client.cpp)
+  target_link_libraries(mcp_stdio_client_demo PRIVATE mcp::stdio)
   add_executable(mcp_typed_stdio examples/typed_stdio.cpp)
   target_link_libraries(mcp_typed_stdio PRIVATE mcp::stdio)
   add_executable(mcp_schema_demo examples/schema_demo.cpp)
@@ -145,6 +147,10 @@ if(MCP_BUILD_TESTS)
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
     add_test(NAME python_sdk_stdio COMMAND "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" stdio $<TARGET_FILE:mcp_typed_stdio>)
+    add_test(NAME cpp_client_sdk COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/cpp_client_sdk.py"
+      $<TARGET_FILE:mcp_stdio_client_demo> $<TARGET_FILE:mcp_typed_stdio>)
+    set_tests_properties(cpp_client_sdk PROPERTIES LABELS python_sdk TIMEOUT 60)
     set_tests_properties(python_sdk_stdio PROPERTIES LABELS python_sdk TIMEOUT 1800)
     if(MCP_ENABLE_HTTP)
       add_test(NAME python_sdk_http COMMAND "${Python3_EXECUTABLE}"

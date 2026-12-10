@@ -573,3 +573,25 @@ por cliente precisam de implementação e testes próprios.
 6. Montar CI Linux/Windows/macOS e a matriz das opções de backend.
 7. Definir nome, licença e canais de publicação finais; a receita local e os
    arquivos CMake/pc servem de ponto de partida verificável.
+
+## Cliente MCP
+
+`mcp::Client` implementa o ciclo síncrono MCP 2025-11-25. O transporte
+fornece operações de envio e recebimento, com uma requisição local em voo.
+O adaptador `stdio_client_transport` recebe streams de um processo gerenciado
+pela aplicação e reaproveita os limites de framing e parsing do servidor.
+
+`list_tools()` retorna uma página de descritores, com `next_cursor` para a
+próxima chamada e os schemas recebidos preservados como JSON. `call_dynamic()`
+devolve o resultado de wire, incluindo campos de extensão. `call<Contrato>()`
+codifica a entrada e decodifica `structuredContent` no tipo de saída declarado.
+A primeira implementação usa o decoder de entrada do tipo de saída, então o
+tipo deve aceitar os campos anunciados para saída. O resultado tipado também
+carrega a resposta completa para quem precisa de conteúdo adicional ou
+metadata.
+
+`CallError` distingue falhas de transporte, protocolo, JSON-RPC, execução da
+tool e validação do resultado. O cliente verifica IDs antes de aceitar
+respostas e deixa de reutilizar a conexão depois de erros de transporte ou
+de enquadramento JSON-RPC. O exemplo `mcp_stdio_client_demo` usa essa API
+contra o servidor de exemplo C++ e o SDK oficial Python.

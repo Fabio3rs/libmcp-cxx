@@ -3,27 +3,63 @@
 #include <string>
 
 namespace mcp {
-int run_stdio(const Server& server, std::istream& input, std::ostream& output, StdioOptions options) {
+namespace {
+
+void validate_limits(StdioOptions options) {
     if (options.max_message_bytes == 0 || options.max_json_depth == 0)
         throw std::invalid_argument("stdio limits must be positive");
+}
+
+struct Frame {
+    std::string line;
+    bool too_large = false;
+    bool saw_byte = false;
+};
+
+Frame read_frame(std::istream& input, std::size_t max_bytes) {
+    Frame frame;
+    char ch;
+    while (input.get(ch)) {
+        frame.saw_byte = true;
+        if (ch == '\n') break;
+        if (frame.line.size() < max_bytes) frame.line.push_back(ch);
+        else frame.too_large = true; // Drain the remainder without allocating.
+    }
+    return frame;
+}
+
+} // namespace
+
+ClientTransport stdio_client_transport(std::istream& input, std::ostream& output, StdioOptions options) {
+    validate_limits(options);
+    return {
+        [&output](const Json& value, std::optional<ProtocolVersion>) {
+            output << value.dump() << '\n' << std::flush;
+            if (!output) throw std::runtime_error("Could not write MCP stdio message");
+        },
+        [&input, options]() -> std::optional<Json> {
+            const auto frame = read_frame(input, options.max_message_bytes);
+            if (input.bad() || (input.fail() && !input.eof()))
+                throw std::runtime_error("Could not read MCP stdio message");
+            if (!frame.saw_byte) return std::nullopt;
+            if (frame.too_large) throw ParseError("MCP stdio message exceeds configured byte limit");
+            return parse_message(frame.line, options.max_json_depth);
+        },
+    };
+}
+
+int run_stdio(const Server& server, std::istream& input, std::ostream& output, StdioOptions options) {
+    validate_limits(options);
     Session session;
     server.seal();
     for (;;) {
-        std::string line;
-        bool too_large = false, saw_byte = false;
-        char ch;
-        while (input.get(ch)) {
-            saw_byte = true;
-            if (ch == '\n') break;
-            if (line.size() < options.max_message_bytes) line.push_back(ch);
-            else too_large = true; // Keep draining this line without allocating.
-        }
-        if (!saw_byte) return input.bad() ? 2 : 0;
+        const auto frame = read_frame(input, options.max_message_bytes);
+        if (!frame.saw_byte) return input.bad() ? 2 : 0;
         std::optional<Json> response;
-        if (too_large) response = rpc_error(nullptr, -32600, "Message exceeds configured byte limit");
+        if (frame.too_large) response = rpc_error(nullptr, -32600, "Message exceeds configured byte limit");
         else {
             try {
-                response = server.dispatch(session, parse_message(line, options.max_json_depth));
+                response = server.dispatch(session, parse_message(frame.line, options.max_json_depth));
             } catch (const ParseError& e) {
                 response = rpc_error(nullptr, -32700, e.what());
             }
