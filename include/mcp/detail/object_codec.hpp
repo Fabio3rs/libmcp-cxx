@@ -380,7 +380,8 @@ struct reflected_codec {
                 const bool required = direction == SchemaDirection::Input
                     ? descriptor.required() : output_required(descriptor);
                 if constexpr (is_optional_v<V>) {
-                    if (!member && !required) return;
+                    // Omission would apply the default on the receiving side.
+                    if (!member && !required && !descriptor.default_value_storage) return;
                 }
                 if constexpr (is_presence_v<V>) {
                     if (member.is_missing()) {

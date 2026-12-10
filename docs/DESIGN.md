@@ -373,7 +373,8 @@ existentes que implementam `schema()` ou `schema(SchemaDirection)`
 continuam funcionando. O JSON arbitrário desses codecs é mantido
 como uma extensão opaca, incluindo keywords desconhecidas.
 Defaults de propriedades continuam sendo valores JSON verificados
-pelo codec correspondente. A renderização de referências locais
+pelo codec correspondente. Defaults de objetos aninhados usam a
+projeção de entrada ao serem anunciados no schema. A renderização de referências locais
 não consulta recursos externos.
 
 ## Política de conversão
@@ -414,7 +415,8 @@ ausência; nesse caso ausência/null colapsam em `nullopt`. Um default explícit
 aplicado apenas à ausência. Null não ativa default.
 
 Na escrita, um optional omittable vazio normalmente não é emitido. Havendo um
-default, null é emitido para preservar a semântica num round trip. Um campo
+default, a escrita de entrada e de saída emite null para preservar a
+semântica num round trip. Um campo
 optional required vazio é emitido com null. Campos internos não descritos ficam
 fora do schema e da serialização.
 

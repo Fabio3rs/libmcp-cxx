@@ -493,9 +493,9 @@ Schema object_schema(const Tuple& descriptors, SchemaDirection direction = Schem
                 if (!descriptor.description.empty()) value_schema.description = descriptor.description;
                 if constexpr (accepts_input_v<D>) {
                     if (direction == SchemaDirection::Input && descriptor.default_value_storage) {
-                        if constexpr (Encodable<V, JsonValueWriter> && Decodable<V, JsonValueReader>
+                        if constexpr (Encodable<V, BasicJsonValueWriter<SchemaDirection::Input>> && Decodable<V, JsonValueReader>
                                       && std::constructible_from<std::remove_cvref_t<V>, const V&>) {
-                            auto value = mcp::encode(*descriptor.default_value_storage);
+                            auto value = mcp::encode_input(*descriptor.default_value_storage);
                             const auto path = member_path("$default", descriptor.name);
                             validate_descriptor_value(descriptor, mcp::decode<V>(value, path), path);
                             value_schema.json_default = value.dump();

@@ -16,6 +16,8 @@ def verify_container_schemas(executable):
                   ([1, "s", None, 9], False), ([1, False, None], False)],
         "pair": [([1, "s"], True), ([1], False), ({"0": 1, "1": "s"}, False)],
         "empty_tuple": [([], True), ([1], False)],
+        "directional_default": [({}, True), ({"record": {"input": 7}}, True),
+                                ({"record": {"input": 7, "output": 42}}, False)],
         "map": [({"λ": None, "x": 2.0}, True), ({"x": True}, False), ([], False)],
         "unordered_map": [({"x": [1, 2]}, True), ({"x": [1]}, False),
                           ({"x": [1, 2, 3]}, False), ({"x": [1, "s"]}, False)],
@@ -43,6 +45,9 @@ def verify_container_schemas(executable):
         validator = Draft202012Validator(schema)
         for value, valid in values:
             assert validator.is_valid(value) == valid, (name, value, valid)
+    record = schemas["directional_default"]["properties"]["record"]
+    assert record["default"] == {"count": 3, "input": 7}
+    Draft202012Validator(record).validate(record["default"])
     print(f"schema contract: {len(schemas)} codec schemas passed")
 
 

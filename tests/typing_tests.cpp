@@ -804,11 +804,14 @@ int main(int argc, char** argv) {
         check(mcp::schema<OwnedRecord>()["properties"]["id"]["type"] == "integer",
               "move-only fields retain their schema");
         rejects([] { (void)mcp::decode<OwnedRecord>(Json::object()); }, "required property");
+        const auto directional_default = mcp::arguments(
+            mcp::arg<RecordIo>("record").default_value(RecordIo{3, {}, 7, 42}));
         if (argc == 2 && std::string_view(argv[1]) == "--codec-schemas") {
             std::cout << Json{
                 {"tuple", mcp::schema<std::tuple<int, std::string, std::optional<int>>>()},
                 {"pair", mcp::schema<std::pair<int, std::string>>()},
                 {"empty_tuple", mcp::schema<std::tuple<>>()},
+                {"directional_default", directional_default.schema()},
                 {"map", mcp::schema<std::map<std::string, std::optional<int>>>()},
                 {"unordered_map", mcp::schema<std::unordered_map<std::string, std::pair<int, int>>>()},
                 {"enum", mcp::schema<Mode>()},
@@ -1181,12 +1184,22 @@ int main(int argc, char** argv) {
         check(mcp::schema<NullDefault>()["properties"]["value"]["default"].is_null(), "null default generated");
         check(mcp::decode<OptionalDefault>(Json::object()).value == 7, "optional nonnull default applied");
         check(mcp::encode(OptionalDefault{})["value"].is_null(), "explicit null survives an omittable field with nonnull default");
+        const auto null_input = mcp::encode_input(OptionalDefault{});
+        check(null_input.contains("value") && null_input["value"].is_null() &&
+              !mcp::decode<OptionalDefault>(null_input).value,
+              "typed input preserves explicit null rather than triggering the default");
 
         const auto named = mcp::arguments(mcp::arg<int>("a"), mcp::arg<int>("b").default_value(10));
         static_assert(std::same_as<decltype(named)::tuple_type, std::tuple<int, int>>);
         const auto args = named.decode(Json{{"a", 4}});
         check(std::apply([](int a, int b) { return a + b; }, args) == 14, "named typed invocation");
         check(named.schema()["required"] == Json::array({"a"}), "named argument schema");
+        const auto projected_default = directional_default.schema()["properties"]["record"]["default"];
+        check(projected_default == Json{{"count", 3}, {"input", 7}},
+              "nested default follows the input schema projection");
+        const auto& [resolved_default] = directional_default.decode(Json::object());
+        check(resolved_default.count == 3 && resolved_default.input_only == 7 &&
+              resolved_default.output_only == 42, "omission restores the C++ default value");
         rejects([&] { (void)named.decode(Json{{"a", 1}, {"extra", 3}}); });
         rejects([&] { (void)named.decode(Json{{"a", "1"}}); });
         auto dynamically_named = mcp::arguments(mcp::arg<int>(std::string("owned-name")));
