@@ -24,6 +24,7 @@ int main() {
     mcp::Server server{"module-test", "1"};
     server.add_tool<Input>("project", "Project the input onto the output contract",
         [](Input input) { return input; });
+    server.tool("z_sum", mcp::args("a", "b"), [](int a, int b) { return a + b; });
     const auto input = mcp::schema<Input>(mcp::SchemaDirection::Input);
     const auto output = mcp::schema<Input>(mcp::SchemaDirection::Output);
     if (input.at("properties").contains("adjustment") || !output.at("properties").contains("adjustment")) return 1;

@@ -76,8 +76,8 @@ inline SearchResult search(const SearchArgs& args) {
 
 inline void register_tools(mcp::Server& server) {
     // Prototype 1: argument names are explicit; types/schema/decoder are shared.
-    server.add_tool("sum", "Add two signed 32-bit integers without overflowing the result",
-        mcp::arguments(mcp::arg<std::int32_t>("a"), mcp::arg<std::int32_t>("b")),
+    server.tool("sum", "Add two signed 32-bit integers without overflowing the result",
+        mcp::args("a", "b"),
         [](std::int32_t a, std::int32_t b) -> std::int64_t {
             return static_cast<std::int64_t>(a) + b;
         });
@@ -100,8 +100,8 @@ inline void register_tools(mcp::Server& server) {
         });
 
     // Move-only captures are accepted. Counter is server-wide, across sessions.
-    server.add_tool("count_calls", "Demonstrate an owned move-only callback",
-        mcp::arguments(), [counter = std::make_unique<std::uint64_t>(0)]() mutable {
+    server.tool("count_calls", "Demonstrate an owned move-only callback",
+        mcp::args(), [counter = std::make_unique<std::uint64_t>(0)]() mutable {
             if (*counter == std::numeric_limits<std::uint64_t>::max())
                 throw mcp::ToolError("Counter exhausted");
             return ++*counter;

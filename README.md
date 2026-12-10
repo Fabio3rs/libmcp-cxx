@@ -70,9 +70,8 @@ ignorado. Não há instalação automática de pacotes nesse script.
 
 int main() {
     mcp::Server server{"example", "0.1.0"};
-    server.add_tool("sum", "Soma dois inteiros de 32 bits",
-        mcp::arguments(mcp::arg<std::int32_t>("a"),
-                       mcp::arg<std::int32_t>("b")),
+    server.tool("sum", "Soma dois inteiros de 32 bits",
+        mcp::args("a", "b"),
         [](std::int32_t a, std::int32_t b) {
             return static_cast<std::int64_t>(a) + b;
         });
@@ -80,6 +79,9 @@ int main() {
 }
 ```
 
+Os nomes são explícitos. `server.tool` infere os tipos da assinatura do
+callback. Use `add_tool` com `mcp::arguments(mcp::arg<T>(...))` para
+lambdas genéricas, overloads ambíguos ou argumentos com metadados adicionais.
 O registro monta e guarda os schemas. A chamada converte todos os argumentos
 antes de executar o callback. A soma usa resultado de 64 bits para evitar
 overflow na operação do exemplo. O retorno escalar aparece como objeto:

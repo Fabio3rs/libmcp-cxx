@@ -196,6 +196,29 @@ O caminho raw não executa um validador universal do inputSchema declarado.
 Quem o usa precisa validar sua entrada e saída; o exemplo `echo` faz isso de
 forma explícita. O mesmo contrato vale para codecs customizados.
 
+## Registro por assinatura
+
+`server.tool("sum", mcp::args("a", "b"), sum)` usa os tipos da
+assinatura de `sum` para construir os descritores de argumentos. Funções,
+ponteiros de função e functors com um único `operator()` são inferíveis.
+Os argumentos decodificados são valores próprios, entregues ao callback
+por valor, por referência constante ou por referência rvalue conforme a
+assinatura. A contagem de nomes deve coincidir com a de parâmetros.
+
+Para registrar um método, passe o receptor e o ponteiro de membro:
+
+```cpp
+server.tool("add", "Atualiza o contador", mcp::args("delta"),
+            std::make_unique<Counter>(), &Counter::add);
+```
+
+O servidor guarda o callback e o receptor por valor. Um `unique_ptr`
+transferido mantém a instância sob ownership do registro. Um receptor
+passado por `std::ref` ou ponteiro cru mantém ownership no chamador,
+que precisa preservar a instância enquanto puder haver chamadas.
+Use o registro explícito com `add_tool` para assinaturas genéricas ou
+argumentos com metadados adicionais.
+
 ## Concorrência e limites de operação
 
 As definições são imutáveis depois do primeiro dispatch. A busca usa um lock

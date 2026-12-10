@@ -2,6 +2,9 @@
 
 #include <mcp/codec.hpp>
 
+#include <array>
+#include <concepts>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -45,5 +48,37 @@ template<class... Descriptors>
     return argument_pack<std::remove_cvref_t<Descriptors>...>{
         std::tuple{std::forward<Descriptors>(descriptors)...}};
 }
+
+template<std::size_t N>
+struct argument_names {
+    std::array<std::string, N> values;
+};
+
+template<class... Names>
+    requires (std::convertible_to<Names, std::string_view> && ...)
+[[nodiscard]] auto args(Names&&... names) {
+    return argument_names<sizeof...(Names)>{{std::string(std::string_view(std::forward<Names>(names)))...}};
+}
+
+namespace detail {
+
+template<class Fn, class... Prefix, class... Params>
+consteval bool accepts_decoded_args(type_list<Params...>) {
+    return std::invocable<Fn, Prefix..., std::remove_cvref_t<Params>...>;
+}
+
+template<class Traits, std::size_t N>
+concept MatchingArity = requires {
+    typename Traits::parameter_types;
+    requires Traits::arity == N;
+};
+
+template<class Traits, std::size_t N, std::size_t... I>
+auto inferred_arguments(const argument_names<N>& names, std::index_sequence<I...>) {
+    using Params = typename Traits::parameter_types;
+    return mcp::arguments(mcp::arg<std::remove_cvref_t<typename Params::template get<I>>>(names.values[I])...);
+}
+
+} // namespace detail
 
 } // namespace mcp

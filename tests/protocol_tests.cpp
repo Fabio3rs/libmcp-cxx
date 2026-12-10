@@ -20,10 +20,87 @@ void ready(mcp::Server& server, mcp::Session& session) {
     check((*init)["result"]["protocolVersion"] == mcp::protocol_version, "version negotiation");
     check(!server.dispatch(session, {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}}), "notification response");
 }
+
+int named_add(const int& left, int&& right) noexcept {
+    return left + right;
+}
+
+struct Counter {
+    int total = 0;
+    int add(int delta) & noexcept { return total += delta; }
+};
+
+struct Overloaded {
+    int operator()(int value) const { return value; }
+    int operator()(int a, int b) const { return a + b; }
+};
+
+template<class F, std::size_t N>
+concept AcceptsNamedTool = requires(mcp::Server& server, const mcp::argument_names<N>& names, F&& callback) {
+    server.tool("inferred", names, std::forward<F>(callback));
+};
+
+static_assert(mcp::function_traits<decltype(named_add)>::is_noexcept);
+static_assert(mcp::function_traits<decltype(&Counter::add)>::arity == 1);
+static_assert(std::same_as<mcp::function_traits<decltype(&Counter::add)>::class_type, Counter>);
+static_assert(std::same_as<mcp::callable_traits<decltype(named_add)>::parameter_types,
+                           mcp::type_list<const int&, int&&>>);
+static_assert(AcceptsNamedTool<decltype(named_add)&, 2>);
+static_assert(!AcceptsNamedTool<decltype(named_add)&, 1>);
+static_assert(!AcceptsNamedTool<Overloaded, 1>);
+static_assert(!AcceptsNamedTool<decltype([](auto) {}), 1>);
+static_assert(!AcceptsNamedTool<decltype([](int&) {}), 1>);
+
+void test_inferred_tools() {
+    Counter borrowed;
+    mcp::Server server{"inferred", "1"};
+    bool null_receiver_rejected = false;
+    try {
+        server.tool("null", "", mcp::args("delta"), std::unique_ptr<Counter>{}, &Counter::add);
+    } catch (const std::invalid_argument&) {
+        null_receiver_rejected = true;
+    }
+    check(null_receiver_rejected, "inferred member registration rejects a null receiver");
+    bool null_callback_rejected = false;
+    try {
+        server.tool("null", mcp::args("left", "right"), static_cast<decltype(&named_add)>(nullptr));
+    } catch (const std::invalid_argument&) {
+        null_callback_rejected = true;
+    }
+    check(null_callback_rejected, "inferred function registration rejects a null callback");
+    server.tool("sum", mcp::args(std::string("left"), "right"), named_add);
+    server.tool("owned", "Own the receiver", mcp::args("delta"), std::make_unique<Counter>(), &Counter::add);
+    server.tool("borrowed", "Borrow the receiver", mcp::args("delta"), std::ref(borrowed), &Counter::add);
+    server.tool("pointer", mcp::args("left", "right"), &named_add);
+    server.tool("move_only", mcp::args("delta"),
+                [counter = std::make_unique<Counter>()](int delta) { return counter->add(delta); });
+    server.add_tool("overloaded", "", mcp::arguments(mcp::arg<int>("value")), Overloaded{});
+    server.add_tool("generic", "", mcp::arguments(mcp::arg<int>("value")), [](auto value) { return value; });
+
+    mcp::Session session;
+    ready(server, session);
+    const auto invoke = [&](std::string name, mcp::Json arguments) {
+        const auto response = server.dispatch(session,
+            request("tools/call", {{"name", std::move(name)}, {"arguments", std::move(arguments)}}));
+        return response->at("result").at("structuredContent").at("value");
+    };
+    check(invoke("sum", {{"left", 20}, {"right", 22}}) == 42, "infer free function parameter and return types");
+    check(invoke("pointer", {{"left", 1}, {"right", 2}}) == 3, "infer function pointer");
+    check(invoke("owned", {{"delta", 2}}) == 2 && invoke("owned", {{"delta", 3}}) == 5,
+          "owned member receiver retains state");
+    check(invoke("borrowed", {{"delta", 7}}) == 7 && borrowed.total == 7,
+          "reference_wrapper borrows the receiver");
+    check(invoke("move_only", {{"delta", 11}}) == 11 && invoke("move_only", {{"delta", 8}}) == 19,
+          "inferred move-only callback retains state");
+    check(invoke("overloaded", {{"value", 13}}) == 13, "explicit argument works for overloaded functor");
+    check(invoke("generic", {{"value", 12}}) == 12, "explicit argument works for generic callback");
+}
+
 }
 
 int main() {
     try {
+        test_inferred_tools();
         mcp::Server server{"test", "1"};
         int called = 0;
         server.add_tool("small", "bounded integer", mcp::arguments(mcp::arg<std::uint8_t>("n").maximum(240)),

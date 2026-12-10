@@ -47,4 +47,8 @@ using ::mcp::argument_descriptor;
 using ::mcp::argument_pack;
 using ::mcp::arg;
 using ::mcp::arguments;
+using ::mcp::argument_names;
+using ::mcp::args;
+using ::mcp::function_traits;
+using ::mcp::callable_traits;
 }

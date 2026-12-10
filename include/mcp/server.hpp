@@ -2,6 +2,7 @@
 
 #include <mcp/api.hpp>
 #include <mcp/arguments.hpp>
+#include <mcp/callable.hpp>
 
 #include <functional>
 #include <memory>
@@ -48,6 +49,11 @@ MCP_CORE_API Json rpc_error(Json id, int code, std::string message);
 MCP_CORE_API Json parse_message(std::string_view bytes, std::size_t max_depth = 64);
 
 namespace detail {
+
+template<class F, std::size_t N>
+concept InferableCallable = MatchingArity<callable_traits<F>, N>
+    && std::constructible_from<std::decay_t<F>, F>
+    && accepts_decoded_args<std::decay_t<F>&>(typename callable_traits<F>::parameter_types{});
 
 struct ResultContract {
     std::optional<Json> schema;
@@ -139,6 +145,42 @@ public:
         };
         return add_raw_tool(std::move(name), std::move(description), std::move(input),
                             std::move(handler), std::move(output.schema));
+    }
+
+    template<std::size_t N, class F>
+        requires detail::InferableCallable<F, N>
+    Server& tool(std::string name, std::string description, const argument_names<N>& names, F&& callback) {
+        if constexpr (std::is_pointer_v<std::remove_cvref_t<F>>) {
+            if (callback == nullptr) throw std::invalid_argument("tool callback must not be null");
+        }
+        auto inferred = detail::inferred_arguments<callable_traits<F>>(names, std::make_index_sequence<N>{});
+        return add_tool(std::move(name), std::move(description), std::move(inferred),
+                        std::forward<F>(callback));
+    }
+
+    template<std::size_t N, class F>
+        requires detail::InferableCallable<F, N>
+    Server& tool(std::string name, const argument_names<N>& names, F&& callback) {
+        return tool(std::move(name), {}, names, std::forward<F>(callback));
+    }
+
+    template<std::size_t N, class Object, class Member>
+        requires std::is_member_function_pointer_v<Member>
+            && detail::MatchingArity<function_traits<Member>, N>
+            && std::constructible_from<std::decay_t<Object>, Object>
+            && (detail::accepts_decoded_args<Member, std::decay_t<Object>&>(
+                typename function_traits<Member>::parameter_types{}))
+    Server& tool(std::string name, std::string description, const argument_names<N>& names,
+                 Object&& receiver, Member member) {
+        if (member == nullptr) throw std::invalid_argument("tool callback must not be null");
+        using Owner = typename function_traits<Member>::class_type;
+        if constexpr (!std::is_base_of_v<Owner, std::decay_t<Object>>
+                      && requires { { receiver == nullptr } -> std::convertible_to<bool>; }) {
+            if (receiver == nullptr) throw std::invalid_argument("tool receiver must not be null");
+        }
+        auto inferred = detail::inferred_arguments<function_traits<Member>>(names, std::make_index_sequence<N>{});
+        return add_tool(std::move(name), std::move(description), std::move(inferred),
+                        std::bind_front(member, std::forward<Object>(receiver)));
     }
 
     // Registration freezes at the first dispatch. Session is caller-owned and
