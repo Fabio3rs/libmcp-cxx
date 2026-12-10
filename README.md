@@ -7,6 +7,9 @@ been tested in production. The API and ABI are still evolving. Development
 used assistance from large language model (LLM) agents. The project is
 licensed under the [MIT License](LICENSE).
 
+libmcp-cxx is an independent project with no affiliation with the official
+MCP SDKs. It uses the official Python SDK for interoperability testing.
+
 The C++23 SDK provides an MCP server and client. C++ descriptors define tool
 schemas, codecs, and validation. Clients can share typed contracts with the
 server or discover and call remote tools dynamically. The SDK supports stdio
