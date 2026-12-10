@@ -89,6 +89,52 @@ struct ArrayWriter {
     void write_integer(int value) { output.at(index.value()) = value; }
 };
 
+using Entries = std::vector<std::pair<std::string, std::optional<int>>>;
+
+struct ObjectReader {
+    std::span<const Entries::value_type> entries;
+    std::optional<int> scalar;
+    std::string location = "$";
+    std::size_t position = 0;
+
+    void begin_object() { position = 0; }
+    std::optional<std::pair<std::string_view, ObjectReader>> next_member() {
+        if (position == entries.size()) return std::nullopt;
+        const auto& [name, value] = entries[position++];
+        return std::pair{std::string_view(name), ObjectReader{{}, value, property_path(name)}};
+    }
+    const std::string& path() const { return location; }
+    std::string property_path(std::string_view name) const { return location + "." + std::string(name); }
+    bool try_read_null() const { return !scalar.has_value(); }
+
+    template<std::same_as<int> T>
+    T read_integer() const { return scalar.value(); }
+};
+
+struct ObjectWriter {
+    Entries& entries;
+    std::string location = "$";
+    std::optional<std::size_t> slot;
+
+    void begin_object() { entries.clear(); }
+    ObjectWriter member(std::string_view name) {
+        entries.emplace_back(std::string(name), std::nullopt);
+        return {entries, property_path(name), entries.size() - 1};
+    }
+    void end_object() {}
+    const std::string& path() const { return location; }
+    std::string property_path(std::string_view name) const { return location + "." + std::string(name); }
+    void write_null() { entries.at(slot.value()).second.reset(); }
+    void write_integer(int value) { entries.at(slot.value()).second = value; }
+};
+
+struct RecordIo {
+    int count;
+    std::optional<int> limit;
+    int input_only;
+    int output_only = 9;
+};
+
 struct UnsupportedCodec {};
 
 struct HiddenValue { std::unique_ptr<int> secret = std::make_unique<int>(73); };
@@ -171,6 +217,20 @@ static_assert(mcp::Encodable<std::array<std::optional<int>, 2>, ArrayWriter>);
 static_assert(!mcp::Decodable<std::vector<int>, IntegerChannel>);
 static_assert(!mcp::Decodable<std::vector<double>, ArrayReader>);
 static_assert(!mcp::SchemaProvider<std::vector<UnsupportedCodec>>);
+
+template<>
+struct mcp::reflect<RecordIo> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&RecordIo::count>("count").alias("n").minimum(1).default_value(2),
+        mcp::field<&RecordIo::limit>("limit").omittable(),
+        mcp::field<&RecordIo::input_only>("input").input_only(),
+        mcp::field<&RecordIo::output_only>("output").output_only(),
+    };
+};
+
+static_assert(mcp::Decodable<RecordIo, ObjectReader>);
+static_assert(mcp::Encodable<RecordIo, ObjectWriter>);
+static_assert(!mcp::Decodable<RecordIo, IntegerChannel>);
 
 template<>
 struct mcp::reflect<Address> {
@@ -292,6 +352,28 @@ struct mcp::codec<Port> {
 int main() {
     try {
         using mcp::Json;
+        const Entries record_data{{"input", 4}, {"n", 3}, {"limit", std::nullopt}};
+        ObjectReader object_reader{record_data};
+        const auto typed_record = mcp::read_value<RecordIo>(object_reader);
+        check(typed_record.count == 3 && !typed_record.limit && typed_record.input_only == 4,
+              "reflected reader resolves aliases and null without JSON");
+        Entries record_output;
+        ObjectWriter object_writer{record_output};
+        mcp::write_value(object_writer, typed_record);
+        check(record_output == Entries{{"count", 3}, {"output", 9}},
+              "reflected writer uses canonical names and output policies without JSON");
+        const Entries with_default{{"input", 4}};
+        ObjectReader default_reader{with_default};
+        check(mcp::read_value<RecordIo>(default_reader).count == 2, "reflected reader fills defaults");
+        const Entries duplicate{{"input", 4}, {"count", 3}, {"n", 3}};
+        ObjectReader duplicate_reader{duplicate};
+        rejects([&] { (void)mcp::read_value<RecordIo>(duplicate_reader); }, "multiple names supplied");
+        const Entries unexpected{{"input", 4}, {"output", 3}};
+        ObjectReader unexpected_reader{unexpected};
+        rejects([&] { (void)mcp::read_value<RecordIo>(unexpected_reader); }, "$.output");
+        const Entries out_of_bounds{{"input", 4}, {"n", 0}};
+        ObjectReader bounds_reader{out_of_bounds};
+        rejects([&] { (void)mcp::read_value<RecordIo>(bounds_reader); }, "$.n");
         const std::array<std::optional<int>, 2> elements{7, std::nullopt};
         ArrayReader sequence_reader{elements, std::nullopt};
         const auto sequence = mcp::read_value<std::vector<std::optional<int>>>(sequence_reader);

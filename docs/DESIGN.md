@@ -153,8 +153,20 @@ O writer abre a sequência com a contagem de elementos, obtém cada
 writer filho com `append_element()` e conclui com `end_array()`.
 O filho é usado antes de avançar a sequência. Codecs legados que
 recebem e devolvem `mcp::Json` também funcionam como elementos de
-containers no backend JSON. Objetos refletidos e `presence<T>`
-continuam usando sua implementação JSON existente.
+containers no backend JSON.
+
+Objetos refletidos usam `begin_object()` e `next_member()` para ler
+as propriedades na ordem em que chegam. Cada item fornece a chave e
+um reader filho. A chave é usada antes de consumir o valor. O codec
+rastreia os descritores já vistos para rejeitar duplicatas e aliases
+simultâneos, e aplica defaults aos membros ausentes ao final. Na escrita,
+usa `begin_object()`, `member(name)` e `end_object()`. Reader e writer
+fornecem `path()` e `property_path(name)` para diagnósticos. Um reader
+pode oferecer `peek_number()` para validar limites antes do arredondamento.
+
+A navegação JSON fica no adaptador. `presence<T>` e os argumentos
+nomeados ainda usam suas interfaces JSON. A validação de valores e
+defaults é compartilhada entre argumentos nomeados e structs.
 
 ## Política de conversão
 

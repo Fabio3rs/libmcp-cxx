@@ -18,6 +18,10 @@ long double json_number_bound() {
                     static_cast<long double>(std::numeric_limits<Json::number_float_t>::max()));
 }
 
+inline std::string member_path(const std::string& parent, std::string_view member) {
+    return parent + "[" + Json(std::string(member)).dump() + "]";
+}
+
 class JsonValueReader {
 public:
     JsonValueReader(const Json& value, std::string path) : value_(value), path_(std::move(path)) {}
@@ -34,6 +38,26 @@ public:
         if (array_index_ == value_.size()) return std::nullopt;
         const auto index = array_index_++;
         return JsonValueReader(value_.at(index), path_ + "[" + std::to_string(index) + "]");
+    }
+
+    void begin_object() {
+        if (!value_.is_object()) throw error("expected object");
+        member_ = value_.begin();
+    }
+
+    std::optional<std::pair<std::string_view, JsonValueReader>> next_member() {
+        if (member_ == value_.end()) return std::nullopt;
+        auto current = member_++;
+        const auto& key = current.key();
+        return std::pair{std::string_view(key), JsonValueReader(current.value(), property_path(key))};
+    }
+
+    const std::string& path() const noexcept { return path_; }
+    std::string property_path(std::string_view name) const { return member_path(path_, name); }
+
+    std::optional<long double> peek_number() const {
+        if (value_.is_number()) return value_.get<long double>();
+        return std::nullopt;
     }
 
     ValidationError error(std::string message) const {
@@ -109,11 +133,24 @@ private:
     const Json& value_;
     std::string path_;
     std::size_t array_index_ = 0;
+    Json::const_iterator member_;
 };
 
 class JsonValueWriter {
 public:
-    explicit JsonValueWriter(Json& output) : output_(output) {}
+    explicit JsonValueWriter(Json& output, std::string path = "$")
+        : output_(output), path_(std::move(path)) {}
+
+    const std::string& path() const noexcept { return path_; }
+    std::string property_path(std::string_view name) const { return member_path(path_, name); }
+
+    void begin_object() { output_ = Json::object(); }
+
+    JsonValueWriter member(std::string_view name) {
+        return JsonValueWriter(output_[name], property_path(name));
+    }
+
+    void end_object() const noexcept {}
 
     void write_null() { output_ = nullptr; }
 
@@ -123,7 +160,8 @@ public:
     }
 
     JsonValueWriter append_element() {
-        return JsonValueWriter(output_.emplace_back());
+        const auto index = output_.size();
+        return JsonValueWriter(output_.emplace_back(), path_ + "[" + std::to_string(index) + "]");
     }
 
     void end_array() const noexcept {}
@@ -148,15 +186,16 @@ public:
     void write_number(T value) {
         const auto wide = static_cast<long double>(value);
         if (!std::isfinite(wide) || wide < -json_number_bound<T>() || wide > json_number_bound<T>()) {
-            throw ValidationError("$", "output number is non-finite or out of JSON range");
+            throw ValidationError(path_, "output number is non-finite or out of JSON range");
         }
         const auto result = static_cast<Json::number_float_t>(value);
-        if (value != 0 && result == 0) throw ValidationError("$", "output number underflows the JSON number type");
+        if (value != 0 && result == 0) throw ValidationError(path_, "output number underflows the JSON number type");
         output_ = result;
     }
 
 private:
     Json& output_;
+    std::string path_;
 };
 
 template<class T, class BackendCodec = scalar_codec<T>>

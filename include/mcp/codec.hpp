@@ -1,6 +1,7 @@
 #pragma once
 
 #include <mcp/detail/json_value_io.hpp>
+#include <mcp/detail/object_codec.hpp>
 #include <mcp/detail/sequence_codec.hpp>
 #include <mcp/reflection.hpp>
 #include <mcp/types.hpp>
@@ -19,8 +20,6 @@
 #include <vector>
 
 namespace mcp {
-
-enum class SchemaDirection { Input, Output };
 
 // JSON schema, reading, and writing are independently detectable.
 template<class T>
@@ -58,10 +57,6 @@ public:
 private:
     SchemaDirection previous_;
 };
-
-inline std::string member_path(const std::string& parent, std::string_view member) {
-    return parent + "[" + Json(std::string(member)).dump() + "]";
-}
 
 } // namespace detail
 
@@ -174,28 +169,6 @@ struct codec<std::array<T, N>> : detail::json_value_codec<std::array<T, N>, deta
 namespace detail {
 
 template<class Descriptor>
-concept BoundedDescriptor = requires(const Descriptor& descriptor) {
-    typename Descriptor::constraint_type;
-    descriptor.constraints.lower;
-    descriptor.constraints.upper;
-};
-
-template<class Descriptor>
-void validate_descriptor_bounds(const Descriptor& descriptor) {
-    if constexpr (BoundedDescriptor<Descriptor>) {
-        const auto& [lower, upper] = descriptor.constraints;
-        if constexpr (std::floating_point<typename Descriptor::constraint_type>) {
-            if ((lower && !std::isfinite(*lower)) || (upper && !std::isfinite(*upper))) {
-                throw std::logic_error("non-finite bound for field or argument: " + descriptor.name);
-            }
-        }
-        if (lower && upper && *lower > *upper) {
-            throw std::logic_error("minimum exceeds maximum for field or argument: " + descriptor.name);
-        }
-    }
-}
-
-template<class Descriptor>
 void apply_descriptor_schema(Json& schema, const Descriptor& descriptor) {
     if constexpr (BoundedDescriptor<Descriptor>) {
         const auto& [lower, upper] = descriptor.constraints;
@@ -203,94 +176,6 @@ void apply_descriptor_schema(Json& schema, const Descriptor& descriptor) {
         if (lower) schema[length ? "minLength" : "minimum"] = mcp::encode(*lower);
         if (upper) schema[length ? "maxLength" : "maximum"] = mcp::encode(*upper);
     }
-}
-
-template<class Descriptor, class Value>
-void validate_descriptor_value(const Descriptor& descriptor, const Value& value, const std::string& path) {
-    if constexpr (BoundedDescriptor<Descriptor>) {
-        if constexpr (is_optional_v<Value> || is_presence_v<Value>) {
-            if (value.has_value()) validate_descriptor_value(descriptor, value.value(), path);
-        } else {
-            const auto& [lower, upper] = descriptor.constraints;
-            if (!lower && !upper) return;
-            if constexpr (std::same_as<Value, std::string>) {
-                // Wire strings are decoded UTF-8. JSON Schema counts code points,
-                // so UTF-8 continuation bytes do not contribute to length.
-                const auto length = static_cast<std::size_t>(std::count_if(value.begin(), value.end(),
-                    [](unsigned char byte) { return (byte & 0xc0) != 0x80; }));
-                if (lower && length < *lower) throw ValidationError(path, "string is shorter than minLength");
-                if (upper && length > *upper) throw ValidationError(path, "string is longer than maxLength");
-            } else {
-                if (lower && value < *lower) throw ValidationError(path, "value is below minimum");
-                if (upper && value > *upper) throw ValidationError(path, "value is above maximum");
-            }
-        }
-    }
-}
-
-template<class D>
-inline constexpr bool accepts_input_v = [] {
-    if constexpr (requires { D::accepts_input; }) return D::accepts_input;
-    return true;
-}();
-
-template<class D>
-inline constexpr bool produces_output_v = [] {
-    if constexpr (requires { D::produces_output; }) return D::produces_output;
-    return true;
-}();
-
-template<class D>
-constexpr bool participates(SchemaDirection direction) {
-    return direction == SchemaDirection::Input ? accepts_input_v<D> : produces_output_v<D>;
-}
-
-template<class D>
-bool output_required(const D& descriptor) {
-    using T = typename D::value_type;
-    if constexpr (is_presence_v<T>) {
-        return descriptor.required();
-    } else if constexpr (is_optional_v<T>) {
-        return !descriptor.allow_omission || descriptor.default_value_storage.has_value();
-    }
-    return true;
-}
-
-template<class D>
-std::span<const std::string> input_aliases(const D& descriptor) {
-    if constexpr (requires { std::span<const std::string>{descriptor.aliases}; }) {
-        return descriptor.aliases;
-    }
-    return {};
-}
-
-template<class D>
-bool matches_input_name(const D& descriptor, std::string_view name) {
-    const auto aliases = input_aliases(descriptor);
-    return descriptor.name == name || std::find(aliases.begin(), aliases.end(), name) != aliases.end();
-}
-
-template<class Tuple>
-void validate_descriptors(const Tuple& descriptors, SchemaDirection direction) {
-    std::vector<std::string_view> names;
-    const auto add_name = [&](std::string_view name) {
-        if (name.empty()) throw std::logic_error("field and argument names must not be empty");
-        if (std::find(names.begin(), names.end(), name) != names.end()) {
-            throw std::logic_error("duplicate field or argument name: " + std::string(name));
-        }
-        names.emplace_back(name);
-    };
-    std::apply([&](const auto&... descriptor) {
-        ([&] {
-            using D = std::remove_cvref_t<decltype(descriptor)>;
-            if (!participates<D>(direction)) return;
-            add_name(descriptor.name);
-            if (direction == SchemaDirection::Input) {
-                for (const auto& alias : input_aliases(descriptor)) add_name(alias);
-            }
-            validate_descriptor_bounds(descriptor);
-        }(), ...);
-    }, descriptors);
 }
 
 template<class Tuple>
@@ -360,7 +245,6 @@ void validate_object_members(const Json& value, const Tuple& descriptors, const 
 
 template<class Descriptor>
 typename Descriptor::value_type read_member(const Json& object, const Descriptor& descriptor, const std::string& path) {
-    using value_type = typename Descriptor::value_type;
     auto found = object.find(descriptor.name);
     for (const auto& alias : input_aliases(descriptor)) {
         const auto candidate = object.find(alias);
@@ -372,77 +256,18 @@ typename Descriptor::value_type read_member(const Json& object, const Descriptor
     }
     const auto field_path = member_path(path, found == object.end() ? descriptor.name : found.key());
     if (found != object.end()) {
-        auto value = mcp::decode<value_type>(*found, field_path);
-        if constexpr (BoundedDescriptor<Descriptor>) {
-            if constexpr (std::floating_point<typename Descriptor::constraint_type>) {
-                // Check the wire number before rounding can move it onto an inclusive bound.
-                if (found->is_number()) {
-                    validate_descriptor_value(descriptor, found->template get<long double>(), field_path);
-                }
-            }
-        }
-        validate_descriptor_value(descriptor, value, field_path);
-        return value;
+        JsonValueReader reader(*found, field_path);
+        return read_descriptor_value(descriptor, reader);
     }
-    if (descriptor.default_value_storage) {
-        validate_descriptor_value(descriptor, *descriptor.default_value_storage, field_path);
-        return *descriptor.default_value_storage;
-    }
-    if constexpr (is_optional_v<value_type>) {
-        if (descriptor.allow_omission) return std::nullopt;
-    }
-    if constexpr (is_presence_v<value_type>) {
-        if (descriptor.allow_omission) return {};
-    }
-    throw ValidationError(field_path, "required property is missing");
+    return read_missing_member(descriptor, field_path);
 }
 
 } // namespace detail
 
 template<Reflected T>
-struct codec<T> {
+struct codec<T> : detail::json_value_codec<T, detail::reflected_codec<T>> {
     static Json schema(SchemaDirection direction = detail::active_schema_direction) {
         return detail::object_schema(describe<T>(), direction);
-    }
-    static T decode(const Json& value, std::string path) {
-        static_assert(std::default_initializable<T>, "reflected input types must be default constructible");
-        detail::validate_object_members(value, describe<T>(), path);
-        T result{};
-        visit_fields(result, [&](const auto& descriptor, auto& member) {
-            if constexpr (detail::accepts_input_v<std::remove_cvref_t<decltype(descriptor)>>) {
-                member = detail::read_member(value, descriptor, path);
-            }
-        });
-        return result;
-    }
-    static Json encode(const T& value) {
-        detail::validate_descriptors(describe<T>(), SchemaDirection::Output);
-        auto result = Json::object();
-        visit_fields(value, [&](const auto& descriptor, const auto& member) {
-            using D = std::remove_cvref_t<decltype(descriptor)>;
-            if constexpr (detail::produces_output_v<D>) {
-                using V = typename D::value_type;
-                if constexpr (is_optional_v<V>) {
-                    // An explicit null overrides a default, so preserve it.
-                    if (!member && !detail::output_required(descriptor)) return;
-                }
-                if constexpr (detail::is_presence_v<V>) {
-                    if (member.is_missing()) {
-                        if (detail::output_required(descriptor)) {
-                            throw ValidationError(detail::member_path("$", descriptor.name), "required property is missing");
-                        }
-                        return;
-                    }
-                }
-                if constexpr (detail::BoundedDescriptor<D>) {
-                    if (descriptor.constraints.lower || descriptor.constraints.upper) {
-                        detail::validate_descriptor_value(descriptor, member, detail::member_path("$", descriptor.name));
-                    }
-                }
-                result[descriptor.name] = mcp::encode(member);
-            }
-        });
-        return result;
     }
 };
 
