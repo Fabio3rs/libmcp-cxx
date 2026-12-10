@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import os
+import struct
 import sys
 from contextlib import asynccontextmanager
 from importlib.metadata import version
@@ -186,6 +187,73 @@ async def run_matrix(connection):
         await matrix(session)
 
 
+@st.composite
+def compound_arguments(draw):
+    signed = st.integers(-32768, 32767)
+    unsigned = st.integers(0, 65535)
+    optional_unsigned = st.one_of(st.none(), unsigned)
+    values = {
+        "amplitude": draw(st.floats(width=32, allow_nan=False, allow_infinity=False)),
+        "position": [draw(st.sampled_from(("exact", "rounded"))), draw(st.lists(signed, max_size=6))],
+        "channels": draw(st.dictionaries(st.text(max_size=8),
+                                         st.lists(optional_unsigned, min_size=2, max_size=2), max_size=4)),
+        "detail": draw(st.one_of(st.integers(0, 2**32 - 1).map(lambda value: ["number", value]),
+                                 st.text(max_size=16).map(lambda value: ["text", value]))),
+    }
+    mutation = draw(st.sampled_from((None, None, "enum", "signed", "array", "unsigned", "tag", "float-bool")))
+    if mutation == "enum":
+        values["position"][0] = "unknown"
+    elif mutation == "signed":
+        values["position"][1].append(draw(st.sampled_from((-32769, 32768, True, 0.5))))
+    elif mutation == "array":
+        values["channels"]["test"] = [None]
+    elif mutation == "unsigned":
+        values["channels"]["test"] = [None, draw(st.sampled_from((-1, 65536, False)))]
+    elif mutation == "tag":
+        values["detail"] = draw(st.sampled_from((["missing", 1], ["number", 2**32], ["text", 1])))
+    elif mutation == "float-bool":
+        values["amplitude"] = False
+    return values, mutation is None
+
+
+def fuzz_compound_codecs(connect, hypothesis_settings, run_seed):
+    @hypothesis_settings
+    @given(case=compound_arguments())
+    def exercise(case):
+        arguments, valid = case
+        assert input_schema.is_valid(arguments) == valid, arguments
+        result = portal.call(call, session, "echo_values", arguments)
+        assert bool(result.is_error) == (not valid), arguments
+        assert result.structured_content == (arguments if valid else None), arguments
+        if valid:
+            output_schema.validate(result.structured_content)
+
+    async def check_float_boundaries(session):
+        arguments = {"amplitude": 0.1, "position": ["exact", [-32768, 32767]],
+                     "channels": {"λ\x00": [None, 65535]}, "detail": ["number", 2**32 - 1]}
+        rounded, = struct.unpack("f", struct.pack("f", arguments["amplitude"]))
+        result = await call(session, "echo_values", arguments)
+        assert not result.is_error and result.structured_content == (arguments | {"amplitude": rounded})
+        assert (await call(session, "echo_values", arguments | {"amplitude": 1e39})).is_error
+        # A finite value that underflows float still satisfies the numeric schema.
+        underflow = arguments | {"amplitude": 1e-50}
+        assert input_schema.is_valid(underflow)
+        assert (await call(session, "echo_values", underflow)).is_error
+
+    if run_seed is not None:
+        exercise = seed(run_seed)(exercise)
+    with start_blocking_portal() as portal:
+        with portal.wrap_async_context_manager(open_session(connect())) as session:
+            tool, = portal.call(session.list_tools).tools
+            assert tool.name == "echo_values"
+            Draft202012Validator.check_schema(tool.input_schema)
+            Draft202012Validator.check_schema(tool.output_schema)
+            input_schema = Draft202012Validator(tool.input_schema)
+            output_schema = Draft202012Validator(tool.output_schema)
+            portal.call(check_float_boundaries, session)
+            exercise()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("transport", choices=("stdio", "http"))
@@ -193,6 +261,7 @@ def main():
     parser.add_argument("--profile", choices=PROFILES,
                         default=os.environ.get("MCP_PYTHON_TEST_PROFILE", "quick"))
     parser.add_argument("--seed", type=int)
+    parser.add_argument("--codec-fixture", action="store_true")
     args = parser.parse_args()
     assert version("mcp") == SDK_VERSION, f"Expected official MCP SDK {SDK_VERSION}"
 
@@ -200,6 +269,15 @@ def main():
         if args.transport == "stdio":
             return stdio_client(StdioServerParameters(command=args.executable))
         return http_streams(args.executable)
+
+    deterministic = args.profile == "quick" and args.seed is None
+    database = {"database": None} if deterministic or args.seed is not None else {}
+    hypothesis_settings = settings(max_examples=PROFILES[args.profile], deadline=None, print_blob=True,
+                                   derandomize=deterministic, **database)
+    if args.codec_fixture:
+        fuzz_compound_codecs(connect, hypothesis_settings, args.seed)
+        print(f"{args.transport}: official SDK compound codec properties passed")
+        return
 
     asyncio.run(run_matrix(connect()))
 
@@ -214,11 +292,7 @@ def main():
         st.text(max_size=12),
     )
 
-    deterministic = args.profile == "quick" and args.seed is None
-    database = {"database": None} if deterministic or args.seed is not None else {}
-
-    @settings(max_examples=PROFILES[args.profile], deadline=None, print_blob=True,
-              derandomize=deterministic, **database)
+    @hypothesis_settings
     @example(a=INT32_MIN, b=INT32_MAX, message="",
              search=({"q": "", "limit": 0}, {"matches": [], "count": 0}))
     @example(a=float(INT32_MIN), b=float(INT32_MAX), message="a\x00\n😀",

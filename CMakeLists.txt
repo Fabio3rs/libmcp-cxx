@@ -194,6 +194,11 @@ if(MCP_BUILD_TESTS)
       message(FATAL_ERROR "MCP_TEST_PYTHON_SDK requires MCP_BUILD_EXAMPLES")
     endif()
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    add_executable(mcp_sdk_codec_fixture tests/sdk_codec_server.cpp)
+    target_link_libraries(mcp_sdk_codec_fixture PRIVATE mcp::stdio)
+    add_test(NAME python_codec_stdio COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" stdio $<TARGET_FILE:mcp_sdk_codec_fixture> --codec-fixture)
+    set_tests_properties(python_codec_stdio PROPERTIES LABELS python_sdk TIMEOUT 1800)
     add_test(NAME python_sdk_stdio COMMAND "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" stdio $<TARGET_FILE:mcp_typed_stdio>)
     add_test(NAME cpp_client_sdk COMMAND "${Python3_EXECUTABLE}"
@@ -202,6 +207,11 @@ if(MCP_BUILD_TESTS)
     set_tests_properties(cpp_client_sdk PROPERTIES LABELS python_sdk TIMEOUT 60)
     set_tests_properties(python_sdk_stdio PROPERTIES LABELS python_sdk TIMEOUT 1800)
     if(MCP_ENABLE_HTTP)
+      target_link_libraries(mcp_sdk_codec_fixture PRIVATE mcp::http)
+      target_compile_definitions(mcp_sdk_codec_fixture PRIVATE MCP_CODEC_FIXTURE_HTTP)
+      add_test(NAME python_codec_http COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/python_sdk.py" http $<TARGET_FILE:mcp_sdk_codec_fixture> --codec-fixture)
+      set_tests_properties(python_codec_http PROPERTIES LABELS python_sdk TIMEOUT 1800)
       add_test(NAME cpp_http_client_sdk COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/cpp_client_sdk.py" --http
         $<TARGET_FILE:mcp_http_client_demo> $<TARGET_FILE:mcp_http_server>)

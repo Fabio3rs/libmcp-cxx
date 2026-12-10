@@ -1,0 +1,70 @@
+#include <mcp/stdio.hpp>
+
+#if defined(MCP_CODEC_FIXTURE_HTTP)
+#include <mcp/http.hpp>
+#endif
+
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <variant>
+#include <vector>
+
+enum class Mode { exact, rounded };
+using Detail = std::variant<std::uint32_t, std::string>;
+
+struct Values {
+    float amplitude;
+    std::tuple<Mode, std::vector<std::int16_t>> position;
+    std::map<std::string, std::array<std::optional<std::uint16_t>, 2>> channels;
+    Detail detail;
+};
+
+template<>
+struct mcp::enum_traits<Mode> {
+    inline static constexpr std::array values{
+        mcp::enum_entry{Mode::exact, "exact"}, mcp::enum_entry{Mode::rounded, "rounded"},
+    };
+};
+
+template<>
+struct mcp::variant_tags<Detail> {
+    inline static constexpr std::array<std::string_view, 2> names{"number", "text"};
+};
+
+template<>
+struct mcp::reflect<Values> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&Values::amplitude>("amplitude"),
+        mcp::field<&Values::position>("position"),
+        mcp::field<&Values::channels>("channels"),
+        mcp::field<&Values::detail>("detail"),
+    };
+};
+
+int main(int argc, char** argv) {
+    auto server = std::make_shared<mcp::Server>("codec-fixture", "1");
+    server->add_tool<Values>("echo_values", "Round-trip typed values", [](Values value) { return value; });
+    if (argc == 1) return mcp::run_stdio(*server);
+#if defined(MCP_CODEC_FIXTURE_HTTP)
+    if (argc == 2 && std::string_view(argv[1]) == "0") {
+        httplib::Server http;
+        http.set_tcp_nodelay(true);
+        mcp::HttpTransport transport(server);
+        transport.mount(http);
+        const auto port = http.bind_to_any_port("127.0.0.1");
+        if (port <= 0) return 1;
+        std::cerr << "MCP_HTTP_PORT=" << port << '\n' << std::flush;
+        return http.listen_after_bind() ? 0 : 1;
+    }
+#else
+    (void)argv;
+#endif
+    return 2;
+}

@@ -240,6 +240,13 @@ e serialização de callbacks mutáveis, passou em dez repetições com Clang 18
 e ThreadSanitizer no Native Lab. O TSan foi aplicado ao teste de protocolo
 em processo.
 
+Um servidor de teste dedicado amplia a matriz Python em ambos os transportes.
+Ele ecoa uma struct com `float`, enum, tupla, vetor, mapa, array fixo,
+optional e variante com tag. O Hypothesis gera valores válidos e mutações
+com tipo, aridade, tag ou faixa incorretos. Um validador Draft 2020-12
+confere os schemas anunciados, e o teste compara a saída com a entrada.
+Casos explícitos verificam arredondamento para `float`, overflow e underflow.
+
 ### Módulo instalado e launcher
 
 Em 2026-12-10, o Native Lab compilou e executou consumidores CMake de
