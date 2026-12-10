@@ -3,6 +3,7 @@
 #include <mcp/detail/alternative_codec.hpp>
 #include <mcp/detail/json_value_io.hpp>
 #include <mcp/detail/object_codec.hpp>
+#include <mcp/detail/schema_json.hpp>
 #include <mcp/detail/sequence_codec.hpp>
 #include <mcp/reflection.hpp>
 #include <mcp/types.hpp>
@@ -28,6 +29,8 @@ namespace mcp {
 // JSON schema, reading, and writing are independently detectable.
 template<class T>
 concept SchemaProvider = requires {
+    { codec<std::remove_cvref_t<T>>::make_schema(SchemaDirection::Input) } -> std::same_as<Schema>;
+} || requires {
     { codec<std::remove_cvref_t<T>>::schema(SchemaDirection::Input) } -> std::same_as<Json>;
 } || requires {
     { codec<std::remove_cvref_t<T>>::schema() } -> std::same_as<Json>;
@@ -47,7 +50,7 @@ struct SchemaFrame {
 struct SchemaContext {
     std::vector<SchemaFrame> active;
     std::vector<SchemaFrame> defined;
-    Json definitions;
+    std::vector<SchemaDefinition> definitions;
     std::size_t next_id = 0;
 };
 
@@ -85,17 +88,7 @@ template<class Generator>
 Json schema_document(SchemaDirection direction, Generator&& generate) {
     schema_document_scope document(direction);
     auto root = std::forward<Generator>(generate)();
-    auto& definitions = document.context.definitions;
-    if (definitions.empty()) return root;
-    if (!root.is_object()) throw std::logic_error("recursive schema requires an object document");
-    if (!root.contains("$defs")) root["$defs"] = Json::object();
-    auto& existing = root["$defs"];
-    if (!existing.is_object()) throw std::logic_error("schema $defs must be an object");
-    for (auto& [name, definition] : definitions.items()) {
-        if (existing.contains(name)) throw std::logic_error("duplicate schema definition: " + name);
-        existing[name] = std::move(definition);
-    }
-    return root;
+    return schema_with_definitions(std::move(root), document.context.definitions);
 }
 
 class schema_frame_scope {
@@ -117,7 +110,7 @@ inline std::string schema_definition_name(std::size_t id) {
 }
 
 template<class Generator>
-Json schema_node(const void* type, SchemaDirection direction, Generator&& generate) {
+Schema schema_node(const void* type, SchemaDirection direction, Generator&& generate) {
     auto& context = *active_schema_context;
     const auto matches = [&](const SchemaFrame& frame) {
         return frame.type == type && frame.direction == direction;
@@ -125,11 +118,11 @@ Json schema_node(const void* type, SchemaDirection direction, Generator&& genera
     if (const auto active = std::find_if(context.active.begin(), context.active.end(), matches);
         active != context.active.end()) {
         if (!active->definition) active->definition = context.next_id++;
-        return {{"$ref", "#/$defs/" + schema_definition_name(*active->definition)}};
+        return Schema{ReferenceSchema{schema_definition_name(*active->definition)}};
     }
     if (const auto defined = std::find_if(context.defined.begin(), context.defined.end(), matches);
         defined != context.defined.end()) {
-        return {{"$ref", "#/$defs/" + schema_definition_name(*defined->definition)}};
+        return Schema{ReferenceSchema{schema_definition_name(*defined->definition)}};
     }
     if (context.active.size() >= 128) throw std::logic_error("schema nesting limit exceeded");
     schema_frame_scope frame_scope(context, type, direction);
@@ -137,28 +130,46 @@ Json schema_node(const void* type, SchemaDirection direction, Generator&& genera
     auto node = std::forward<Generator>(generate)();
     const auto& frame = context.active.back();
     if (frame.definition) {
-        context.definitions[schema_definition_name(*frame.definition)] = node;
+        context.definitions.push_back({schema_definition_name(*frame.definition), node});
         context.defined.push_back(frame);
     }
     return node;
 }
 
+template<SchemaProvider T>
+Schema schema_value(SchemaDirection direction = active_schema_direction) {
+    using U = std::remove_cvref_t<T>;
+    return schema_node(&schema_type_token<U>, direction, [&] {
+        if constexpr (requires { { codec<U>::make_schema(direction) } -> std::same_as<Schema>; }) {
+            return codec<U>::make_schema(direction);
+        } else if constexpr (requires { { codec<U>::schema(direction) } -> std::same_as<Json>; }) {
+            return Schema{LegacyJsonSchema{codec<U>::schema(direction).dump()}};
+        } else {
+            return Schema{LegacyJsonSchema{codec<U>::schema().dump()}};
+        }
+    });
+}
+
+template<class T>
+SchemaNumber schema_number(T value) {
+    if constexpr (std::floating_point<T>) return static_cast<long double>(value);
+    else if constexpr (std::is_signed_v<T>) return static_cast<std::int64_t>(value);
+    else return static_cast<std::uint64_t>(value);
+}
+
 } // namespace detail
 
 template<SchemaProvider T>
+[[nodiscard]] SchemaDocument schema_model(SchemaDirection direction = SchemaDirection::Input) {
+    detail::schema_document_scope document(direction);
+    auto root = detail::schema_value<T>(direction);
+    return {std::move(root), std::move(document.context.definitions)};
+}
+
+template<SchemaProvider T>
 [[nodiscard]] Json schema(SchemaDirection direction) {
-    using U = std::remove_cvref_t<T>;
-    const auto generate = [&] {
-        return detail::schema_node(&detail::schema_type_token<U>, direction, [&] {
-            if constexpr (requires { { codec<U>::schema(direction) } -> std::same_as<Json>; }) {
-                return codec<U>::schema(direction);
-            } else {
-                return codec<U>::schema();
-            }
-        });
-    };
-    if (detail::active_schema_context) return generate();
-    return detail::schema_document(direction, generate);
+    if (detail::active_schema_context) return mcp::schema_json(detail::schema_value<T>(direction));
+    return mcp::schema_json(mcp::schema_model<T>(direction));
 }
 
 template<SchemaProvider T>
@@ -192,54 +203,68 @@ template<class T>
 
 template<>
 struct codec<bool> : detail::json_value_codec<bool> {
-    static Json schema() { return {{"type", "boolean"}}; }
+    static Schema make_schema(SchemaDirection) { return Schema{BooleanSchema{}}; }
+    static Json schema() { return mcp::schema<bool>(); }
 };
 
 template<std::integral T> requires (!std::same_as<T, bool>)
 struct codec<T> : detail::json_value_codec<T> {
-    static Json schema() {
-        return {{"type", "integer"}, {"minimum", std::numeric_limits<T>::lowest()},
-                {"maximum", std::numeric_limits<T>::max()}};
+    static Schema make_schema(SchemaDirection) {
+        Schema result{NumberSchema{true}};
+        result.minimum = detail::schema_number(std::numeric_limits<T>::lowest());
+        result.maximum = detail::schema_number(std::numeric_limits<T>::max());
+        return result;
     }
+    static Json schema() { return mcp::schema<T>(); }
 };
 
 template<std::floating_point T>
 struct codec<T> : detail::json_value_codec<T> {
-    static Json schema() {
-        const auto bound = static_cast<Json::number_float_t>(detail::json_number_bound<T>());
-        return {{"type", "number"}, {"minimum", -bound}, {"maximum", bound}};
+    static Schema make_schema(SchemaDirection) {
+        const auto bound = detail::json_number_bound<T>();
+        Schema result{NumberSchema{false}};
+        result.minimum = detail::schema_number(-bound);
+        result.maximum = detail::schema_number(bound);
+        return result;
     }
+    static Json schema() { return mcp::schema<T>(); }
 };
 
 template<>
 struct codec<std::string> : detail::json_value_codec<std::string> {
-    static Json schema() { return {{"type", "string"}}; }
+    static Schema make_schema(SchemaDirection) { return Schema{StringSchema{}}; }
+    static Json schema() { return mcp::schema<std::string>(); }
 };
 
 template<detail::NamedEnum E>
 struct codec<E> : detail::json_value_codec<E, detail::named_enum_codec<E>> {
-    static Json schema() {
-        auto names = Json::array();
-        for (const auto& entry : enum_traits<E>::values) names.push_back(entry.name);
-        return {{"type", "string"}, {"enum", std::move(names)}};
+    static Schema make_schema(SchemaDirection) {
+        StringSchema result;
+        for (const auto& entry : enum_traits<E>::values) result.names.emplace_back(entry.name);
+        return Schema{std::move(result)};
     }
+    static Json schema() { return mcp::schema<E>(); }
 };
 
 template<>
 struct codec<std::monostate> : detail::json_value_codec<std::monostate, detail::monostate_codec> {
-    static Json schema() { return {{"type", "null"}}; }
+    static Schema make_schema(SchemaDirection) { return Schema{NullSchema{}}; }
+    static Json schema() { return mcp::schema<std::monostate>(); }
 };
 
 template<class... Ts> requires detail::TaggedVariant<std::variant<Ts...>>
 struct codec<std::variant<Ts...>> : detail::json_value_codec<
     std::variant<Ts...>, detail::tagged_variant_codec<Ts...>> {
-    static Json schema() requires (SchemaProvider<Ts> && ...) {
+    static Schema make_schema(SchemaDirection direction) requires (SchemaProvider<Ts> && ...) {
         using Codec = detail::tagged_variant_codec<Ts...>;
-        auto alternatives = Json::array();
+        TaggedVariantSchema result;
         std::size_t index = 0;
-        (alternatives.push_back(Json{{"prefixItems", Json::array({
-                Json{{"const", Codec::names[index++]}}, mcp::schema<Ts>()})}}), ...);
-        return {{"type", "array"}, {"minItems", 2}, {"maxItems", 2}, {"oneOf", std::move(alternatives)}};
+        (result.alternatives.push_back({std::string(Codec::names[index++]),
+                                       std::make_shared<Schema>(detail::schema_value<Ts>(direction))}), ...);
+        return Schema{std::move(result)};
+    }
+    static Json schema() requires (SchemaProvider<Ts> && ...) {
+        return mcp::schema<std::variant<Ts...>>();
     }
 };
 
@@ -248,9 +273,12 @@ struct codec<untagged_variant<Ts...>> {
     using Value = untagged_variant<Ts...>;
     using Variant = decltype(Value::value);
 
-    static Json schema(SchemaDirection direction) requires (SchemaProvider<Ts> && ...) {
+    static Schema make_schema(SchemaDirection direction) requires (SchemaProvider<Ts> && ...) {
         if (direction == SchemaDirection::Output) validate_output_contract();
-        return {{"oneOf", Json::array({mcp::schema<Ts>(direction)...})}};
+        return Schema{ChoiceSchema{{detail::schema_value<Ts>(direction)...}, true}};
+    }
+    static Json schema(SchemaDirection direction) requires (SchemaProvider<Ts> && ...) {
+        return mcp::schema<Value>(direction);
     }
 
     static Value decode(const Json& value, std::string path)
@@ -318,47 +346,59 @@ private:
 
 template<class T>
 struct codec<std::optional<T>> : detail::json_value_codec<std::optional<T>, detail::optional_codec<T>> {
-    static Json schema() requires SchemaProvider<T> {
-        return {{"anyOf", Json::array({mcp::schema<T>(), Json{{"type", "null"}}})}};
+    static Schema make_schema(SchemaDirection direction) requires SchemaProvider<T> {
+        return Schema{ChoiceSchema{{detail::schema_value<T>(direction), Schema{NullSchema{}}}, false}};
     }
+    static Json schema() requires SchemaProvider<T> { return mcp::schema<std::optional<T>>(); }
 };
 
 template<class T>
 struct codec<presence<T>> : detail::json_value_codec<presence<T>, detail::presence_codec<T>> {
-    static Json schema() requires SchemaProvider<T> {
-        return codec<std::optional<T>>::schema();
+    static Schema make_schema(SchemaDirection direction) requires SchemaProvider<T> {
+        return codec<std::optional<T>>::make_schema(direction);
     }
+    static Json schema() requires SchemaProvider<T> { return mcp::schema<presence<T>>(); }
 };
 
 template<class T, class Allocator>
 struct codec<std::vector<T, Allocator>> : detail::json_value_codec<
     std::vector<T, Allocator>, detail::vector_codec<T, Allocator>> {
-    static Json schema() requires SchemaProvider<T> {
-        return {{"type", "array"}, {"items", mcp::schema<T>()}};
+    static Schema make_schema(SchemaDirection direction) requires SchemaProvider<T> {
+        ArraySchema result{};
+        result.items = std::make_shared<Schema>(detail::schema_value<T>(direction));
+        return Schema{std::move(result)};
     }
+    static Json schema() requires SchemaProvider<T> { return mcp::schema<std::vector<T, Allocator>>(); }
 };
 
 template<class T, std::size_t N>
 struct codec<std::array<T, N>> : detail::json_value_codec<std::array<T, N>, detail::array_codec<T, N>> {
-    static Json schema() requires SchemaProvider<T> {
-        return {{"type", "array"}, {"items", mcp::schema<T>()}, {"minItems", N}, {"maxItems", N}};
+    static Schema make_schema(SchemaDirection direction) requires SchemaProvider<T> {
+        ArraySchema result{};
+        result.items = std::make_shared<Schema>(detail::schema_value<T>(direction));
+        result.min_items = N;
+        result.max_items = N;
+        return Schema{std::move(result)};
     }
+    static Json schema() requires SchemaProvider<T> { return mcp::schema<std::array<T, N>>(); }
 };
 
 namespace detail {
 
 template<SchemaProvider... Ts>
-Json positional_schema() {
-    Json result{{"type", "array"}, {"minItems", sizeof...(Ts)}, {"items", false}};
-    if constexpr (sizeof...(Ts) != 0) {
-        result["prefixItems"] = Json::array({mcp::schema<Ts>()...});
-    }
-    return result;
+Schema positional_schema(SchemaDirection direction) {
+    ArraySchema result{};
+    result.min_items = sizeof...(Ts);
+    result.reject_extra_items = true;
+    result.prefix = {schema_value<Ts>(direction)...};
+    return Schema{std::move(result)};
 }
 
 template<SchemaProvider T>
-Json string_map_schema() {
-    return {{"type", "object"}, {"additionalProperties", mcp::schema<T>()}};
+Schema string_map_schema(SchemaDirection direction) {
+    ObjectSchema result;
+    result.additional_properties = std::make_shared<Schema>(schema_value<T>(direction));
+    return Schema{std::move(result)};
 }
 
 } // namespace detail
@@ -366,16 +406,20 @@ Json string_map_schema() {
 template<class... Ts>
 struct codec<std::tuple<Ts...>> : detail::json_value_codec<
     std::tuple<Ts...>, detail::positional_codec<std::tuple<Ts...>, Ts...>> {
-    static Json schema() requires (SchemaProvider<Ts> && ...) {
-        return detail::positional_schema<Ts...>();
+    static Schema make_schema(SchemaDirection direction) requires (SchemaProvider<Ts> && ...) {
+        return detail::positional_schema<Ts...>(direction);
     }
+    static Json schema() requires (SchemaProvider<Ts> && ...) { return mcp::schema<std::tuple<Ts...>>(); }
 };
 
 template<class First, class Second>
 struct codec<std::pair<First, Second>> : detail::json_value_codec<
     std::pair<First, Second>, detail::positional_codec<std::pair<First, Second>, First, Second>> {
+    static Schema make_schema(SchemaDirection direction) requires SchemaProvider<First> && SchemaProvider<Second> {
+        return detail::positional_schema<First, Second>(direction);
+    }
     static Json schema() requires SchemaProvider<First> && SchemaProvider<Second> {
-        return detail::positional_schema<First, Second>();
+        return mcp::schema<std::pair<First, Second>>();
     }
 };
 
@@ -383,43 +427,54 @@ template<class V, class Compare, class Allocator>
 struct codec<std::map<std::string, V, Compare, Allocator>> : detail::json_value_codec<
     std::map<std::string, V, Compare, Allocator>,
     detail::string_map_codec<std::map<std::string, V, Compare, Allocator>, Compare, Allocator>> {
-    static Json schema() requires SchemaProvider<V> { return detail::string_map_schema<V>(); }
+    static Schema make_schema(SchemaDirection direction) requires SchemaProvider<V> {
+        return detail::string_map_schema<V>(direction);
+    }
+    static Json schema() requires SchemaProvider<V> { return mcp::schema<std::map<std::string, V, Compare, Allocator>>(); }
 };
 
 template<class V, class Hash, class Equal, class Allocator>
 struct codec<std::unordered_map<std::string, V, Hash, Equal, Allocator>> : detail::json_value_codec<
     std::unordered_map<std::string, V, Hash, Equal, Allocator>,
     detail::string_map_codec<std::unordered_map<std::string, V, Hash, Equal, Allocator>, Hash, Equal, Allocator>> {
-    static Json schema() requires SchemaProvider<V> { return detail::string_map_schema<V>(); }
+    static Schema make_schema(SchemaDirection direction) requires SchemaProvider<V> {
+        return detail::string_map_schema<V>(direction);
+    }
+    static Json schema() requires SchemaProvider<V> {
+        return mcp::schema<std::unordered_map<std::string, V, Hash, Equal, Allocator>>();
+    }
 };
 
 namespace detail {
 
 template<class Descriptor>
-void apply_descriptor_schema(Json& schema, const Descriptor& descriptor) {
+void apply_descriptor_schema(Schema& schema, const Descriptor& descriptor) {
     if constexpr (BoundedDescriptor<Descriptor>) {
         const auto& [lower, upper] = descriptor.constraints;
-        constexpr bool length = std::same_as<typename Descriptor::constraint_type, std::string>;
-        if (lower) schema[length ? "minLength" : "minimum"] = mcp::encode(*lower);
-        if (upper) schema[length ? "maxLength" : "maximum"] = mcp::encode(*upper);
+        if constexpr (std::same_as<typename Descriptor::constraint_type, std::string>) {
+            if (lower) schema.min_length = lower;
+            if (upper) schema.max_length = upper;
+        } else {
+            if (lower) schema.minimum = schema_number(*lower);
+            if (upper) schema.maximum = schema_number(*upper);
+        }
     }
 }
 
 template<class Tuple>
-Json object_schema(const Tuple& descriptors, SchemaDirection direction = SchemaDirection::Input) {
+Schema object_schema(const Tuple& descriptors, SchemaDirection direction = SchemaDirection::Input) {
     validate_descriptors(descriptors, direction);
-    auto properties = Json::object();
-    auto required = Json::array();
-    auto alias_groups = Json::array();
+    ObjectSchema result;
+    result.reject_additional_properties = true;
     std::apply([&](const auto&... descriptor) {
         ([&] {
             using D = std::remove_cvref_t<decltype(descriptor)>;
             if constexpr (accepts_input_v<D> || produces_output_v<D>) {
                 if (!participates<D>(direction)) return;
                 using V = typename D::value_type;
-                auto property = mcp::schema<V>(direction);
-                apply_descriptor_schema(property, descriptor);
-                if (!descriptor.description.empty()) property["description"] = descriptor.description;
+                auto value_schema = schema_value<V>(direction);
+                apply_descriptor_schema(value_schema, descriptor);
+                if (!descriptor.description.empty()) value_schema.description = descriptor.description;
                 if constexpr (accepts_input_v<D>) {
                     if (direction == SchemaDirection::Input && descriptor.default_value_storage) {
                         if constexpr (Encodable<V, JsonValueWriter> && Decodable<V, JsonValueReader>
@@ -427,7 +482,7 @@ Json object_schema(const Tuple& descriptors, SchemaDirection direction = SchemaD
                             auto value = mcp::encode(*descriptor.default_value_storage);
                             const auto path = member_path("$default", descriptor.name);
                             validate_descriptor_value(descriptor, mcp::decode<V>(value, path), path);
-                            property["default"] = std::move(value);
+                            value_schema.json_default = value.dump();
                         } else {
                             throw std::logic_error("default value must be copyable and support JSON for property "
                                                    + descriptor.name);
@@ -436,37 +491,25 @@ Json object_schema(const Tuple& descriptors, SchemaDirection direction = SchemaD
                 }
                 const auto aliases = direction == SchemaDirection::Input
                     ? input_aliases(descriptor) : std::span<const std::string>{};
-                if (!aliases.empty()) {
-                    auto choices = Json::array({Json{{"required", Json::array({descriptor.name})}}});
-                    for (const auto& alias : aliases) {
-                        properties[alias] = property;
-                        choices.push_back(Json{{"required", Json::array({alias})}});
-                    }
-                    if (!descriptor.required()) {
-                        Json absent = {{"not", Json{{"anyOf", choices}}}};
-                        choices.push_back(std::move(absent));
-                    }
-                    alias_groups.push_back(Json{{"oneOf", std::move(choices)}});
-                }
-                properties[descriptor.name] = std::move(property);
                 const bool is_required = direction == SchemaDirection::Input
                     ? descriptor.required() : output_required(descriptor);
-                if (is_required && aliases.empty()) required.push_back(descriptor.name);
+                result.properties.push_back({descriptor.name, std::make_shared<Schema>(std::move(value_schema)),
+                                             {aliases.begin(), aliases.end()}, is_required});
             }
         }(), ...);
     }, descriptors);
-    Json schema = {{"type", "object"}, {"properties", std::move(properties)},
-                   {"required", std::move(required)}, {"additionalProperties", false}};
-    if (!alias_groups.empty()) schema["allOf"] = std::move(alias_groups);
-    return schema;
+    return Schema{std::move(result)};
 }
 
 } // namespace detail
 
 template<Reflected T>
 struct codec<T> : detail::json_value_codec<T, detail::reflected_codec<T>> {
-    static Json schema(SchemaDirection direction = detail::active_schema_direction) {
+    static Schema make_schema(SchemaDirection direction) {
         return detail::object_schema(describe<T>(), direction);
+    }
+    static Json schema(SchemaDirection direction = detail::active_schema_direction) {
+        return mcp::schema<T>(direction);
     }
 };
 

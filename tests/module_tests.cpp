@@ -94,6 +94,9 @@ struct mcp::reflect<reflection_test::Child> {
 static_assert(mcp::Reflected<reflection_test::Child>);
 
 int main() {
+    const auto model = mcp::schema_model<Constructed>();
+    if (!std::holds_alternative<mcp::ObjectSchema>(model.root.node)
+        || mcp::schema_json(model).at("type") != "object") return 1;
     reflection_test::Child child{{7}};
     mcp::get_field<0>(child) = 8;
     if (mcp::get_field<0>(mcp::decode<reflection_test::Child>(mcp::encode(child))) != 8) return 1;

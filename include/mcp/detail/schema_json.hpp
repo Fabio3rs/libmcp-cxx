@@ -1,0 +1,140 @@
+#pragma once
+
+#include <mcp/detail/json_value_io.hpp>
+#include <mcp/schema.hpp>
+
+namespace mcp {
+
+inline Json schema_json(const Schema& schema);
+
+namespace detail {
+
+inline Json render_schema_node(const BooleanSchema&) { return {{"type", "boolean"}}; }
+inline Json render_schema_node(const NullSchema&) { return {{"type", "null"}}; }
+
+inline Json render_schema_node(const NumberSchema& number) {
+    return {{"type", number.integer ? "integer" : "number"}};
+}
+
+inline Json render_schema_node(const StringSchema& string) {
+    Json result{{"type", "string"}};
+    if (!string.names.empty()) result["enum"] = string.names;
+    return result;
+}
+
+inline Json render_schema_node(const ArraySchema& array) {
+    Json result{{"type", "array"}};
+    if (array.items) result["items"] = schema_json(*array.items);
+    if (array.reject_extra_items) result["items"] = false;
+    if (array.min_items) result["minItems"] = *array.min_items;
+    if (array.max_items) result["maxItems"] = *array.max_items;
+    if (!array.prefix.empty()) {
+        auto prefix = Json::array();
+        for (const auto& item : array.prefix) prefix.push_back(schema_json(item));
+        result["prefixItems"] = std::move(prefix);
+    }
+    return result;
+}
+
+inline Json render_schema_node(const ObjectSchema& object) {
+    Json result{{"type", "object"}};
+    if (object.additional_properties) result["additionalProperties"] = schema_json(*object.additional_properties);
+    if (object.reject_additional_properties) result["additionalProperties"] = false;
+    if (object.additional_properties && object.properties.empty()) return result;
+
+    auto properties = Json::object();
+    auto required = Json::array();
+    auto alias_groups = Json::array();
+    for (const auto& property : object.properties) {
+        if (!property.value) throw std::logic_error("property schema is missing: " + property.name);
+        auto schema = schema_json(*property.value);
+        if (!property.aliases.empty()) {
+            auto choices = Json::array({Json{{"required", Json::array({property.name})}}});
+            for (const auto& alias : property.aliases) {
+                properties[alias] = schema;
+                choices.push_back(Json{{"required", Json::array({alias})}});
+            }
+            if (!property.required) {
+                Json absent{{"not", Json{{"anyOf", choices}}}};
+                choices.push_back(std::move(absent));
+            }
+            alias_groups.push_back(Json{{"oneOf", std::move(choices)}});
+        } else if (property.required) {
+            required.push_back(property.name);
+        }
+        properties[property.name] = std::move(schema);
+    }
+    result["properties"] = std::move(properties);
+    result["required"] = std::move(required);
+    if (!alias_groups.empty()) result["allOf"] = std::move(alias_groups);
+    return result;
+}
+
+inline Json render_schema_node(const ChoiceSchema& choice) {
+    auto choices = Json::array();
+    for (const auto& item : choice.choices) choices.push_back(schema_json(item));
+    return {{choice.exclusive ? "oneOf" : "anyOf", std::move(choices)}};
+}
+
+inline Json render_schema_node(const TaggedVariantSchema& tagged) {
+    auto alternatives = Json::array();
+    for (const auto& alternative : tagged.alternatives) {
+        if (!alternative.value) throw std::logic_error("variant alternative schema is missing: " + alternative.tag);
+        alternatives.push_back(Json{{"prefixItems", Json::array({
+            Json{{"const", alternative.tag}}, schema_json(*alternative.value)})}});
+    }
+    return {{"type", "array"}, {"minItems", 2}, {"maxItems", 2}, {"oneOf", std::move(alternatives)}};
+}
+
+inline Json render_schema_node(const ReferenceSchema& reference) {
+    return {{"$ref", "#/$defs/" + reference.definition}};
+}
+
+inline Json render_schema_node(const LegacyJsonSchema& legacy) {
+    return Json::parse(legacy.text);
+}
+
+inline Json render_schema_number(const SchemaNumber& number) {
+    Json value;
+    JsonValueWriter writer(value);
+    std::visit([&](auto item) {
+        if constexpr (std::floating_point<decltype(item)>) writer.write_number(item);
+        else writer.write_integer(item);
+    }, number);
+    return value;
+}
+
+inline Json schema_with_definitions(Json root, const std::vector<SchemaDefinition>& definitions) {
+    if (definitions.empty()) return root;
+    if (!root.is_object()) throw std::logic_error("recursive schema requires an object document");
+    if (!root.contains("$defs")) root["$defs"] = Json::object();
+    auto& existing = root["$defs"];
+    if (!existing.is_object()) throw std::logic_error("schema $defs must be an object");
+    for (const auto& definition : definitions) {
+        if (existing.contains(definition.name)) throw std::logic_error("duplicate schema definition: " + definition.name);
+        existing[definition.name] = schema_json(definition.value);
+    }
+    return root;
+}
+
+} // namespace detail
+
+inline Json schema_json(const Schema& schema) {
+    auto result = std::visit([](const auto& node) { return detail::render_schema_node(node); }, schema.node);
+    const bool has_annotations = !schema.description.empty() || schema.minimum || schema.maximum
+        || schema.min_length || schema.max_length || schema.json_default;
+    if (result.is_boolean() && has_annotations) result = Json{{"allOf", Json::array({result})}};
+    if (!schema.description.empty()) result["description"] = schema.description;
+    if (schema.minimum) result["minimum"] = detail::render_schema_number(*schema.minimum);
+    if (schema.maximum) result["maximum"] = detail::render_schema_number(*schema.maximum);
+    if (schema.min_length) result["minLength"] = *schema.min_length;
+    if (schema.max_length) result["maxLength"] = *schema.max_length;
+    if (schema.json_default) result["default"] = Json::parse(*schema.json_default);
+    return result;
+}
+
+inline Json schema_json(const SchemaDocument& document) {
+    return detail::schema_with_definitions(schema_json(document.root), document.definitions);
+}
+
+} // namespace mcp

@@ -290,6 +290,8 @@ struct Forest {
 };
 
 struct SchemaCollision {};
+struct NativeSchemaOnly {};
+struct LegacySchemaOnly {};
 
 struct RecursiveSecond;
 struct RecursiveFirst {
@@ -567,6 +569,22 @@ struct mcp::reflect<RecursiveSecond> {
 };
 
 template<>
+struct mcp::codec<NativeSchemaOnly> {
+    static mcp::Schema make_schema(mcp::SchemaDirection direction) {
+        mcp::Schema result{mcp::StringSchema{{"typed"}}};
+        result.description = direction == mcp::SchemaDirection::Input ? "Input" : "Output";
+        return result;
+    }
+};
+
+template<>
+struct mcp::codec<LegacySchemaOnly> {
+    static mcp::Json schema() {
+        return {{"type", "string"}, {"x-extension", mcp::Json::array({1, 2})}};
+    }
+};
+
+template<>
 struct mcp::codec<SchemaCollision> {
     static mcp::Json schema() {
         return {{"type", "object"}, {"properties", {{"node", mcp::schema<Recursive>()}}},
@@ -594,6 +612,26 @@ struct mcp::codec<Port> {
 int main(int argc, char** argv) {
     try {
         using mcp::Json;
+        {
+            const auto native = mcp::schema_model<NativeSchemaOnly>(mcp::SchemaDirection::Output);
+            check(std::get<mcp::StringSchema>(native.root.node).names == std::vector<std::string>{"typed"}
+                  && native.root.description == "Output", "custom codecs can provide typed schema directly");
+            const auto legacy = mcp::schema_model<LegacySchemaOnly>();
+            check(std::holds_alternative<mcp::LegacyJsonSchema>(legacy.root.node)
+                  && mcp::schema_json(legacy)["x-extension"] == Json::array({1, 2}),
+                  "legacy schema escape hatch preserves unknown keywords");
+            const auto typed_forest = mcp::schema_model<Forest>();
+            const auto& root = std::get<mcp::ObjectSchema>(typed_forest.root.node);
+            check(root.properties.size() == 2 && typed_forest.definitions.size() == 1
+                  && std::get<mcp::ReferenceSchema>(root.properties[1].value->node).definition
+                        == typed_forest.definitions[0].name,
+                  "recursive definitions and references remain typed until rendering");
+            const auto named_model = mcp::arguments(mcp::arg<int>("count").minimum(1).alias("n")).schema_model();
+            const auto& property = std::get<mcp::ObjectSchema>(named_model.root.node).properties.at(0);
+            check(property.aliases == std::vector<std::string>{"n"}
+                  && std::get<std::int64_t>(*property.value->minimum) == 1,
+                  "named arguments expose typed metadata");
+        }
         {
             auto indexed = mcp::decode<IndexedRecord>(Json{{"name", "demo"}, {"child", {{"number", 4}}}});
             auto& name = mcp::get_field<0>(indexed);

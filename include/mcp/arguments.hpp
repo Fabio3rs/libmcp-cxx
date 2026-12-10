@@ -33,11 +33,13 @@ struct argument_pack {
     using value_types = type_list<typename Descriptors::value_type...>;
     std::tuple<Descriptors...> descriptors;
 
-    [[nodiscard]] Json schema() const {
-        return detail::schema_document(SchemaDirection::Input, [&] {
-            return detail::object_schema(descriptors);
-        });
+    [[nodiscard]] SchemaDocument schema_model() const {
+        detail::schema_document_scope document(SchemaDirection::Input);
+        auto root = detail::object_schema(descriptors);
+        return {std::move(root), std::move(document.context.definitions)};
     }
+
+    [[nodiscard]] Json schema() const { return mcp::schema_json(schema_model()); }
 
     template<detail::ObjectReader Reader>
         requires (Decodable<typename Descriptors::value_type, Reader> && ...)

@@ -319,6 +319,25 @@ continuam sendo verificadas pelo decoder. Os codecs usados em variantes
 sem tag devem permitir tentativas de leitura repetidas sem efeitos
 externos.
 
+### Modelo de schema e projeção JSON
+
+`<mcp/schema.hpp>` define os nós tipados e o documento sem incluir
+headers de JSON. `mcp::schema_model<T>(direction)` retorna um
+`SchemaDocument` com a raiz e suas definições. O mesmo modelo está
+disponível em `argument_pack::schema_model()`. O SDK constrói
+escalares, objetos, sequências, alternativas e referências nessa
+representação. `mcp::schema_json(document)` renderiza o documento e
+`mcp::schema<T>()` mantém a interface que devolve JSON Schema.
+
+Um codec pode fornecer o contrato tipado com
+`static mcp::Schema make_schema(mcp::SchemaDirection)`. Codecs
+existentes que implementam `schema()` ou `schema(SchemaDirection)`
+continuam funcionando. O JSON arbitrário desses codecs é mantido
+como uma extensão opaca, incluindo keywords desconhecidas.
+Defaults de propriedades continuam sendo valores JSON verificados
+pelo codec correspondente. A renderização de referências locais
+não consulta recursos externos.
+
 ## Política de conversão
 
 | C++ | Schema | Regra de leitura |

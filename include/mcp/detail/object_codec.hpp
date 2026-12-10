@@ -1,6 +1,7 @@
 #pragma once
 
 #include <mcp/reflection.hpp>
+#include <mcp/schema.hpp>
 #include <mcp/validation_error.hpp>
 #include <mcp/value_io.hpp>
 
@@ -12,11 +13,7 @@
 #include <string_view>
 #include <vector>
 
-namespace mcp {
-
-enum class SchemaDirection { Input, Output };
-
-namespace detail {
+namespace mcp::detail {
 
 template<class Descriptor>
 concept BoundedDescriptor = requires(const Descriptor& descriptor) {
@@ -363,5 +360,4 @@ struct reflected_codec {
     }
 };
 
-} // namespace detail
-} // namespace mcp
+} // namespace mcp::detail
