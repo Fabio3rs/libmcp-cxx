@@ -22,7 +22,9 @@ mantém descritores e anotações de tools em C++. A listagem serializa esses
 descritores na fronteira e preserva os schemas JSON, inclusive extensões de
 schemas fornecidos por consumidores. O servidor anuncia a lista completa e
 rejeita cursores, pois não emite tokens de paginação. O resultado de uma
-tool carrega itens de texto, imagem e áudio como tipos C++. O servidor serializa
+tool carrega itens de texto, imagem, áudio, links e recursos incorporados
+como tipos C++. Recursos incorporados distinguem texto e blob. As anotações
+e os ícones são tipados, e `_meta` aceita objetos JSON para extensões. O servidor serializa
 o resultado no despacho. A API de compatibilidade `ToolResult::json()` mantém
 o retorno por referência e materializa a projeção sob demanda, o que permite
 falhas de alocação na primeira chamada. `structuredContent` segue aceitando

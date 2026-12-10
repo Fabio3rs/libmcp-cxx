@@ -5,6 +5,7 @@
 #include <mcp/callable.hpp>
 #include <mcp/expected_traits.hpp>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -34,11 +35,64 @@ struct tool_error_traits<ToolError> {
     static std::string message(const ToolError& error) { return error.what(); }
 };
 
-struct TextContent { std::string text; };
-struct ImageContent { std::string data; std::string mime_type; };
-struct AudioContent { std::string data; std::string mime_type; };
+enum class ContentRole { user, assistant };
+enum class IconTheme { light, dark };
 
-using Content = std::variant<TextContent, ImageContent, AudioContent>;
+struct ContentAnnotations {
+    std::optional<std::vector<ContentRole>> audience{};
+    std::optional<double> priority{};
+    std::optional<std::string> last_modified{};
+};
+
+struct ContentMetadata {
+    std::optional<ContentAnnotations> annotations{};
+    std::optional<Json> meta{};
+};
+
+struct TextContent { std::string text; ContentMetadata metadata{}; };
+struct ImageContent { std::string data; std::string mime_type; ContentMetadata metadata{}; };
+struct AudioContent { std::string data; std::string mime_type; ContentMetadata metadata{}; };
+
+struct Icon {
+    std::string src;
+    std::optional<std::string> mime_type{};
+    std::optional<std::vector<std::string>> sizes{};
+    std::optional<IconTheme> theme{};
+};
+
+struct ResourceLink {
+    std::string uri;
+    std::string name;
+    std::optional<std::string> title{};
+    std::optional<std::string> description{};
+    std::optional<std::string> mime_type{};
+    std::optional<std::uint64_t> size{};
+    std::optional<std::vector<Icon>> icons{};
+    ContentMetadata metadata{};
+};
+
+struct TextResourceContents {
+    std::string uri;
+    std::string text;
+    std::optional<std::string> mime_type{};
+    std::optional<Json> meta{};
+};
+
+struct BlobResourceContents {
+    std::string uri;
+    std::string blob;
+    std::optional<std::string> mime_type{};
+    std::optional<Json> meta{};
+};
+
+using ResourceContents = std::variant<TextResourceContents, BlobResourceContents>;
+
+struct EmbeddedResource {
+    ResourceContents resource;
+    ContentMetadata metadata{};
+};
+
+using Content = std::variant<TextContent, ImageContent, AudioContent, ResourceLink, EmbeddedResource>;
 
 class MCP_CORE_API ToolResult {
 public:

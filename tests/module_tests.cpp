@@ -113,6 +113,10 @@ int main() {
     if (mcp::decode<decltype(tuple)>(mcp::encode(tuple)) != tuple) return 1;
     const auto sequence = mcp::encode(std::array<int, 2>{1, 2});
     if (mcp::decode<std::array<int, 2>>(sequence) != std::array<int, 2>{1, 2}) return 1;
+    const auto resource = mcp::ToolResult::from_content({
+        mcp::EmbeddedResource{mcp::TextResourceContents{"example://module", "test"}},
+    });
+    if (resource.json().at("content").at(0).at("resource").at("text") != "test") return 1;
     mcp::Server server{"module-test", "1"};
     server.add_tool<Input>("project", "Project the input onto the output contract",
         [](Input input) { return input; });

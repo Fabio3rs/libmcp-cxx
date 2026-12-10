@@ -77,6 +77,16 @@ void test_typed_result_content() {
         mcp::TextContent{"description"},
         mcp::ImageContent{"AQID", "image/png"},
         mcp::AudioContent{"BAUG", "audio/wav"},
+        mcp::ResourceLink{
+            .uri = "example://guide", .name = "guide", .title = "Guide", .size = 0,
+            .icons = std::vector{mcp::Icon{.src = "https://example.org/icon.png", .theme = mcp::IconTheme::dark}},
+            .metadata = {.annotations = mcp::ContentAnnotations{
+                .audience = std::vector{mcp::ContentRole::assistant}, .priority = 0.0},
+                .meta = mcp::Json{{"example.org/info", 42}}},
+        },
+        mcp::EmbeddedResource{mcp::TextResourceContents{"example://text", "notes", "text/plain"}},
+        mcp::EmbeddedResource{mcp::BlobResourceContents{
+            .uri = "example://blob", .blob = "AQID", .meta = mcp::Json{{"example.org/nested", true}}}},
     });
     check(std::get<mcp::TextContent>(output.content().front()).text == "description",
           "typed content access");
@@ -88,6 +98,13 @@ void test_typed_result_content() {
         {{"type", "text"}, {"text", "description"}},
         {{"type", "image"}, {"data", "AQID"}, {"mimeType", "image/png"}},
         {{"type", "audio"}, {"data", "BAUG"}, {"mimeType", "audio/wav"}},
+        {{"type", "resource_link"}, {"uri", "example://guide"}, {"name", "guide"}, {"title", "Guide"},
+         {"size", 0}, {"icons", mcp::Json::array({{{"src", "https://example.org/icon.png"}, {"theme", "dark"}}})},
+         {"annotations", {{"audience", mcp::Json::array({"assistant"})}, {"priority", 0.0}}},
+         {"_meta", {{"example.org/info", 42}}}},
+        {{"type", "resource"}, {"resource", {{"uri", "example://text"}, {"text", "notes"}, {"mimeType", "text/plain"}}}},
+        {{"type", "resource"}, {"resource", {{"uri", "example://blob"}, {"blob", "AQID"},
+         {"_meta", {{"example.org/nested", true}}}}}},
     }), "typed content wire shape");
 
     mcp::Server server{"content", "1"};

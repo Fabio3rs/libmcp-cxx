@@ -2,11 +2,13 @@
 
 #include <mcp/server.hpp>
 
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -157,16 +159,83 @@ inline Json write_result(const ListToolsResult& result) {
     return {{"tools", std::move(tools)}};
 }
 
+inline void write_meta(Json& object, const std::optional<Json>& meta) {
+    if (!meta) return;
+    if (!meta->is_object()) throw std::invalid_argument("Content _meta must be an object");
+    object["_meta"] = *meta;
+}
+
+inline Json with_content_metadata(Json object, const ContentMetadata& metadata) {
+    write_meta(object, metadata.meta);
+    if (metadata.annotations) {
+        const auto& annotations = *metadata.annotations;
+        auto fields = Json::object();
+        if (annotations.audience) {
+            auto audience = Json::array();
+            for (auto role : *annotations.audience)
+                audience.push_back(role == ContentRole::user ? "user" : "assistant");
+            fields["audience"] = std::move(audience);
+        }
+        if (annotations.priority) {
+            const auto value = *annotations.priority;
+            if (!std::isfinite(value) || value < 0 || value > 1)
+                throw std::invalid_argument("Content priority must be between 0 and 1");
+            fields["priority"] = value;
+        }
+        if (annotations.last_modified) fields["lastModified"] = *annotations.last_modified;
+        object["annotations"] = std::move(fields);
+    }
+    return object;
+}
+
 inline Json write_content(const TextContent& content) {
-    return {{"type", "text"}, {"text", content.text}};
+    return with_content_metadata({{"type", "text"}, {"text", content.text}}, content.metadata);
 }
 
 inline Json write_content(const ImageContent& content) {
-    return {{"type", "image"}, {"data", content.data}, {"mimeType", content.mime_type}};
+    return with_content_metadata(
+        {{"type", "image"}, {"data", content.data}, {"mimeType", content.mime_type}}, content.metadata);
 }
 
 inline Json write_content(const AudioContent& content) {
-    return {{"type", "audio"}, {"data", content.data}, {"mimeType", content.mime_type}};
+    return with_content_metadata(
+        {{"type", "audio"}, {"data", content.data}, {"mimeType", content.mime_type}}, content.metadata);
+}
+
+inline Json write_icon(const Icon& icon) {
+    Json result{{"src", icon.src}};
+    if (icon.mime_type) result["mimeType"] = *icon.mime_type;
+    if (icon.sizes) result["sizes"] = *icon.sizes;
+    if (icon.theme) result["theme"] = *icon.theme == IconTheme::light ? "light" : "dark";
+    return result;
+}
+
+inline Json write_content(const ResourceLink& link) {
+    Json result{{"type", "resource_link"}, {"uri", link.uri}, {"name", link.name}};
+    if (link.title) result["title"] = *link.title;
+    if (link.description) result["description"] = *link.description;
+    if (link.mime_type) result["mimeType"] = *link.mime_type;
+    if (link.size) result["size"] = *link.size;
+    if (link.icons) {
+        auto icons = Json::array();
+        for (const auto& icon : *link.icons) icons.push_back(write_icon(icon));
+        result["icons"] = std::move(icons);
+    }
+    return with_content_metadata(std::move(result), link.metadata);
+}
+
+inline Json write_content(const EmbeddedResource& embedded) {
+    auto resource = std::visit([](const auto& content) {
+        Json result{{"uri", content.uri}};
+        if constexpr (std::is_same_v<std::decay_t<decltype(content)>, TextResourceContents>)
+            result["text"] = content.text;
+        else
+            result["blob"] = content.blob;
+        if (content.mime_type) result["mimeType"] = *content.mime_type;
+        write_meta(result, content.meta);
+        return result;
+    }, embedded.resource);
+    return with_content_metadata({{"type", "resource"}, {"resource", std::move(resource)}}, embedded.metadata);
 }
 
 struct CallToolRequest { std::string_view name; const Json& arguments; };
