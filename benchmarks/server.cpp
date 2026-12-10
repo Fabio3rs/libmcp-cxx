@@ -1,4 +1,8 @@
-#include <mcp/server.hpp>
+#include <mcp/stdio.hpp>
+
+#ifdef MCP_BENCH_HTTP
+#include <mcp/http.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -90,13 +94,18 @@ std::size_t batch_count(const Batch& batch) {
     return count;
 }
 
+template<class Input>
+void add_echo(mcp::Server& server, std::string name) {
+    server.add_tool<Input>(std::move(name), "Return the supplied value", [](Input value) { return value; });
+}
+
 template<class Input, class Observe>
 void benchmark(std::string_view label, Input input, std::size_t iterations, std::size_t samples, Observe observe) {
     const auto encoded = mcp::encode(input);
     const auto wire = request("tools/call", {{"name", "echo"}, {"arguments", encoded}});
     const auto bytes = wire.dump();
     const auto add_tool = [](mcp::Server& server) {
-        server.add_tool<Input>("echo", "Return the supplied value", [](Input value) { return value; });
+        add_echo<Input>(server, "echo");
     };
     mcp::Server server{"benchmark", "1"};
     add_tool(server);
@@ -157,9 +166,36 @@ struct mcp::reflect<Number> {
     inline static const auto fields = std::tuple{mcp::field<&Number::value>("value")};
 };
 
+namespace {
+
+int serve(std::string_view transport) {
+    auto server = std::make_shared<mcp::Server>("benchmark", "1");
+    add_echo<Number>(*server, "echo_number");
+    add_echo<Batch>(*server, "echo_batch");
+
+    if (transport == "--stdio") return mcp::run_stdio(*server);
+#ifdef MCP_BENCH_HTTP
+    if (transport == "--http") {
+        httplib::Server http;
+        http.set_tcp_nodelay(true);
+        http.set_keep_alive_max_count(1000000);
+        mcp::HttpTransport(server).mount(http);
+        const auto port = http.bind_to_any_port("127.0.0.1");
+        if (port <= 0) throw std::runtime_error("could not bind a loopback port");
+        std::cerr << "MCP_HTTP_PORT=" << port << '\n' << std::flush;
+        return http.listen_after_bind() ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+#endif
+    throw std::invalid_argument("HTTP support requires MCP_ENABLE_HTTP=ON");
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     try {
-        if (argc > 2) throw std::invalid_argument("usage: mcp_server_bench [samples]");
+        if (argc == 2 && (std::string_view(argv[1]) == "--stdio" || std::string_view(argv[1]) == "--http"))
+            return serve(argv[1]);
+        if (argc > 2) throw std::invalid_argument("usage: mcp_server_bench [samples | --stdio | --http]");
         const auto samples = argc == 2 ? sample_count(argv[1]) : 25;
         std::cout << "workload,operation,request_bytes,warmup,iterations,samples,p50_ns_per_op,p95_ns_per_op\n"
                   << std::fixed << std::setprecision(2);

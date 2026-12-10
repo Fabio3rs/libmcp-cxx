@@ -40,9 +40,8 @@ The separate trivial callback row measures a `std::move_only_function` over
 | `dispatch_list` | Dispatch an already parsed listing request to a registry with one tool |
 
 The fixture verifies initialization and an echo round trip before timing. The
-measurements cover single-threaded server work. Transport throughput,
-individual call latency, allocation counts, RSS, startup, and build size and
-time require separate measurements.
+measurements cover single-threaded server work. Transport and build measurements
+use the separate procedures below. Per-request allocation counts remain unmeasured.
 
 ## Initial measurement
 
@@ -72,3 +71,64 @@ dispatch took 952 µs p50 with the parsed request already supplied.
 Serializing a result from the pre-encoded object took 424 µs p50. These
 boundaries overlap, so their timings should not be added to estimate end-to-end
 latency. The separate trivial callback measured 1.23 ns p50.
+
+## Transport benchmark
+
+The optional executable can serve the same fixtures over stdio or loopback
+Streamable HTTP. Build with `-DMCP_ENABLE_HTTP=ON` to enable both modes.
+The driver uses the Python standard library.
+
+```sh
+python3 benchmarks/transport.py stdio build/perf/mcp_server_bench > build/perf/stdio.json
+python3 benchmarks/transport.py http build/perf/mcp_server_bench > build/perf/http.json
+```
+
+Each invocation launches one server, initializes one MCP session, and checks
+a ping before measuring calls. It verifies the echoed object and request ID
+for every warmup and timed call. HTTP uses a persistent loopback connection,
+JSON responses and TCP_NODELAY on the server. Calls are sequential. Defaults
+are 25 warmup and 250 measured calls per workload, with options for both.
+
+Per-call latency includes the client's transport round trip and JSON response
+parsing. Throughput uses the wall time for the full measured batch, including
+reply verification. Requests are encoded before timing. Startup measures from
+process launch through initialization and the first ping. On Linux, the
+driver reads RSS and peak RSS for the server process from `/proc`; the peak
+covers startup and all workloads in that invocation. The executable size is
+the file size on disk, including optional HTTP code when enabled.
+
+### Initial transport results
+
+Native Lab on the hardware above, GCC 13.3.0 Release, static libraries,
+nlohmann/json 3.12.0, cpp-httplib 0.20.1, and Python 3.12.3. These are single
+runs per transport with no CPU affinity. The benchmark executable containing
+both transports was 1,023,928 bytes on disk.
+
+| Workload | stdio calls/s | stdio p50 / p95 (µs) | HTTP calls/s | HTTP p50 / p95 (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 17,046 | 55.7 / 70.8 | 7,877 | 115.6 / 177.1 |
+| Small | 14,551 | 63.5 / 84.5 | 7,160 | 128.5 / 179.1 |
+| Medium | 4,317 | 219.6 / 279.4 | 3,939 | 241.8 / 287.0 |
+| Large | 406 | 2,327.6 / 2,860.8 | 465 | 2,008.3 / 2,484.5 |
+
+| Transport | Startup to first ping (ms) | Initial RSS (KiB) | Peak RSS (KiB) |
+| --- | ---: | ---: | ---: |
+| stdio | 1.56 | 4,236 | 4,996 |
+| HTTP | 3.28 | 4,864 | 5,636 |
+
+### Installed consumer build
+
+Configure the existing consumer example in a fresh build directory against
+the installed shared package, then measure the single-job compilation and link.
+
+```sh
+cmake -S examples/consumer -B build/perf-consumer -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$stage" -DCONSUMER_WITH_HTTP=ON
+/usr/bin/time -f 'wall_seconds=%e peak_kib=%M' cmake --build build/perf-consumer -j1
+stat -c 'consumer_bytes=%s' build/perf-consumer/mcp_consumer
+build/perf-consumer/mcp_consumer
+```
+
+The first Native Lab build with GCC 13.3.0 took 8.73 seconds and reported
+659,616 KiB maximum RSS for the build command. The resulting 606,096-byte
+consumer linked to the installed package and ran successfully.

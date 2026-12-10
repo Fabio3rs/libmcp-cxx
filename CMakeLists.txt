@@ -109,7 +109,11 @@ endif()
 
 if(MCP_BUILD_BENCHMARKS)
   add_executable(mcp_server_bench benchmarks/server.cpp)
-  target_link_libraries(mcp_server_bench PRIVATE mcp::core)
+  target_link_libraries(mcp_server_bench PRIVATE mcp::stdio)
+  if(MCP_ENABLE_HTTP)
+    target_link_libraries(mcp_server_bench PRIVATE mcp::http)
+    target_compile_definitions(mcp_server_bench PRIVATE MCP_BENCH_HTTP)
+  endif()
 endif()
 
 if(MCP_BUILD_TESTS)
