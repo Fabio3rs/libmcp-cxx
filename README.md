@@ -145,7 +145,7 @@ For format-independent codecs, see the [Reader/Writer contracts](docs/DESIGN.md)
 
 | Example | What it shows |
 | --- | --- |
-| [Minimal stdio server](examples/minimal_stdio.cpp) | Free functions, inferred arguments, and `ToolError`. |
+| [Minimal stdio server](examples/minimal_stdio.cpp) | Free functions, inferred arguments, and a typed `std::expected` error. Uses `ToolError` when the standard library lacks `std::expected`. |
 | [Typed stdio server](examples/typed_stdio.cpp) | Reflected structs, a custom codec, and a stateful tool. |
 | [HTTP server](examples/http_server.cpp) | MCP at `/mcp` alongside a `/health` route. |
 | [Stdio client](examples/stdio_client.cpp) | Typed calls, binding, and dynamic discovery with `--dynamic`. |

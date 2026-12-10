@@ -23,5 +23,7 @@ A auditoria cobre as alterações até `e0d599a`. Os nove jobs passaram nas revi
 
 No Linux com GCC 14 e bibliotecas compartilhadas, o [exemplo de HTTP integrado](../examples/http_server.cpp) passou pela matriz do SDK Python em `/integrations/mcp`. O [smoke test](../tests/http_smoke.py) também verificou que a rota `/health` do host permanece acessível. A configuração passou nos 13 testes.
 
+O [servidor stdio mínimo](../examples/minimal_stdio.cpp) demonstra uma função livre com erro tipado. O smoke test confirmou o schema numérico, o resultado de sucesso e o erro público no GCC 14.2 e no Clang 23.1.2 com ASan/UBSan. O fallback por exceção passou no Clang 18 com ASan/UBSan.
+
 Nenhuma versão foi publicada como release durante a auditoria. O objetivo
 permanece aberto enquanto houver lacunas sem evidência suficiente.

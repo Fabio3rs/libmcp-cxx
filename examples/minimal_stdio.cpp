@@ -1,9 +1,33 @@
 #include <mcp/stdio.hpp>
 
-double reciprocal(int value) {
-    if (value == 0) throw mcp::ToolError("Zero has no reciprocal");
+#if __has_include(<expected>)
+#include <expected>
+#endif
+#include <string>
+#include <string_view>
+
+enum class ReciprocalError { zero };
+
+template<>
+struct mcp::tool_error_traits<ReciprocalError> {
+    static constexpr std::string_view message(ReciprocalError) {
+        return "Zero has no reciprocal";
+    }
+};
+
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+std::expected<double, ReciprocalError> reciprocal(int value) {
+    if (value == 0) return std::unexpected(ReciprocalError::zero);
     return 1.0 / value;
 }
+#else
+double reciprocal(int value) {
+    if (value == 0) {
+        throw mcp::ToolError(std::string(mcp::tool_error_traits<ReciprocalError>::message(ReciprocalError::zero)));
+    }
+    return 1.0 / value;
+}
+#endif
 
 int main() {
     mcp::Server server{"minimal", "1"};

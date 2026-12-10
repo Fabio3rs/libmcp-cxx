@@ -282,6 +282,11 @@ O GCC 14.2 também falhou em um consumidor que inclui `<sstream>`, importa
 diretamente. O primeiro diagnóstico apontou declarações conflitantes em
 `<type_traits>` durante o carregamento de `mcp::Server`.
 
+No Ubuntu 24.04 testado, o pacote `libstdc++-14-dev` não fornece a
+interface do módulo padrão `std`. Um teste separado com `import std;`
+falhou ao procurar `gcm.cache/std.gcm`. A interface `mcp` usa includes
+convencionais da biblioteca padrão e sua reprodução independe desse arquivo.
+
 O seguinte caso reduzido reproduz a falha de resolução de `operator==`
 no GCC 14.2 usando apenas a biblioteca padrão. O mesmo módulo passou com
 Clang 23.1.2. A versão em uma única TU, com `#include <vector>` e sem as

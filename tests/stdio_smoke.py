@@ -30,7 +30,9 @@ def main():
         ]
         responses = exchange(handshake + calls)
         assert len(responses) == 4
-        assert [tool["name"] for tool in responses[1]["result"]["tools"]] == ["reciprocal"]
+        tool, = responses[1]["result"]["tools"]
+        assert tool["name"] == "reciprocal"
+        assert tool["outputSchema"]["properties"]["value"]["type"] == "number"
         assert responses[2]["result"]["structuredContent"] == {"value": 0.25}
         assert responses[3]["result"]["isError"] is True
         assert responses[3]["result"]["content"][0]["text"] == "Zero has no reciprocal"
