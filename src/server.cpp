@@ -12,7 +12,7 @@ namespace mcp {
 namespace {
 namespace protocol = detail::protocol;
 
-Json success(const protocol::RequestId& id, Json value) {
+Json success(const RequestId& id, Json value) {
     return {{"jsonrpc", "2.0"}, {"id", protocol::write_id(id)}, {"result", std::move(value)}};
 }
 bool named_object_schema(const Json& schema) {
@@ -117,9 +117,9 @@ Json parse_message(std::string_view bytes, std::size_t max_depth) {
 struct Server::Impl {
     struct Entry {
         const protocol::ToolDescriptor descriptor;
-        Handler handler;
+        ToolDefinition::ContextHandler handler;
         std::mutex mutex;
-        Entry(protocol::ToolDescriptor tool, Handler fn) : descriptor(std::move(tool)), handler(std::move(fn)) {}
+        Entry(protocol::ToolDescriptor tool, ToolDefinition::ContextHandler fn) : descriptor(std::move(tool)), handler(std::move(fn)) {}
     };
     std::string name, version;
     mutable std::shared_mutex registry_mutex;
@@ -218,11 +218,15 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request) cons
     if (method == protocol::Method::ping) return success(id, Json::object());
     if (method == protocol::Method::initialize) {
         if (session.phase != Session::Phase::fresh) return fail(-32600, "Session already initialized");
-        if (!protocol::read_initialize(params))
+        const auto initialize = protocol::read_initialize(params);
+        if (!initialize)
             return fail(-32602, "initialize requires protocolVersion, capabilities and clientInfo");
+        const auto version = parse_protocol_version(initialize->requested_version).value_or(default_protocol_version);
+        auto reply = success(id, protocol::write_result(protocol::InitializeResult{
+            version, {false}, {impl_->name, impl_->version}}));
+        session.version = version;
         session.phase = Session::Phase::initialized;
-        return success(id, protocol::write_result(protocol::InitializeResult{
-            {protocol_version}, {false}, {impl_->name, impl_->version}}));
+        return reply;
     }
     if (session.phase != Session::Phase::ready)
         return fail(-32002, "Complete initialize and notifications/initialized first");
@@ -235,7 +239,7 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request) cons
     if (method == protocol::Method::call_tool) {
         const auto invocation = protocol::read_call_tool(params);
         if (!invocation)
-            return fail(-32602, "tools/call requires name and optional object arguments; tasks unsupported");
+            return fail(-32602, "tools/call requires name and optional object arguments and _meta; tasks unsupported");
         std::shared_ptr<Impl::Entry> entry;
         {
             std::shared_lock lock(impl_->registry_mutex);
@@ -247,7 +251,7 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request) cons
             // Mutable callbacks are serialized per tool across HTTP sessions.
             // Callbacks must not recursively invoke that same registered tool.
             std::lock_guard lock(entry->mutex);
-            auto result = entry->handler(invocation->arguments);
+            auto result = entry->handler(RequestContext{id, session.version, invocation->metadata}, invocation->arguments);
             if (entry->descriptor.output_schema && !result.is_error() &&
                 !result.has_structured_content())
                 throw std::runtime_error("Missing structured result");

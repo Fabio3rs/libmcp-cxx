@@ -4,6 +4,7 @@
 #include <mcp/arguments.hpp>
 #include <mcp/callable.hpp>
 #include <mcp/expected_traits.hpp>
+#include <mcp/protocol.hpp>
 
 #include <cstdint>
 #include <functional>
@@ -126,10 +127,16 @@ struct ToolAnnotations {
 class ToolDefinition {
 public:
     using Handler = std::move_only_function<ToolResult(const Json&)>;
+    using ContextHandler = std::move_only_function<ToolResult(const RequestContext&, const Json&)>;
 
     ToolDefinition(std::string name, Json input, Handler handler, std::optional<Json> output = std::nullopt)
         : name_(std::move(name)), input_(std::move(input)), output_(std::move(output)),
-          handler_(std::move(handler)) {}
+          handler_(adapt(std::move(handler))) {}
+
+    static ToolDefinition contextual(std::string name, Json input, ContextHandler handler,
+                                     std::optional<Json> output = std::nullopt) {
+        return ToolDefinition(std::move(name), std::move(input), std::move(output), std::move(handler));
+    }
 
     ToolDefinition& description(std::string value) & {
         description_ = std::move(value);
@@ -166,13 +173,25 @@ public:
 
 private:
     friend class Server;
+
+    ToolDefinition(std::string name, Json input, std::optional<Json> output, ContextHandler handler)
+        : name_(std::move(name)), input_(std::move(input)), output_(std::move(output)),
+          handler_(std::move(handler)) {}
+
+    static ContextHandler adapt(Handler handler) {
+        if (!handler) return {};
+        return [handler = std::move(handler)](const RequestContext&, const Json& args) mutable {
+            return handler(args);
+        };
+    }
+
     std::string name_;
     std::string description_;
     std::optional<std::string> title_;
     Json input_;
     std::optional<Json> output_;
     ToolAnnotations annotations_;
-    Handler handler_;
+    ContextHandler handler_;
 };
 
 class ToolGroup {
@@ -261,10 +280,26 @@ ToolResult make_result(R&& result, bool wrap) {
     }
 }
 
+template<class F, class... Args>
+concept ToolCallable = std::invocable<F&, Args...> || std::invocable<F&, const RequestContext&, Args...>;
+
+template<class F, class... Args>
+    requires ToolCallable<F, Args...>
+decltype(auto) invoke_tool(F& fn, const RequestContext& context, Args&&... args) {
+    if constexpr (std::invocable<F&, Args...>)
+        return std::invoke(fn, std::forward<Args>(args)...);
+    else
+        return std::invoke(fn, context, std::forward<Args>(args)...);
+}
+
+template<class F, class... Args>
+using tool_result_t = decltype(invoke_tool(std::declval<F&>(), std::declval<const RequestContext&>(),
+                                          std::declval<Args>()...));
+
 template<class Tool, class... Args>
 consteval bool matches_tool_signature(type_list<Args...>) {
-    if constexpr (std::invocable<Tool&, Args...>) {
-        using Result = std::remove_cvref_t<std::invoke_result_t<Tool&, Args...>>;
+    if constexpr (ToolCallable<Tool, Args...>) {
+        using Result = std::remove_cvref_t<tool_result_t<Tool, Args...>>;
         if constexpr (std::is_void_v<typename Tool::Error>) {
             return std::same_as<Result, typename Tool::Output>;
         } else if constexpr (expected_traits<Result>::value) {
@@ -289,42 +324,47 @@ concept ToolContract = requires {
           type_list<>, type_list<typename T::Input>>{}));
 
 template<class Args, class F>
-    requires std::invocable<std::decay_t<F>&, Args>
+    requires detail::ToolCallable<std::decay_t<F>, Args>
 [[nodiscard]] ToolDefinition make_tool(std::string name, F&& callback) {
     using Fn = std::decay_t<F>;
-    using R = std::invoke_result_t<Fn&, Args>;
+    using R = detail::tool_result_t<Fn, Args>;
     auto input = mcp::schema<Args>(SchemaDirection::Input);
     auto output = detail::result_contract<R>();
-    auto handler = [fn = Fn(std::forward<F>(callback)), wrap = output.wrap](const Json& args) mutable {
+    auto handler = [fn = Fn(std::forward<F>(callback)), wrap = output.wrap](const RequestContext& context, const Json& args) mutable {
         auto decoded = mcp::decode<Args>(args, "$.arguments");
         if constexpr (std::is_void_v<R>) {
-            std::invoke(fn, std::move(decoded));
+            detail::invoke_tool(fn, context, std::move(decoded));
             return ToolResult::structured(Json::object());
         } else {
-            return detail::make_result(std::invoke(fn, std::move(decoded)), wrap);
+            return detail::make_result(detail::invoke_tool(fn, context, std::move(decoded)), wrap);
         }
     };
-    return {std::move(name), std::move(input), std::move(handler), std::move(output.schema)};
+    return ToolDefinition::contextual(std::move(name), std::move(input), std::move(handler),
+                                      std::move(output.schema));
 }
 
 template<class... D, class F>
-    requires std::invocable<std::decay_t<F>&, typename D::value_type...>
+    requires detail::ToolCallable<std::decay_t<F>, typename D::value_type...>
 [[nodiscard]] ToolDefinition make_tool(std::string name, argument_pack<D...> args, F&& callback) {
     using Fn = std::decay_t<F>;
-    using R = std::invoke_result_t<Fn&, typename D::value_type...>;
+    using R = detail::tool_result_t<Fn, typename D::value_type...>;
     auto input = args.schema();
     auto output = detail::result_contract<R>();
     auto handler = [fn = Fn(std::forward<F>(callback)), args = std::move(args), wrap = output.wrap]
-                   (const Json& json) mutable {
+                   (const RequestContext& context, const Json& json) mutable {
         auto values = args.decode(json, "$.arguments");
+        const auto invoke = [&](auto&&... values) -> decltype(auto) {
+            return detail::invoke_tool(fn, context, std::move(values)...);
+        };
         if constexpr (std::is_void_v<R>) {
-            std::apply(fn, std::move(values));
+            std::apply(invoke, std::move(values));
             return ToolResult::structured(Json::object());
         } else {
-            return detail::make_result(std::apply(fn, std::move(values)), wrap);
+            return detail::make_result(std::apply(invoke, std::move(values)), wrap);
         }
     };
-    return {std::move(name), std::move(input), std::move(handler), std::move(output.schema)};
+    return ToolDefinition::contextual(std::move(name), std::move(input), std::move(handler),
+                                      std::move(output.schema));
 }
 
 template<std::size_t N, class F>

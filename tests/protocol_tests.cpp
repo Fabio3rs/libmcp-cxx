@@ -72,6 +72,30 @@ static_assert(!AcceptsNamedTool<Overloaded, 1>);
 static_assert(!AcceptsNamedTool<decltype([](auto) {}), 1>);
 static_assert(!AcceptsNamedTool<decltype([](int&) {}), 1>);
 
+void test_request_context() {
+    mcp::Server server{"context", "1"};
+    server.add_tool("context", "", mcp::arguments(mcp::arg<int>("n")),
+        [](const mcp::RequestContext& context, int n) {
+            check(std::get<std::string_view>(context.id) == "context-id", "context request id");
+            check(context.version == mcp::ProtocolVersion::v2025_11_25, "context negotiated version");
+            check(context.metadata && context.metadata->at("progressToken") == 0, "context metadata");
+            return n;
+        });
+    mcp::Session session;
+    ready(server, session);
+    check(session.version == mcp::ProtocolVersion::v2025_11_25, "session stores negotiated fallback");
+    const auto tool = server.list_tools()["tools"][0];
+    check(tool["inputSchema"]["properties"].size() == 1 &&
+          tool["inputSchema"]["properties"].contains("n"), "context excluded from schema");
+    auto call = request("tools/call", {{"name", "context"}, {"arguments", {{"n", 15}}},
+                                      {"_meta", {{"progressToken", 0}}}});
+    call["id"] = "context-id";
+    check((*server.dispatch(session, call))["result"]["structuredContent"]["value"] == 15,
+          "context reaches typed callback");
+    call["params"]["_meta"] = false;
+    check((*server.dispatch(session, call))["error"]["code"] == -32602, "non-object call metadata rejected");
+}
+
 void test_typed_result_content() {
     const auto output = mcp::ToolResult::from_content({
         mcp::TextContent{"description"},
@@ -316,6 +340,7 @@ void test_standalone_tool() {
 
 int main() {
     try {
+        test_request_context();
         test_typed_result_content();
         test_inferred_tools();
         test_tool_groups();

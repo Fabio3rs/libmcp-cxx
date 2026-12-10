@@ -15,11 +15,10 @@
 
 namespace mcp {
 
-inline constexpr std::string_view protocol_version = "2025-11-25";
-
 struct Session {
     enum class Phase { fresh, initialized, ready };
     Phase phase = Phase::fresh;
+    ProtocolVersion version = default_protocol_version;
 };
 
 class ParseError : public std::runtime_error {
@@ -55,14 +54,14 @@ public:
     }
 
     template<class Args, class F>
-        requires std::invocable<std::decay_t<F>&, Args>
+        requires detail::ToolCallable<std::decay_t<F>, Args>
     Server& add_tool(std::string name, std::string description, F&& callback) {
         return add_tool(mcp::make_tool<Args>(std::move(name), std::forward<F>(callback))
                             .description(std::move(description)));
     }
 
     template<class... D, class F>
-        requires std::invocable<std::decay_t<F>&, typename D::value_type...>
+        requires detail::ToolCallable<std::decay_t<F>, typename D::value_type...>
     Server& add_tool(std::string name, std::string description,
                      argument_pack<D...> args, F&& callback) {
         return add_tool(mcp::make_tool(std::move(name), std::move(args), std::forward<F>(callback))

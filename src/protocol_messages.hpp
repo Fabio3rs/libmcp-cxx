@@ -15,8 +15,6 @@
 
 namespace mcp::detail::protocol {
 
-using RequestId = std::variant<std::int64_t, std::uint64_t, std::string_view>;
-
 inline std::optional<RequestId> read_id(const Json& value) {
     if (value.is_string()) return value.get_ref<const std::string&>();
     if (value.is_number_unsigned()) return value.get<std::uint64_t>();
@@ -78,12 +76,11 @@ inline Incoming read_envelope(const Json& wire) {
     return Notification{operation};
 }
 
-struct ProtocolVersion { std::string_view value; };
 struct Implementation { std::string_view name; std::string_view version; };
 struct ClientCapabilities { const Json& advertised; };
 struct ServerCapabilities { bool tool_list_changed; };
 struct InitializeRequest {
-    ProtocolVersion version;
+    std::string_view requested_version;
     ClientCapabilities capabilities;
     Implementation client;
 };
@@ -103,7 +100,7 @@ inline std::optional<InitializeRequest> read_initialize(const Json& params) {
     const auto* name = read_string(*client, "name");
     const auto* release = read_string(*client, "version");
     if (!name || !release) return std::nullopt;
-    return InitializeRequest{{*version}, {*capabilities}, {*name, *release}};
+    return InitializeRequest{*version, {*capabilities}, {*name, *release}};
 }
 
 struct InitializeResult {
@@ -113,7 +110,7 @@ struct InitializeResult {
 };
 
 inline Json write_result(const InitializeResult& result) {
-    return {{"protocolVersion", result.version.value},
+    return {{"protocolVersion", protocol_version_name(result.version)},
             {"capabilities", {{"tools", {{"listChanged", result.capabilities.tool_list_changed}}}}},
             {"serverInfo", {{"name", result.server.name}, {"version", result.server.version}}}};
 }
@@ -238,14 +235,20 @@ inline Json write_content(const EmbeddedResource& embedded) {
     return with_content_metadata({{"type", "resource"}, {"resource", std::move(resource)}}, embedded.metadata);
 }
 
-struct CallToolRequest { std::string_view name; const Json& arguments; };
+struct CallToolRequest {
+    std::string_view name;
+    const Json& arguments;
+    const Json* metadata;
+};
 
 inline std::optional<CallToolRequest> read_call_tool(const Json& params) {
     const auto* name = read_string(params, "name");
     const auto args = params.find("arguments");
-    if (!name || (args != params.end() && !args->is_object()) || params.contains("task"))
+    const auto meta = params.find("_meta");
+    if (!name || (meta != params.end() && !meta->is_object()) || (args != params.end() && !args->is_object()) || params.contains("task"))
         return std::nullopt;
-    return CallToolRequest{*name, args == params.end() ? empty_object() : *args};
+    return CallToolRequest{*name, args == params.end() ? empty_object() : *args,
+                           meta == params.end() ? nullptr : &*meta};
 }
 
 } // namespace mcp::detail::protocol

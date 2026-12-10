@@ -150,7 +150,7 @@ struct HttpTransport::State {
             }
         }
         if (request.has_header("MCP-Protocol-Version")
-            && request.get_header_value("MCP-Protocol-Version") != protocol_version) {
+            && !parse_protocol_version(request.get_header_value("MCP-Protocol-Version"))) {
             fail(response, 400, "unsupported MCP-Protocol-Version");
             return false;
         }
@@ -181,6 +181,12 @@ struct HttpTransport::State {
         const auto found = sessions.find(id);
         if (found == sessions.end()) {
             fail(response, 404, "MCP session does not exist or has expired");
+            return {};
+        }
+        // The negotiated version is fixed before the connection enters the map.
+        if (request.has_header("MCP-Protocol-Version") &&
+            request.get_header_value("MCP-Protocol-Version") != protocol_version_name(found->second->rpc.version)) {
+            fail(response, 400, "MCP-Protocol-Version does not match the session");
             return {};
         }
         return found->second;

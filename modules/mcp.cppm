@@ -39,6 +39,12 @@ using ::mcp::make_tool;
 using ::mcp::Session;
 using ::mcp::Server;
 using ::mcp::protocol_version;
+using ::mcp::ProtocolVersion;
+using ::mcp::protocol_version_name;
+using ::mcp::parse_protocol_version;
+using ::mcp::default_protocol_version;
+using ::mcp::RequestId;
+using ::mcp::RequestContext;
 using ::mcp::parse_message;
 using ::mcp::rpc_error;
 

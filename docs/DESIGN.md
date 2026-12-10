@@ -30,6 +30,15 @@ o retorno por referência e materializa a projeção sob demanda, o que permite
 falhas de alocação na primeira chamada. `structuredContent` segue aceitando
 objetos JSON para os payloads das tools.
 
+O estado da sessão registra a revisão negociada. Callbacks registrados com
+argumentos explícitos, structs ou contratos podem receber `const RequestContext&`
+como primeiro parâmetro, sem incluir o contexto no schema da tool. O contexto
+expõe ID, revisão e `_meta` para a duração da chamada. O despacho mantém a
+inicialização da revisão 2025-11-25. A revisão
+[2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) descreve
+requisições autocontidas e negociação de capabilities por requisição, que
+requerem um fluxo próprio além de mapear outra string de versão.
+
 ## Relação com os projetos existentes
 
 Do GambiarraORM, os padrões úteis são listas de tipos, identificação de
