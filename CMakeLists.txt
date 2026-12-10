@@ -103,7 +103,7 @@ if(MCP_ENABLE_HTTP)
     "$<INSTALL_INTERFACE:mcp_cpp_deps::httplib>"
     Threads::Threads)
   if(WIN32)
-    target_link_libraries(mcp_http PRIVATE ws2_32)
+    target_link_libraries(mcp_http PUBLIC ws2_32 PRIVATE bcrypt)
   endif()
 endif()
 

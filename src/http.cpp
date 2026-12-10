@@ -4,6 +4,12 @@
 
 #include <httplib.h>
 
+#if defined(_WIN32)
+#include <bcrypt.h>
+#elif defined(__APPLE__)
+#include <cstdlib>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -77,17 +83,26 @@ void rpc_reply(httplib::Response& response, const std::optional<Json>& reply) {
 }
 
 std::string default_session_id() {
+    std::array<std::uint32_t, 8> words{};
+#if defined(_WIN32)
+    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(words.data()), static_cast<ULONG>(sizeof(words)),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        throw std::runtime_error("BCryptGenRandom failed");
+    }
+#elif defined(__APPLE__)
+    arc4random_buf(words.data(), sizeof(words));
+#else
     std::random_device source;
-    // Fail closed on deterministic standard-library implementations. For a
-    // deployment contract, inject the platform's audited CSPRNG explicitly.
+    // Fail closed on deterministic standard-library implementations.
     if (source.entropy() == 0)
         throw std::runtime_error("no nondeterministic session ID source; provide session_id_generator");
     std::uniform_int_distribution<std::uint32_t> distribution;
+    for (auto& word : words) word = distribution(source);
+#endif
     constexpr char hex[] = "0123456789abcdef";
     std::string id;
     id.reserve(64);
-    for (int i = 0; i < 8; ++i) {
-        const auto word = distribution(source);
+    for (auto word : words) {
         for (int shift = 28; shift >= 0; shift -= 4)
             id.push_back(hex[(word >> shift) & 0xf]);
     }

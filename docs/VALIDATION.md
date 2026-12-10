@@ -249,3 +249,18 @@ compilado com Clang 18 em modo estático com HTTP e módulos. Os consumidores
 por header e por `import mcp;` executaram. O configure reutilizou os alvos
 do pai mesmo com os caminhos de busca explícitos do SDK apontando para
 diretórios inexistentes.
+
+### Toolchains do CI e cross-build Windows
+
+O fluxo de módulos, metadata gerada e consumo do pacote instalado passou com
+o Clang e o scanner 23.1.2 disponíveis no Native Lab. O workflow seleciona
+a mesma versão oficial, `llvmorg-23.1.2`, via LLVMUP.
+
+Um cross-build separado com GCC 13 MinGW POSIX gerou as bibliotecas
+compartilhadas e o consumidor externo. Sob Wine, o consumidor instalado,
+157 verificações de protocolo e o smoke HTTP passaram, incluindo
+inicialização, isolamento e encerramento de sessões. Esse teste encontrou
+e cobriu a propagação de Winsock para consumidores e a geração de IDs
+pelo sistema no Windows. Ele não usa o mesmo bundle WinLibs/UCRT do CI.
+Os jobs hospedados de Windows e macOS foram configurados e ainda não
+foram executados nesta validação.

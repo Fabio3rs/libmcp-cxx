@@ -556,10 +556,14 @@ Não há limite geral de tamanho de resposta nem timeout de callback. São lacun
 concretas para a próxima etapa do SDK.
 
 No HTTP, o estado vive em memória e as sessões podem expirar. Não há continuidade
-de sessão após reinício. IDs podem ser fornecidos por um gerador do host; o
-padrão usa random_device e recusa implementações que declarem entropia zero.
-Isso não constitui um contrato criptográfico portátil. O exemplo é local,
-sem autenticação. Para uso remoto, autenticação, política de acesso, TLS e limites
+de sessão após reinício. O host pode fornecer um gerador de IDs. O padrão
+usa `BCryptGenRandom` no Windows, `arc4random_buf` no macOS e
+`std::random_device` com uma checagem de entropia nos demais hosts.
+O exemplo é local e opera sem autenticação.
+[BCryptGenRandom](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom) ·
+[arc4random_buf no macOS](https://keith.github.io/xcode-man-pages/arc4random.3.html)
+
+Para uso remoto, autenticação, política de acesso, TLS e limites
 por cliente precisam de implementação e testes próprios.
 
 ## Próximas decisões antes da extração definitiva

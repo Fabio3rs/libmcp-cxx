@@ -7,6 +7,6 @@ Name: mcp-http
 Description: Optional cpp-httplib transport for the MCP C++ prototype
 Version: @PROJECT_VERSION@
 Requires: mcp-core = @PROJECT_VERSION@ @MCP_PC_HTTP_REQUIRES@
-Libs: -L${libdir} -lmcp_http
-Libs.private: @MCP_PC_THREAD_LIBS@ @MCP_PC_HTTP_SYSTEM_LIBS@
+Libs: -L${libdir} -lmcp_http @MCP_PC_HTTP_SYSTEM_LIBS@
+Libs.private: @MCP_PC_THREAD_LIBS@ @MCP_PC_HTTP_PRIVATE_SYSTEM_LIBS@
 Cflags: -I${includedir}@MCP_PC_HTTP_VENDOR_CFLAGS@ @MCP_PC_HTTP_DEFINES@

@@ -29,7 +29,8 @@ struct HttpOptions {
     std::size_t max_body_bytes = 1024 * 1024;
     std::chrono::seconds session_ttl{1800};
     // Optional host-provided CSPRNG. IDs must be unique, unguessable visible ASCII.
-    // The prototype default uses std::random_device and rejects entropy()==0.
+    // Defaults use OS random bytes on Windows and Apple platforms, and a
+    // nondeterministic std::random_device on other hosts.
     std::function<std::string()> session_id_generator;
 };
 

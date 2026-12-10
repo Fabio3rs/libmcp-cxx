@@ -359,3 +359,17 @@ biblioteca padrão e dependências exigida pela ABI C++ da biblioteca.
 No Native Lab, `nm -D --defined-only` em GCC 13 Release contou 280 → 71
 símbolos definidos no core, 70 → 12 no stdio e 845 → 170 no HTTP. O
 comparador interno de schemas deixou de aparecer na tabela dinâmica.
+
+### Toolchains do CI
+
+O job de módulos no Linux seleciona `llvmorg-23.1.2` via LLVMUP e usa
+`clang-scan-deps` da mesma distribuição. O job de Windows usa o bundle
+WinLibs x64 com GCC, MinGW-w64 e UCRT, seguindo a configuração do workflow
+do etl2md-mcp. O job de macOS ARM64 usa GCC 14 com libstdc++ para obter
+`std::move_only_function`. Os jobs de Windows e macOS incluem testes C++ e
+smoke tests de processo, além da validação de consumidores dos pacotes
+compartilhados extraídos. A matriz do SDK oficial Python roda no Linux.
+Os pacotes MinGW usam a runtime do toolchain; a validação no Windows
+mantém as DLLs do WinLibs no caminho do carregador.
+[LLVMUP no GitHub Actions](https://github.com/Fabio3rs/llvmup#github-actions) ·
+[Workflow Windows do etl2md-mcp](https://github.com/Fabio3rs/etl2md-mcp/blob/master/.github/workflows/windows-build.yml)

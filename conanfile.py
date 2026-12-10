@@ -86,7 +86,7 @@ class McpCppConan(ConanFile):
             http.set_property("cmake_target_name", "mcp::http")
             http.set_property("pkg_config_name", "mcp-http")
             if self.settings.os == "Windows":
-                http.system_libs = ["ws2_32"]
+                http.system_libs = ["ws2_32", "bcrypt"]
             if self.options.shared:
                 http.defines = ["MCP_HTTP_SHARED"]
 
