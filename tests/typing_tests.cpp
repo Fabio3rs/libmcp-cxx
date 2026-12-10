@@ -37,6 +37,7 @@ void rejects(Fn&& fn, std::string_view expected = {}) {
 }
 
 struct NumericId {
+    explicit NumericId(int initial) : value(initial) {}
     int value;
 };
 
@@ -125,6 +126,7 @@ struct ObjectWriter {
     const std::string& path() const { return location; }
     std::string property_path(std::string_view name) const { return location + "." + std::string(name); }
     void write_null() { entries.at(slot.value()).second.reset(); }
+    bool is_null() const { return !entries.at(slot.value()).second.has_value(); }
     void write_integer(int value) { entries.at(slot.value()).second = value; }
 };
 
@@ -196,7 +198,7 @@ struct mcp::codec<NumericId> {
 
     template<class Reader> requires mcp::Decodable<int, Reader>
     static NumericId decode(Reader& reader) {
-        return {mcp::read_value<int>(reader)};
+        return NumericId(mcp::read_value<int>(reader));
     }
 
     template<class Writer> requires mcp::Encodable<int, Writer>
@@ -352,6 +354,36 @@ struct mcp::codec<Port> {
 int main() {
     try {
         using mcp::Json;
+        {
+            const auto named = mcp::arguments(mcp::arg<NumericId>("id").alias("n"),
+                mcp::arg<mcp::presence<int>>("limit").minimum(1),
+                mcp::arg<int>("count").default_value(5));
+            const Entries named_wire{{"limit", std::nullopt}, {"n", 42}};
+            ObjectReader named_reader{named_wire};
+            const auto [identifier, limit, count] = named.decode(named_reader);
+            check(identifier.value == 42 && limit.is_null() && count == 5,
+                  "named arguments resolve JSON-free values and retain descriptor order");
+            const Entries missing_limit{{"id", 1}, {"count", 6}};
+            ObjectReader missing_reader{missing_limit};
+            check(std::get<1>(named.decode(missing_reader)).is_missing(), "named argument distinguishes missing from null");
+            const Entries duplicate_names{{"id", 1}, {"n", 1}};
+            ObjectReader duplicate_named_reader{duplicate_names};
+            rejects([&] { (void)named.decode(duplicate_named_reader); }, "multiple names supplied");
+            Entries output;
+            ObjectWriter presence_output{output};
+            presence_output.begin_object();
+            auto null_child = presence_output.member("null");
+            mcp::write_value(null_child, mcp::presence<int>{nullptr});
+            auto value_child = presence_output.member("number");
+            mcp::write_value(value_child, mcp::presence<int>{std::in_place, 7});
+            auto absent_child = presence_output.member("absent");
+            rejects([&] { mcp::write_value(absent_child, mcp::presence<int>{}); }, "$.absent");
+            auto ambiguous_child = presence_output.member("ambiguous");
+            rejects([&] {
+                mcp::write_value(ambiguous_child, mcp::presence<std::optional<int>>{std::in_place, std::nullopt});
+            }, "$.ambiguous");
+            check(!output[0].second && output[1].second == 7, "presence writes null and present values without JSON");
+        }
         const Entries record_data{{"input", 4}, {"n", 3}, {"limit", std::nullopt}};
         ObjectReader object_reader{record_data};
         const auto typed_record = mcp::read_value<RecordIo>(object_reader);

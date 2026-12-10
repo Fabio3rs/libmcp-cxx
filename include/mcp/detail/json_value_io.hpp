@@ -153,6 +153,7 @@ public:
     void end_object() const noexcept {}
 
     void write_null() { output_ = nullptr; }
+    bool is_null() const noexcept { return output_.is_null(); }
 
     void begin_array(std::size_t size_hint) {
         output_ = Json::array();

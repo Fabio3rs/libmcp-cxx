@@ -181,53 +181,57 @@ typename D::value_type read_missing_member(const D& descriptor, const std::strin
     throw ValidationError(path, "required property is missing");
 }
 
+template<ObjectReader Reader, class Tuple, class Store>
+void read_object(Reader& reader, const Tuple& descriptors, Store&& store) {
+    constexpr auto count = std::tuple_size_v<Tuple>;
+    validate_descriptors(descriptors, SchemaDirection::Input);
+    reader.begin_object();
+    std::array<bool, count> seen{};
+
+    const auto read_field = [&]<std::size_t I>(std::string_view key, Reader& child) {
+        using D = std::remove_cvref_t<std::tuple_element_t<I, Tuple>>;
+        if constexpr (accepts_input_v<D>) {
+            const auto& descriptor = std::get<I>(descriptors);
+            if (matches_input_name(descriptor, key)) {
+                if (seen[I]) {
+                    throw ValidationError(std::string(child.path()),
+                                          "multiple names supplied for property " + descriptor.name);
+                }
+                store.template operator()<I>(read_descriptor_value(descriptor, child));
+                seen[I] = true;
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto fill_field = [&]<std::size_t I>() {
+        using D = std::remove_cvref_t<std::tuple_element_t<I, Tuple>>;
+        if constexpr (accepts_input_v<D>) {
+            if (!seen[I]) {
+                const auto& descriptor = std::get<I>(descriptors);
+                store.template operator()<I>(read_missing_member(descriptor, reader.property_path(descriptor.name)));
+            }
+        }
+    };
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        while (auto entry = reader.next_member()) {
+            auto& [key, child] = *entry;
+            if (!(read_field.template operator()<I>(key, child) || ...)) {
+                throw ValidationError(std::string(child.path()), "unknown property");
+            }
+        }
+        (fill_field.template operator()<I>(), ...);
+    }(std::make_index_sequence<count>{});
+}
+
 template<class T>
 struct reflected_codec {
     template<ObjectReader Reader> requires std::default_initializable<T>
     static T decode(Reader& reader) {
-        const auto& descriptors = mcp::describe<T>();
-        validate_descriptors(descriptors, SchemaDirection::Input);
-        reader.begin_object();
         T result{};
-        std::array<bool, field_count_v<T>> seen{};
-
-        const auto read_field = [&]<std::size_t I>(std::string_view key, Reader& child) {
-            using D = field_t<T, I>;
-            if constexpr (accepts_input_v<D>) {
-                const auto& descriptor = std::get<I>(descriptors);
-                if (matches_input_name(descriptor, key)) {
-                    if (seen[I]) {
-                        throw ValidationError(std::string(child.path()),
-                                              "multiple names supplied for property " + descriptor.name);
-                    }
-                    mcp::get_field<I>(result) = read_descriptor_value(descriptor, child);
-                    seen[I] = true;
-                    return true;
-                }
-            }
-            return false;
-        };
-        const auto read_existing = [&]<std::size_t... I>(std::index_sequence<I...>) {
-            while (auto entry = reader.next_member()) {
-                auto& [key, child] = *entry;
-                if (!(read_field.template operator()<I>(key, child) || ...)) {
-                    throw ValidationError(std::string(child.path()), "unknown property");
-                }
-            }
-        };
-        const auto fill_field = [&]<std::size_t I>() {
-            if constexpr (accepts_input_v<field_t<T, I>>) {
-                if (!seen[I]) {
-                    const auto& descriptor = std::get<I>(descriptors);
-                    mcp::get_field<I>(result) = read_missing_member(descriptor, reader.property_path(descriptor.name));
-                }
-            }
-        };
-        using indices = std::make_index_sequence<field_count_v<T>>;
-        read_existing(indices{});
-        [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (fill_field.template operator()<I>(), ...);
-        }(indices{});
+        read_object(reader, mcp::describe<T>(), [&]<std::size_t I>(auto&& value) {
+            mcp::get_field<I>(result) = std::forward<decltype(value)>(value);
+        });
         return result;
     }
 

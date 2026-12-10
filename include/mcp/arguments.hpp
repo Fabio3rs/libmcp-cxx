@@ -35,11 +35,21 @@ struct argument_pack {
 
     [[nodiscard]] Json schema() const { return detail::object_schema(descriptors); }
 
+    template<detail::ObjectReader Reader>
+        requires (Decodable<typename Descriptors::value_type, Reader> && ...)
+    [[nodiscard]] tuple_type decode(Reader& reader) const {
+        std::tuple<std::optional<typename Descriptors::value_type>...> values;
+        detail::read_object(reader, descriptors, [&]<std::size_t I>(auto&& value) {
+            std::get<I>(values).emplace(std::forward<decltype(value)>(value));
+        });
+        return std::apply([](auto&... value) {
+            return tuple_type{std::move(*value)...};
+        }, values);
+    }
+
     [[nodiscard]] tuple_type decode(const Json& value, std::string path = "$") const {
-        detail::validate_object_members(value, descriptors, path);
-        return std::apply([&](const auto&... descriptor) {
-            return tuple_type{detail::read_member(value, descriptor, path)...};
-        }, descriptors);
+        detail::JsonValueReader reader(value, std::move(path));
+        return decode(reader);
     }
 };
 

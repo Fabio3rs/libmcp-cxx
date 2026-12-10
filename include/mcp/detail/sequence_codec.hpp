@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mcp/presence.hpp>
+#include <mcp/validation_error.hpp>
 #include <mcp/value_io.hpp>
 
 #include <array>
@@ -12,22 +14,55 @@
 
 namespace mcp::detail {
 
+template<class Reader>
+concept NullableReader = requires(Reader& reader) {
+    { reader.try_read_null() } -> std::same_as<bool>;
+};
+
+template<class Writer>
+concept NullableWriter = requires(Writer& writer) {
+    { writer.write_null() } -> std::same_as<void>;
+};
+
 template<class T>
 struct optional_codec {
-    template<class Reader> requires Decodable<T, Reader> && requires(Reader& reader) {
-        { reader.try_read_null() } -> std::same_as<bool>;
-    }
+    template<NullableReader Reader> requires Decodable<T, Reader>
     static std::optional<T> decode(Reader& reader) {
         if (reader.try_read_null()) return std::nullopt;
         return mcp::read_value<T>(reader);
     }
 
-    template<class Writer> requires Encodable<T, Writer> && requires(Writer& writer) {
-        { writer.write_null() } -> std::same_as<void>;
-    }
+    template<NullableWriter Writer> requires Encodable<T, Writer>
     static void encode(Writer& writer, const std::optional<T>& value) {
         if (value) mcp::write_value(writer, *value);
         else writer.write_null();
+    }
+};
+
+template<class T>
+struct presence_codec {
+    template<NullableReader Reader> requires Decodable<T, Reader>
+    static presence<T> decode(Reader& reader) {
+        if (reader.try_read_null()) return nullptr;
+        return presence<T>(std::in_place, mcp::read_value<T>(reader));
+    }
+
+    template<NullableWriter Writer> requires Encodable<T, Writer> && requires(Writer& writer) {
+        { writer.is_null() } -> std::same_as<bool>;
+        { writer.path() } -> std::convertible_to<std::string_view>;
+    }
+    static void encode(Writer& writer, const presence<T>& value) {
+        if (value.is_missing()) {
+            throw ValidationError(std::string(writer.path()), "absent value cannot be encoded outside an object property");
+        }
+        if (value.is_null()) {
+            writer.write_null();
+            return;
+        }
+        mcp::write_value(writer, value.value());
+        if (writer.is_null()) {
+            throw ValidationError(std::string(writer.path()), "present value cannot encode as null");
+        }
     }
 };
 

@@ -134,20 +134,9 @@ struct codec<std::optional<T>> : detail::json_value_codec<std::optional<T>, deta
 };
 
 template<class T>
-struct codec<presence<T>> {
-    static Json schema() { return codec<std::optional<T>>::schema(); }
-
-    static presence<T> decode(const Json& value, std::string path) {
-        if (value.is_null()) return nullptr;
-        return presence<T>(std::in_place, mcp::decode<T>(value, std::move(path)));
-    }
-
-    static Json encode(const presence<T>& value) {
-        if (value.is_missing()) throw ValidationError("$", "absent value cannot be encoded as JSON");
-        if (value.is_null()) return nullptr;
-        auto encoded = mcp::encode(value.value());
-        if (encoded.is_null()) throw ValidationError("$", "present value cannot encode as null");
-        return encoded;
+struct codec<presence<T>> : detail::json_value_codec<presence<T>, detail::presence_codec<T>> {
+    static Json schema() requires SchemaProvider<T> {
+        return codec<std::optional<T>>::schema();
     }
 };
 
@@ -226,40 +215,6 @@ Json object_schema(const Tuple& descriptors, SchemaDirection direction = SchemaD
                    {"required", std::move(required)}, {"additionalProperties", false}};
     if (!alias_groups.empty()) schema["allOf"] = std::move(alias_groups);
     return schema;
-}
-
-template<class Tuple>
-void validate_object_members(const Json& value, const Tuple& descriptors, const std::string& path) {
-    validate_descriptors(descriptors, SchemaDirection::Input);
-    if (!value.is_object()) throw ValidationError(path, "expected object");
-    for (const auto& [name, ignored] : value.items()) {
-        (void)ignored;
-        bool known = false;
-        std::apply([&](const auto&... descriptor) {
-            ((known = known || (accepts_input_v<std::remove_cvref_t<decltype(descriptor)>>
-                                && matches_input_name(descriptor, name))), ...);
-        }, descriptors);
-        if (!known) throw ValidationError(member_path(path, name), "unknown property");
-    }
-}
-
-template<class Descriptor>
-typename Descriptor::value_type read_member(const Json& object, const Descriptor& descriptor, const std::string& path) {
-    auto found = object.find(descriptor.name);
-    for (const auto& alias : input_aliases(descriptor)) {
-        const auto candidate = object.find(alias);
-        if (candidate == object.end()) continue;
-        if (found != object.end()) {
-            throw ValidationError(member_path(path, alias), "multiple names supplied for property " + descriptor.name);
-        }
-        found = candidate;
-    }
-    const auto field_path = member_path(path, found == object.end() ? descriptor.name : found.key());
-    if (found != object.end()) {
-        JsonValueReader reader(*found, field_path);
-        return read_descriptor_value(descriptor, reader);
-    }
-    return read_missing_member(descriptor, field_path);
 }
 
 } // namespace detail

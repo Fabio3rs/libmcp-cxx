@@ -164,9 +164,19 @@ usa `begin_object()`, `member(name)` e `end_object()`. Reader e writer
 fornecem `path()` e `property_path(name)` para diagnósticos. Um reader
 pode oferecer `peek_number()` para validar limites antes do arredondamento.
 
-A navegação JSON fica no adaptador. `presence<T>` e os argumentos
-nomeados ainda usam suas interfaces JSON. A validação de valores e
-defaults é compartilhada entre argumentos nomeados e structs.
+A navegação JSON fica no adaptador. Argumentos nomeados e structs
+refletidas usam a mesma leitura de propriedades, incluindo aliases,
+duplicatas, limites e defaults. Argumentos nomeados produzem uma tupla
+ordenada pela declaração dos descritores, independentemente da ordem
+dos nomes na entrada. Seus valores podem ser construídos pelo decoder
+sem um construtor padrão.
+
+`presence<T>` usa a mesma leitura de null dos opcionais. A escrita
+permite null explícito e exige que um valor presente resulte em um
+valor diferente de null. Um writer de presença expõe `is_null()` para
+essa verificação e `path()` para o diagnóstico. A omissão de um valor
+ausente é responsabilidade do codec de objeto. A fachada JSON continua
+disponível para ambas as APIs.
 
 ## Política de conversão
 
