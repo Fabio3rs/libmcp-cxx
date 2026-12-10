@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -344,18 +345,38 @@ bool output_required(const D& descriptor) {
     return true;
 }
 
+template<class D>
+std::span<const std::string> input_aliases(const D& descriptor) {
+    if constexpr (requires { std::span<const std::string>{descriptor.aliases}; }) {
+        return descriptor.aliases;
+    }
+    return {};
+}
+
+template<class D>
+bool matches_input_name(const D& descriptor, std::string_view name) {
+    const auto aliases = input_aliases(descriptor);
+    return descriptor.name == name || std::find(aliases.begin(), aliases.end(), name) != aliases.end();
+}
+
 template<class Tuple>
 void validate_descriptors(const Tuple& descriptors, SchemaDirection direction) {
     std::vector<std::string_view> names;
+    const auto add_name = [&](std::string_view name) {
+        if (name.empty()) throw std::logic_error("field and argument names must not be empty");
+        if (std::find(names.begin(), names.end(), name) != names.end()) {
+            throw std::logic_error("duplicate field or argument name: " + std::string(name));
+        }
+        names.emplace_back(name);
+    };
     std::apply([&](const auto&... descriptor) {
         ([&] {
             using D = std::remove_cvref_t<decltype(descriptor)>;
             if (!participates<D>(direction)) return;
-            if (descriptor.name.empty()) throw std::logic_error("field and argument names must not be empty");
-            if (std::find(names.begin(), names.end(), descriptor.name) != names.end()) {
-                throw std::logic_error("duplicate field or argument name: " + descriptor.name);
+            add_name(descriptor.name);
+            if (direction == SchemaDirection::Input) {
+                for (const auto& alias : input_aliases(descriptor)) add_name(alias);
             }
-            names.emplace_back(descriptor.name);
             validate_descriptor_bounds(descriptor);
         }(), ...);
     }, descriptors);
@@ -366,6 +387,7 @@ Json object_schema(const Tuple& descriptors, SchemaDirection direction = SchemaD
     validate_descriptors(descriptors, direction);
     auto properties = Json::object();
     auto required = Json::array();
+    auto alias_groups = Json::array();
     std::apply([&](const auto&... descriptor) {
         ([&] {
             using D = std::remove_cvref_t<decltype(descriptor)>;
@@ -383,15 +405,31 @@ Json object_schema(const Tuple& descriptors, SchemaDirection direction = SchemaD
                         property["default"] = std::move(value);
                     }
                 }
+                const auto aliases = direction == SchemaDirection::Input
+                    ? input_aliases(descriptor) : std::span<const std::string>{};
+                if (!aliases.empty()) {
+                    auto choices = Json::array({Json{{"required", Json::array({descriptor.name})}}});
+                    for (const auto& alias : aliases) {
+                        properties[alias] = property;
+                        choices.push_back(Json{{"required", Json::array({alias})}});
+                    }
+                    if (!descriptor.required()) {
+                        Json absent = {{"not", Json{{"anyOf", choices}}}};
+                        choices.push_back(std::move(absent));
+                    }
+                    alias_groups.push_back(Json{{"oneOf", std::move(choices)}});
+                }
                 properties[descriptor.name] = std::move(property);
                 const bool is_required = direction == SchemaDirection::Input
                     ? descriptor.required() : output_required(descriptor);
-                if (is_required) required.push_back(descriptor.name);
+                if (is_required && aliases.empty()) required.push_back(descriptor.name);
             }
         }(), ...);
     }, descriptors);
-    return {{"type", "object"}, {"properties", std::move(properties)},
-            {"required", std::move(required)}, {"additionalProperties", false}};
+    Json schema = {{"type", "object"}, {"properties", std::move(properties)},
+                   {"required", std::move(required)}, {"additionalProperties", false}};
+    if (!alias_groups.empty()) schema["allOf"] = std::move(alias_groups);
+    return schema;
 }
 
 template<class Tuple>
@@ -403,7 +441,7 @@ void validate_object_members(const Json& value, const Tuple& descriptors, const 
         bool known = false;
         std::apply([&](const auto&... descriptor) {
             ((known = known || (accepts_input_v<std::remove_cvref_t<decltype(descriptor)>>
-                                && descriptor.name == name)), ...);
+                                && matches_input_name(descriptor, name))), ...);
         }, descriptors);
         if (!known) throw ValidationError(member_path(path, name), "unknown property");
     }
@@ -412,8 +450,16 @@ void validate_object_members(const Json& value, const Tuple& descriptors, const 
 template<class Descriptor>
 typename Descriptor::value_type read_member(const Json& object, const Descriptor& descriptor, const std::string& path) {
     using value_type = typename Descriptor::value_type;
-    const auto found = object.find(descriptor.name);
-    const auto field_path = member_path(path, descriptor.name);
+    auto found = object.find(descriptor.name);
+    for (const auto& alias : input_aliases(descriptor)) {
+        const auto candidate = object.find(alias);
+        if (candidate == object.end()) continue;
+        if (found != object.end()) {
+            throw ValidationError(member_path(path, alias), "multiple names supplied for property " + descriptor.name);
+        }
+        found = candidate;
+    }
+    const auto field_path = member_path(path, found == object.end() ? descriptor.name : found.key());
     if (found != object.end()) {
         auto value = mcp::decode<value_type>(*found, field_path);
         if constexpr (BoundedDescriptor<Descriptor>) {

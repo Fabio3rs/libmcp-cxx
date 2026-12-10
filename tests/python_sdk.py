@@ -79,6 +79,21 @@ async def matrix(session):
         result = await call(session, "sum", arguments)
         assert result.is_error and result.structured_content is None
 
+    search_validator = Draft202012Validator(tools["search"].input_schema)
+    alias_cases = (
+        ({"q": "CMAKE"}, True),
+        ({"q": "CMAKE", "max_results": None}, True),
+        ({"q": "CMAKE", "max_results": 1}, True),
+        ({"query": "CMAKE", "q": "CMAKE"}, False),
+        ({"q": "CMAKE", "limit": None, "max_results": 1}, False),
+        ({"max_results": 1}, False),
+    )
+    for arguments, valid in alias_cases:
+        assert search_validator.is_valid(arguments) == valid
+        result = await call(session, "search", arguments)
+        assert bool(result.is_error) == (not valid)
+        assert result.structured_content == ({"matches": ["CMake"], "count": 1} if valid else None)
+
     for limit in ({}, {"limit": None}, {"limit": 1}, {"limit": 0}):
         result = await call(session, "search", {"query": "CMAKE", **limit})
         matches = [] if limit.get("limit") == 0 else ["CMake"]

@@ -168,6 +168,7 @@ private:
             std::forward<Self>(self).description, std::forward<Self>(self).default_value_storage,
             self.allow_omission};
         result.constraints = std::forward<Self>(self).constraints;
+        result.aliases = std::forward<Self>(self).aliases;
         return result;
     }
 };

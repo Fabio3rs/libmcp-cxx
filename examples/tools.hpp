@@ -39,8 +39,8 @@ template<> struct mcp::codec<demo::Percent> {
 
 template<> struct mcp::reflect<demo::SearchArgs> {
     inline static const auto fields = std::tuple{
-        mcp::field<&demo::SearchArgs::query>("query", "Text to search in the example catalog").input_only(),
-        mcp::field<&demo::SearchArgs::limit>("limit", "Maximum matches; omitted or null means no limit"),
+        mcp::field<&demo::SearchArgs::query>("query", "Text to search in the example catalog").alias("q").input_only(),
+        mcp::field<&demo::SearchArgs::limit>("limit", "Maximum matches; omitted or null means no limit").alias("max_results"),
         mcp::field<&demo::SearchArgs::case_sensitive>("case_sensitive", "Use ASCII case-sensitive matching").default_value(false)
     };
 };

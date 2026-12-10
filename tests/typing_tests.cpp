@@ -129,7 +129,7 @@ struct mcp::reflect<Projected> {
     inline static const auto fields = std::tuple{
         mcp::field<&Projected::input>("label").input_only().min_length(1),
         mcp::field<&Projected::output>("label").output_only(),
-        mcp::field<&Projected::count>("count").default_value(2),
+        mcp::field<&Projected::count>("count").default_value(2).alias("n"),
         mcp::field<&Projected::private_data>("secret").ignored(),
     };
 };
@@ -213,6 +213,9 @@ int main() {
         check(input_contract["properties"]["count"]["default"] == 2, "input contract publishes default");
         check(input_contract["required"] == Json::array({"label"}), "default permits missing input");
         check(output_contract["required"] == Json::array({"label", "count"}), "emitted defaulted member is required");
+        check(input_contract["properties"]["n"]["default"] == 2
+              && !output_contract["properties"].contains("n")
+              && !output_contract.contains("allOf"), "aliases only appear in the input contract");
         check(!output_contract["properties"]["label"].contains("minLength")
               && !output_contract["properties"]["count"].contains("default"), "output uses its own metadata");
         check(!input_contract["properties"].contains("secret") && !output_contract["properties"].contains("secret"),
@@ -227,6 +230,26 @@ int main() {
               "encode only serializes output fields");
         rejects([] { (void)mcp::decode<Projected>(Json{{"label", "ok"}, {"secret", 0}}); }, "unknown property");
         rejects([] { (void)mcp::decode<Projected>(Json{{"label", ""}}); }, "minLength");
+        const auto aliased = mcp::decode<Projected>(Json{{"label", "ok"}, {"n", 4}});
+        check(mcp::encode(aliased) == Json{{"label", "initial"}, {"count", 4}},
+              "an alias decodes and encodes using the canonical name");
+        rejects([] { (void)mcp::decode<Projected>(Json{{"label", "ok"}, {"count", 1}, {"n", 1}}); },
+                "multiple names supplied");
+        const auto named_aliases = mcp::arguments(mcp::arg<int>("count")
+            .alias(std::string{"n"}).alias("number").minimum(1));
+        check(std::get<0>(named_aliases.decode(Json{{"number", 2}})) == 2, "named argument alias is owned");
+        rejects([&] { (void)named_aliases.decode(Json{{"n", 1}, {"number", 1}}); }, "multiple names supplied");
+        rejects([&] { (void)named_aliases.decode(Json{{"n", 0}}); }, R"(["n"])");
+        rejects([&] { (void)named_aliases.decode(Json::object()); }, "required property is missing");
+        rejects<std::logic_error>([] {
+            (void)mcp::arguments(mcp::arg<int>("a").alias("b"), mcp::arg<int>("b")).schema();
+        }, "duplicate field or argument name");
+        rejects<std::logic_error>([] {
+            (void)mcp::arguments(mcp::arg<int>("a").alias("a")).schema();
+        }, "duplicate field or argument name");
+        rejects<std::logic_error>([] {
+            (void)mcp::arguments(mcp::arg<int>("a").alias("")).schema();
+        }, "names must not be empty");
         const auto patch_schema = mcp::schema<Patch>();
         check(patch_schema.at("required") == Json::array({"required"}), "only explicitly required presence is required");
         check(patch_schema["properties"]["limit"]["default"] == 2, "presence default is published");

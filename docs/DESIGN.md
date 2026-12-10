@@ -77,6 +77,19 @@ limites inconsistentes ou defaults fora do contrato. Use as factories
 `mcp::field` e `mcp::arg` para construir os descritores. Eles também
 aceitam construção posicional, mas deixaram de ser agregados.
 
+### Aliases de entrada
+
+`mcp::field` e `mcp::arg` aceitam `.alias("nome_antigo")` para renomear
+uma chave usada por clientes existentes. Uma chamada pode informar apenas
+um nome para cada valor. O schema e o decoder rejeitam combinações de
+nome canônico e alias, assim como dois aliases do mesmo campo. Campos
+com default ou omissíveis aceitam que todas as grafias estejam ausentes.
+A saída usa o nome canônico.
+
+O alias recebe as mesmas restrições de tipo, faixa, nulidade e comprimento
+que o nome canônico. A configuração rejeita aliases vazios ou que
+coincidam com outro nome aceito na entrada.
+
 ### Contratos de entrada e saída
 
 Use `mcp::schema<T>(mcp::SchemaDirection::Input)` para obter o contrato de

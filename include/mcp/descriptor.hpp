@@ -6,8 +6,10 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace mcp {
 
@@ -65,6 +67,7 @@ struct descriptor_metadata {
     std::optional<T> default_value_storage;
     bool allow_omission = is_presence_v<T>;
     [[no_unique_address]] descriptor_constraints<constraint_type> constraints;
+    std::vector<std::string> aliases;
 
     descriptor_metadata() = default;
 
@@ -80,6 +83,12 @@ struct descriptor_metadata {
     [[nodiscard]] Derived default_value(T value) const {
         auto copy = derived();
         copy.default_value_storage.emplace(std::move(value));
+        return copy;
+    }
+
+    [[nodiscard]] Derived alias(std::string_view name) const {
+        auto copy = derived();
+        copy.aliases.emplace_back(name);
         return copy;
     }
 

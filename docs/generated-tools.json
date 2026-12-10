@@ -44,6 +44,52 @@
       "description": "Search the small in-memory package catalog",
       "inputSchema": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "oneOf": [
+              {
+                "required": [
+                  "query"
+                ]
+              },
+              {
+                "required": [
+                  "q"
+                ]
+              }
+            ]
+          },
+          {
+            "oneOf": [
+              {
+                "required": [
+                  "limit"
+                ]
+              },
+              {
+                "required": [
+                  "max_results"
+                ]
+              },
+              {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "limit"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "max_results"
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ],
         "properties": {
           "case_sensitive": {
             "default": false,
@@ -63,14 +109,29 @@
             ],
             "description": "Maximum matches; omitted or null means no limit"
           },
+          "max_results": {
+            "anyOf": [
+              {
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Maximum matches; omitted or null means no limit"
+          },
+          "q": {
+            "description": "Text to search in the example catalog",
+            "type": "string"
+          },
           "query": {
             "description": "Text to search in the example catalog",
             "type": "string"
           }
         },
-        "required": [
-          "query"
-        ],
+        "required": [],
         "type": "object"
       },
       "name": "search",
