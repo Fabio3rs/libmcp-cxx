@@ -65,6 +65,26 @@ long double limit(const Json& schema, std::string_view key, long double fallback
 
 constexpr auto infinity = std::numeric_limits<long double>::infinity();
 
+const Json& prefix_items(const Json& schema) {
+    static const auto empty = Json::array();
+    const auto it = schema.find("prefixItems");
+    return it == schema.end() ? empty : *it;
+}
+
+long double max_items(const Json& schema) {
+    const auto maximum = limit(schema, "maxItems", infinity);
+    if (schema.contains("items") && schema["items"] == false)
+        return std::min(maximum, static_cast<long double>(prefix_items(schema).size()));
+    return maximum;
+}
+
+const Json& item_schema(const Json& schema, std::size_t index) {
+    const auto& prefix = prefix_items(schema);
+    if (index < prefix.size()) return prefix[index];
+    const auto items = schema.find("items");
+    return items == schema.end() || *items == true ? empty_schema() : *items;
+}
+
 std::string child_path(const std::string& path, std::string_view key) {
     return path + "[" + Json(key).dump() + "]";
 }
@@ -104,7 +124,16 @@ std::optional<std::string> unsupported(const Json& schema, const std::string& pa
         if (kind == "array") {
             if ((key == "minItems" || key == "maxItems") && bound(value, true)) continue;
             if (key == "items") {
-                if (auto error = unsupported(value, path + "[]", depth + 1)) return error;
+                if (!value.is_boolean()) {
+                    if (auto error = unsupported(value, path + "[]", depth + 1)) return error;
+                }
+                continue;
+            }
+            if (key == "prefixItems" && value.is_array() && !value.empty()) {
+                for (std::size_t index = 0; index < value.size(); ++index) {
+                    if (auto error = unsupported(value[index], path + "[" + std::to_string(index) + "]", depth + 1))
+                        return error;
+                }
                 continue;
             }
         }
@@ -117,7 +146,7 @@ std::optional<std::string> unsupported(const Json& schema, const std::string& pa
     const auto min = limit(schema, "minimum", -infinity);
     const auto max = limit(schema, "maximum", infinity);
     if (min > max || (kind == "integer" && std::ceil(min) > std::floor(max)) ||
-        limit(schema, "minItems", 0) > limit(schema, "maxItems", infinity) ||
+        (kind == "array" && limit(schema, "minItems", 0) > max_items(schema)) ||
         limit(schema, "minLength", 0) > limit(schema, "maxLength", infinity))
         return path + ": contradictory bounds";
     return std::nullopt;
@@ -149,12 +178,17 @@ std::optional<std::string> schema_mismatch(const Json& source, const Json& targe
     if (from == "string" && range_mismatch("minLength", "maxLength"))
         return path + ": string length bounds are wider than the receiving contract";
     if (from == "array") {
-        if (range_mismatch("minItems", "maxItems")) return path + ": array length bounds differ";
-        if (limit(source, "maxItems", infinity) == 0) return std::nullopt;
-        const auto from_item = source.find("items");
-        const auto to_item = target.find("items");
-        if (to_item != target.end())
-            return schema_mismatch(from_item == source.end() ? empty_schema() : *from_item, *to_item, path + "[]");
+        const auto maximum = max_items(source);
+        if (limit(source, "minItems", 0) < limit(target, "minItems", 0) || maximum > max_items(target))
+            return path + ": array length bounds differ";
+        const auto prefix_size = std::max(prefix_items(source).size(), prefix_items(target).size());
+        for (std::size_t index = 0; index < prefix_size && index < maximum; ++index) {
+            if (auto error = schema_mismatch(item_schema(source, index), item_schema(target, index),
+                                             path + "[" + std::to_string(index) + "]"))
+                return error;
+        }
+        if (prefix_size < maximum)
+            return schema_mismatch(item_schema(source, prefix_size), item_schema(target, prefix_size), path + "[]");
     }
     if (from == "object") {
         const auto& from_props = property_map(source);

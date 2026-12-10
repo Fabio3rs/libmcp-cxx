@@ -1,0 +1,1 @@
+[{"type":"array","prefixItems":[{"type":"integer"},{"type":"boolean"}],"minItems":2,"items":false},{"type":"array","prefixItems":[{"type":"number"}],"minItems":1,"items":true}]

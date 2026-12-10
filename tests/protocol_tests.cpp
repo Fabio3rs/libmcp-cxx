@@ -11,6 +11,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <tuple>
 
 #if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
 
@@ -170,6 +171,17 @@ void test_binding() {
     auto constrained_map = map_schema;
     constrained_map["properties"] = {{"value", {{"type", "integer"}, {"minimum", 0}}}};
     add_remote("constrained-map-input", constrained_map, out);
+    using Tuple = std::tuple<std::int32_t, bool>;
+    server.add_tool("tuple", "", mcp::arguments(), [] { return Tuple{42, true}; });
+    auto tuple_output = out;
+    tuple_output["properties"]["value"] = mcp::schema<Tuple>();
+    tuple_output["properties"]["value"].erase("maxItems");
+    add_remote("tuple-prefix-length", in, tuple_output);
+    tuple_output["properties"]["value"]["items"] = true;
+    add_remote("tuple-unbounded-tail", in, tuple_output);
+    tuple_output["properties"]["value"]["items"] = false;
+    tuple_output["properties"]["value"]["prefixItems"][1] = {{"type", "string"}};
+    add_remote("tuple-wrong-item", in, tuple_output);
 
     mcp::Session session;
     std::optional<mcp::Json> pending;
@@ -206,6 +218,18 @@ void test_binding() {
     try { (void)client.bind<Map, std::int32_t>("constrained-map-input"); }
     catch (const mcp::CallError& error) { rejected_map_input = error.kind() == mcp::CallError::Kind::binding; }
     check(rejected_map_input, "binding rejects map values outside named property restrictions");
+    const auto tuple_bound = client.bind<void, Tuple>("tuple");
+    check(tuple_bound.compatibility().output.status == mcp::Compatibility::compatible &&
+          tuple_bound().value == Tuple{42, true}, "binding calls tools with fixed tuple results");
+    check(client.bind<void, Tuple>("tuple-prefix-length").compatibility().output.status ==
+              mcp::Compatibility::compatible,
+          "items false bounds tuple length even without maxItems");
+    for (const auto* name : {"tuple-unbounded-tail", "tuple-wrong-item"}) {
+        bool rejected = false;
+        try { (void)client.bind<void, Tuple>(name); }
+        catch (const mcp::CallError& error) { rejected = error.kind() == mcp::CallError::Kind::binding; }
+        check(rejected, "binding rejects incompatible tuple tails and element types");
+    }
     for (const auto* name : {"wide-output", "required-input", "missing-tool"}) {
         bool rejected = false;
         try { (void)client.bind<void, std::int32_t>(name); }
