@@ -96,11 +96,62 @@ void test_inferred_tools() {
     check(invoke("generic", {{"value", 12}}) == 12, "explicit argument works for generic callback");
 }
 
+
+void test_tool_groups() {
+    mcp::Server server{"groups", "1"};
+    auto draft = mcp::make_tool("stable", mcp::args(), [] { return 8; })
+        .title("Display title")
+        .annotations({.title = "Legacy title", .destructive = false, .idempotent = true, .open_world = false});
+    draft.description("Detached description").read_only(false);
+    check(server.list_tools()["tools"].empty(), "draft must not register implicitly");
+    server.add_tool(std::move(draft));
+    const auto published = server.list_tools()["tools"].at(0);
+    check(published["title"] == "Display title" && published["description"] == "Detached description",
+          "title and description are advertised");
+    check(published["annotations"] == mcp::Json{{"title", "Legacy title"}, {"readOnlyHint", false},
+          {"destructiveHint", false}, {"idempotentHint", true}, {"openWorldHint", false}},
+          "explicit false and true hints survive serialization");
+
+    mcp::ToolGroup collision;
+    collision.add(mcp::make_tool("first", mcp::args(), [] { return 1; }));
+    collision.add(mcp::make_tool("stable", mcp::args(), [] { return 2; }));
+    bool rejected = false;
+    try { server.add_tools(std::move(collision)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && server.list_tools()["tools"].size() == 1, "group collision publishes no tools");
+
+    mcp::ToolGroup duplicates;
+    duplicates.add(mcp::make_tool("duplicate", mcp::args(), [] {}));
+    duplicates.add(mcp::make_tool("duplicate", mcp::args(), [] {}));
+    rejected = false;
+    try { server.add_tools(std::move(duplicates)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && server.list_tools()["tools"].size() == 1, "internal duplicates publish no tools");
+
+    mcp::ToolGroup parent, child;
+    parent.add(mcp::make_tool("first", mcp::args(), [] { return 1; }));
+    child.add(mcp::make_tool("second", mcp::args(), [value = std::make_unique<int>(42)] { return *value; }));
+    parent.append(std::move(child));
+    server.add_tools(std::move(parent));
+    check(server.list_tools()["tools"].size() == 3, "composed groups publish every tool");
+    mcp::Session session;
+    ready(server, session);
+    const auto response = server.dispatch(session, request("tools/call", {{"name", "second"}}));
+    check(response->at("result").at("structuredContent").at("value") == 42, "group preserves callback ownership");
+    mcp::ToolGroup late;
+    late.add(mcp::make_tool("late", mcp::args(), [] {}));
+    bool sealed = false;
+    try { server.add_tools(std::move(late)); }
+    catch (const std::logic_error&) { sealed = true; }
+    check(sealed && server.list_tools()["tools"].size() == 3, "sealed registry rejects group");
+}
+
 }
 
 int main() {
     try {
         test_inferred_tools();
+        test_tool_groups();
         mcp::Server server{"test", "1"};
         int called = 0;
         server.add_tool("small", "bounded integer", mcp::arguments(mcp::arg<std::uint8_t>("n").maximum(240)),

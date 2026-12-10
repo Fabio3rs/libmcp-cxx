@@ -76,11 +76,14 @@ inline SearchResult search(const SearchArgs& args) {
 
 inline void register_tools(mcp::Server& server) {
     // Prototype 1: argument names are explicit; types/schema/decoder are shared.
-    server.tool("sum", "Add two signed 32-bit integers without overflowing the result",
-        mcp::args("a", "b"),
+    server.add_tool(mcp::make_tool("sum", mcp::args("a", "b"),
         [](std::int32_t a, std::int32_t b) -> std::int64_t {
             return static_cast<std::int64_t>(a) + b;
-        });
+        })
+        .description("Add two signed 32-bit integers without overflowing the result")
+        .title("Sum")
+        .annotations({.open_world = false})
+        .read_only());
 
     // Prototype 2: ordinary C++ structs, explicit fields, generated input/output.
     server.add_tool<SearchArgs>("search", "Search the small in-memory package catalog", search);

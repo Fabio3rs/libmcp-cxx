@@ -160,6 +160,10 @@
       }
     },
     {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "Add two signed 32-bit integers without overflowing the result",
       "inputSchema": {
         "additionalProperties": false,
@@ -195,7 +199,8 @@
           "value"
         ],
         "type": "object"
-      }
+      },
+      "title": "Sum"
     },
     {
       "description": "Validate and return a percentage",

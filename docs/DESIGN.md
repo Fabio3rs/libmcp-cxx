@@ -219,6 +219,32 @@ que precisa preservar a instância enquanto puder haver chamadas.
 Use o registro explícito com `add_tool` para assinaturas genéricas ou
 argumentos com metadados adicionais.
 
+### Metadados e grupos
+
+`mcp::make_tool` prepara uma definição move-only que contém os schemas,
+o callback e seus metadados. A definição pode ser preparada sem um
+servidor. O registro acontece em `add_tool` ou `add_tools`.
+
+```cpp
+mcp::ToolGroup group;
+group.add(mcp::make_tool("sum", mcp::args("a", "b"), sum)
+    .title("Sum")
+    .description("Add two integers")
+    .read_only());
+server.add_tools(std::move(group));
+```
+
+Use `ToolGroup::append` para compor grupos. Uma colisão de nome ou
+definição inválida impede a publicação do grupo inteiro. A publicação
+ocorre sob o lock que protege o registro e respeita seu congelamento.
+
+`ToolAnnotations` permite declarar hints de leitura, efeitos destrutivos,
+idempotência e interação com entidades externas. Valores booleanos
+explícitos são publicados, inclusive `false`. Os hints são informações
+para clientes. A aplicação continua responsável pelo comportamento e
+pelas verificações de autorização.
+[Referência do MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/schema#toolannotations)
+
 ## Concorrência e limites de operação
 
 As definições são imutáveis depois do primeiro dispatch. A busca usa um lock

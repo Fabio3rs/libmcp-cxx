@@ -70,6 +70,10 @@ async def matrix(session):
     assert set(tools) == {"sum", "search", "validate_percent", "echo", "count_calls"}
     assert set(tools["sum"].input_schema["required"]) == {"a", "b"}
     assert tools["sum"].output_schema["properties"]["value"]["type"] == "integer"
+    assert tools["sum"].title == "Sum"
+    assert tools["sum"].annotations is not None
+    assert tools["sum"].annotations.read_only_hint is True
+    assert tools["sum"].annotations.open_world_hint is False
 
     for tool in tools.values():
         Draft202012Validator.check_schema(tool.input_schema)

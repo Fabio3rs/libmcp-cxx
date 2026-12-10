@@ -87,16 +87,53 @@ Server& Server::operator=(Server&&) noexcept = default;
 
 Server& Server::add_raw_tool(std::string name, std::string description, Json input,
                               Handler handler, std::optional<Json> output) {
-    if (!valid_tool_name(name)) throw std::invalid_argument("Invalid tool name");
-    if (!handler) throw std::invalid_argument("Empty tool handler");
-    if (!named_object_schema(input)) throw std::invalid_argument("inputSchema must describe an object");
-    if (output && !named_object_schema(*output)) throw std::invalid_argument("outputSchema must describe an object");
-    Json metadata{{"name", name}, {"description", std::move(description)}, {"inputSchema", std::move(input)}};
-    if (output) metadata["outputSchema"] = std::move(*output);
+    return add_tool(ToolDefinition(std::move(name), std::move(input), std::move(handler), std::move(output))
+                        .description(std::move(description)));
+}
+
+Server& Server::add_tool(ToolDefinition tool) {
+    return register_tools(std::span(&tool, 1));
+}
+
+Server& Server::add_tools(ToolGroup group) {
+    return register_tools(group.tools_);
+}
+
+Server& Server::register_tools(std::span<ToolDefinition> tools) {
+    decltype(impl_->tools) prepared;
+    for (auto& tool : tools) {
+        if (!valid_tool_name(tool.name_)) throw std::invalid_argument("Invalid tool name");
+        if (!tool.handler_) throw std::invalid_argument("Empty tool handler");
+        if (!named_object_schema(tool.input_)) throw std::invalid_argument("inputSchema must describe an object");
+        if (tool.output_ && !named_object_schema(*tool.output_)) {
+            throw std::invalid_argument("outputSchema must describe an object");
+        }
+        if (prepared.contains(tool.name_)) throw std::invalid_argument("Duplicate tool name: " + tool.name_);
+
+        Json metadata{{"name", tool.name_}, {"description", std::move(tool.description_)},
+                      {"inputSchema", std::move(tool.input_)}};
+        if (tool.title_) metadata["title"] = std::move(*tool.title_);
+        if (tool.output_) metadata["outputSchema"] = std::move(*tool.output_);
+
+        auto annotations = Json::object();
+        auto& hints = tool.annotations_;
+        if (hints.title) annotations["title"] = std::move(*hints.title);
+        if (hints.read_only) annotations["readOnlyHint"] = *hints.read_only;
+        if (hints.destructive) annotations["destructiveHint"] = *hints.destructive;
+        if (hints.idempotent) annotations["idempotentHint"] = *hints.idempotent;
+        if (hints.open_world) annotations["openWorldHint"] = *hints.open_world;
+        if (!annotations.empty()) metadata["annotations"] = std::move(annotations);
+
+        prepared.emplace(std::move(tool.name_),
+                         std::make_shared<Impl::Entry>(std::move(metadata), std::move(tool.handler_)));
+    }
+
     std::unique_lock lock(impl_->registry_mutex);
     if (impl_->sealed) throw std::logic_error("Register tools before serving requests");
-    if (impl_->tools.contains(name)) throw std::invalid_argument("Duplicate tool name: " + name);
-    impl_->tools.emplace(std::move(name), std::make_shared<Impl::Entry>(std::move(metadata), std::move(handler)));
+    for (const auto& entry : prepared) {
+        if (impl_->tools.contains(entry.first)) throw std::invalid_argument("Duplicate tool name: " + entry.first);
+    }
+    impl_->tools.merge(prepared);
     return *this;
 }
 
