@@ -367,8 +367,9 @@ comparador interno de schemas deixou de aparecer na tabela dinâmica.
 
 ### Toolchains do CI
 
-O job de módulos no Linux seleciona `llvmorg-23.1.2` via LLVMUP e usa
-`clang-scan-deps` da mesma distribuição. O job de Windows usa o bundle
+O job de módulos no Linux instala o pacote oficial completo
+`llvmorg-23.1.2` via LLVMUP e usa `clang-scan-deps` da mesma distribuição.
+O job de Windows usa o CMake do runner para resolver as dependências e o bundle
 WinLibs x64 com GCC, MinGW-w64 e UCRT, seguindo a configuração do workflow
 do etl2md-mcp. O job de macOS ARM64 usa GCC 14 com libstdc++ para obter
 `std::move_only_function`. Os jobs de Windows e macOS incluem testes C++ e
