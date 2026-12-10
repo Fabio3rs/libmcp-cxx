@@ -224,6 +224,39 @@ void read_object(Reader& reader, const Tuple& descriptors, Store&& store) {
     }(std::make_index_sequence<count>{});
 }
 
+template<class Map, class... Policies>
+struct string_map_codec {
+    using V = typename Map::mapped_type;
+
+    template<ObjectReader Reader>
+        requires Decodable<V, Reader> && (std::default_initializable<Policies> && ...)
+    static Map decode(Reader& reader) {
+        reader.begin_object();
+        Map result;
+        while (auto entry = reader.next_member()) {
+            auto& [view, child] = *entry;
+            // A streaming reader may invalidate the key while reading the child.
+            std::string name(view);
+            if (result.contains(name)) {
+                throw ValidationError(std::string(child.path()), "duplicate map key");
+            }
+            auto value = mcp::read_value<V>(child);
+            result.emplace(std::move(name), std::move(value));
+        }
+        return result;
+    }
+
+    template<ObjectWriter Writer> requires Encodable<V, Writer>
+    static void encode(Writer& writer, const Map& value) {
+        writer.begin_object();
+        for (const auto& [name, mapped] : value) {
+            auto child = writer.member(name);
+            mcp::write_value(child, mapped);
+        }
+        writer.end_object();
+    }
+};
+
 template<class T>
 struct reflected_codec {
     template<ObjectReader Reader> requires std::default_initializable<T>

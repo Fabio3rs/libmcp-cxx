@@ -9,6 +9,8 @@
 #include <exception>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -110,35 +112,66 @@ struct vector_codec {
     }
 };
 
+template<class Reader>
+concept FixedSequenceReader = SequenceReader<Reader> && requires(Reader& reader) {
+    { reader.error(std::string{}) } -> std::derived_from<std::exception>;
+};
+
+template<std::size_t Size, FixedSequenceReader Reader, class Construct>
+auto read_fixed_sequence(Reader& reader, Construct&& construct) {
+    const auto length_error = [&] { return reader.error("expected array of length " + std::to_string(Size)); };
+    const auto size = reader.begin_array();
+    if (size && *size != Size) throw length_error();
+
+    const auto read_next = [&]<class T>() {
+        auto child = reader.next_element();
+        if (!child) throw length_error();
+        return mcp::read_value<T>(*child);
+    };
+    auto result = std::forward<Construct>(construct)(read_next);
+    if (reader.next_element()) throw length_error();
+    return result;
+}
+
 template<class T, std::size_t N>
 struct array_codec {
     using value_type = std::array<T, N>;
 
-    template<SequenceReader Reader> requires Decodable<T, Reader> && requires(Reader& reader) {
-        { reader.error(std::string{}) } -> std::derived_from<std::exception>;
-    }
+    template<FixedSequenceReader Reader> requires Decodable<T, Reader>
     static value_type decode(Reader& reader) {
-        const auto size = reader.begin_array();
-        if (size && *size != N) throw reader.error(length_error());
-        const auto read_next = [&](std::size_t) {
-            auto child = reader.next_element();
-            if (!child) throw reader.error(length_error());
-            return mcp::read_value<T>(*child);
-        };
-        auto result = [&]<std::size_t... I>(std::index_sequence<I...>) {
-            return value_type{read_next(I)...};
-        }(std::make_index_sequence<N>{});
-        if (reader.next_element()) throw reader.error(length_error());
-        return result;
+        return read_fixed_sequence<N>(reader, [](auto& next) {
+            return [&]<std::size_t... I>(std::index_sequence<I...>) {
+                return value_type{(static_cast<void>(I), next.template operator()<T>())...};
+            }(std::make_index_sequence<N>{});
+        });
     }
 
     template<SequenceWriter Writer> requires Encodable<T, Writer>
     static void encode(Writer& writer, const value_type& value) {
         write_sequence<T>(writer, value);
     }
+};
 
-private:
-    static std::string length_error() { return "expected array of length " + std::to_string(N); }
+template<class Product, class... Ts>
+struct positional_codec {
+    template<FixedSequenceReader Reader>
+        requires ((!std::is_reference_v<Ts> && Decodable<Ts, Reader>) && ...)
+    static Product decode(Reader& reader) {
+        return read_fixed_sequence<sizeof...(Ts)>(reader, [](auto& next) {
+            return Product{next.template operator()<Ts>()...};
+        });
+    }
+
+    template<SequenceWriter Writer> requires (Encodable<Ts, Writer> && ...)
+    static void encode(Writer& writer, const Product& value) {
+        writer.begin_array(sizeof...(Ts));
+        const auto append = [&](const auto& item) {
+            auto child = writer.append_element();
+            mcp::write_value(child, item);
+        };
+        std::apply([&](const auto&... item) { (append(item), ...); }, value);
+        writer.end_array();
+    }
 };
 
 } // namespace mcp::detail

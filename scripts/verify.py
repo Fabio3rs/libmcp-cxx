@@ -50,7 +50,8 @@ def main():
     run(["ctest", "--test-dir", build, "-C", "Release", "--output-on-failure"])
     if importlib.util.find_spec("jsonschema"):
         run([sys.executable, root / "tests/schema_contract.py",
-             executable(build, "mcp_schema_demo"), executable(build, "mcp_typed_stdio")])
+             executable(build, "mcp_schema_demo"), executable(build, "mcp_typed_stdio"),
+             executable(build, "mcp_typing_tests")])
     else:
         print("SKIP optional independent schema contract check: install Python jsonschema to enable")
     suffix = uuid.uuid4().hex[:8]

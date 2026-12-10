@@ -5,12 +5,14 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -351,9 +353,59 @@ struct mcp::codec<Port> {
     }
 };
 
-int main() {
+int main(int argc, char** argv) {
     try {
         using mcp::Json;
+        if (argc == 2 && std::string_view(argv[1]) == "--codec-schemas") {
+            std::cout << Json{
+                {"tuple", mcp::schema<std::tuple<int, std::string, std::optional<int>>>()},
+                {"pair", mcp::schema<std::pair<int, std::string>>()},
+                {"empty_tuple", mcp::schema<std::tuple<>>()},
+                {"map", mcp::schema<std::map<std::string, std::optional<int>>>()},
+                {"unordered_map", mcp::schema<std::unordered_map<std::string, std::pair<int, int>>>()},
+            }.dump() << '\n';
+            return 0;
+        }
+
+        {
+            using Product = std::tuple<int, std::string, std::optional<int>>;
+            const Product item{7, "text", std::nullopt};
+            check(mcp::encode(item) == Json::array({7, "text", nullptr}), "tuple encodes positionally");
+            check(mcp::decode<Product>(mcp::encode(item)) == item, "heterogeneous tuple round-trip");
+            check(mcp::encode(std::tuple<>{}) == Json::array(), "empty tuple encodes as an empty array");
+            check(mcp::schema<std::tuple<>>().at("items") == false, "empty tuple schema excludes every item");
+            rejects([] { (void)mcp::decode<Product>(Json::array({7, "text"})); }, "length 3");
+            rejects([] { (void)mcp::decode<Product>(Json::array({7, false, nullptr}), "$.t"); }, "$.t[1]");
+            using Pair = std::pair<NumericId, std::optional<int>>;
+            const std::array<std::optional<int>, 2> sequence{42, std::nullopt};
+            ArrayReader sequence_reader{sequence};
+            const auto product = mcp::read_value<Pair>(sequence_reader);
+            check(product.first.value == 42 && !product.second, "pair reads a non-default-constructible value");
+            std::vector<std::optional<int>> sequence_output;
+            ArrayWriter sequence_writer{sequence_output};
+            mcp::write_value(sequence_writer, product);
+            check(sequence_output == std::vector<std::optional<int>>{42, std::nullopt},
+                  "pair writes via non-JSON backend");
+
+            using Map = std::map<std::string, std::optional<int>>;
+            const Entries wire{{"β", 2}, {"a", std::nullopt}};
+            ObjectReader map_reader{wire};
+            const Map map = mcp::read_value<Map>(map_reader);
+            check(map.at("β") == 2 && !map.at("a"), "map reads arbitrary keys and nullable values");
+            Entries map_output;
+            ObjectWriter map_writer{map_output};
+            mcp::write_value(map_writer, map);
+            check(map_output == Entries{{"a", std::nullopt}, {"β", 2}}, "map writes through object backend");
+            const Entries duplicated{{"a", 1}, {"a", 2}};
+            ObjectReader duplicate_reader{duplicated};
+            rejects([&] { (void)mcp::read_value<Map>(duplicate_reader); }, "duplicate map key");
+            rejects([] { (void)mcp::decode<Map>(Json::array()); }, "expected object");
+            rejects([] { (void)mcp::decode<Map>(Json{{"a", false}}, "$.m"); }, R"($.m["a"])");
+            using Unordered = std::unordered_map<std::string, std::pair<int, int>>;
+            const Unordered unordered{{"ab", {1, 2}}, {"cd", {3, 4}}};
+            check(mcp::decode<Unordered>(mcp::encode(unordered)) == unordered,
+                  "unordered_map round-trips nested pairs");
+        }
         {
             const auto named = mcp::arguments(mcp::arg<NumericId>("id").alias("n"),
                 mcp::arg<mcp::presence<int>>("limit").minimum(1),

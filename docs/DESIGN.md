@@ -178,6 +178,20 @@ essa verificação e `path()` para o diagnóstico. A omissão de um valor
 ausente é responsabilidade do codec de objeto. A fachada JSON continua
 disponível para ambas as APIs.
 
+### Tuplas, pares e mapas
+
+`std::tuple<Ts...>` e `std::pair<A, B>` usam arrays posicionais no JSON.
+O comprimento deve coincidir com a aridade. O schema usa `prefixItems`
+para as posições e `items: false` para impedir posições extras. Uma
+tupla vazia aceita somente `[]`.
+[JSON Schema 2020-12 para arrays](https://json-schema.org/understanding-json-schema/reference/array)
+
+`std::map<std::string, T>` e `std::unordered_map<std::string, T>`
+usam objetos JSON. O decoder copia a chave antes de ler o valor e
+rejeita chaves equivalentes segundo o comparador do container.
+`additionalProperties` publica o contrato de cada valor.
+[JSON Schema para propriedades adicionais](https://json-schema.org/understanding-json-schema/reference/object#additionalproperties)
+
 ## Política de conversão
 
 | C++ | Schema | Regra de leitura |

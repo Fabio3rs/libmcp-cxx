@@ -62,6 +62,8 @@ int main() {
     IntegerWriter writer;
     mcp::write_value(writer, 21);
     if (writer.written != 21) return 1;
+    const auto tuple = std::tuple{1, false};
+    if (mcp::decode<decltype(tuple)>(mcp::encode(tuple)) != tuple) return 1;
     const auto sequence = mcp::encode(std::array<int, 2>{1, 2});
     if (mcp::decode<std::array<int, 2>>(sequence) != std::array<int, 2>{1, 2}) return 1;
     mcp::Server server{"module-test", "1"};

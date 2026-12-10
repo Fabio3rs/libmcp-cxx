@@ -9,7 +9,29 @@ import sys
 from jsonschema import Draft202012Validator
 
 
+def verify_container_schemas(executable):
+    schemas = json.loads(subprocess.check_output([executable, "--codec-schemas"], text=True))
+    cases = {
+        "tuple": [([1, "s", None], True), ([1, "s"], False),
+                  ([1, "s", None, 9], False), ([1, False, None], False)],
+        "pair": [([1, "s"], True), ([1], False), ({"0": 1, "1": "s"}, False)],
+        "empty_tuple": [([], True), ([1], False)],
+        "map": [({"λ": None, "x": 2.0}, True), ({"x": True}, False), ([], False)],
+        "unordered_map": [({"x": [1, 2]}, True), ({"x": [1]}, False),
+                          ({"x": [1, 2, 3]}, False), ({"x": [1, "s"]}, False)],
+    }
+    for name, values in cases.items():
+        schema = schemas[name]
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        for value, valid in values:
+            assert validator.is_valid(value) == valid, (name, value, valid)
+    print(f"schema contract: {len(schemas)} container schemas passed")
+
+
 def main():
+    if len(sys.argv) > 3:
+        verify_container_schemas(sys.argv[3])
     definitions = json.loads(subprocess.check_output([sys.argv[1]], text=True))["tools"]
     tools = {tool["name"]: tool for tool in definitions}
     for tool in definitions:

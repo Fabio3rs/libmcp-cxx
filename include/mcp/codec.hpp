@@ -11,11 +11,13 @@
 #include <concepts>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -153,6 +155,54 @@ struct codec<std::array<T, N>> : detail::json_value_codec<std::array<T, N>, deta
     static Json schema() requires SchemaProvider<T> {
         return {{"type", "array"}, {"items", mcp::schema<T>()}, {"minItems", N}, {"maxItems", N}};
     }
+};
+
+namespace detail {
+
+template<SchemaProvider... Ts>
+Json positional_schema() {
+    Json result{{"type", "array"}, {"minItems", sizeof...(Ts)}, {"items", false}};
+    if constexpr (sizeof...(Ts) != 0) {
+        result["prefixItems"] = Json::array({mcp::schema<Ts>()...});
+    }
+    return result;
+}
+
+template<SchemaProvider T>
+Json string_map_schema() {
+    return {{"type", "object"}, {"additionalProperties", mcp::schema<T>()}};
+}
+
+} // namespace detail
+
+template<class... Ts>
+struct codec<std::tuple<Ts...>> : detail::json_value_codec<
+    std::tuple<Ts...>, detail::positional_codec<std::tuple<Ts...>, Ts...>> {
+    static Json schema() requires (SchemaProvider<Ts> && ...) {
+        return detail::positional_schema<Ts...>();
+    }
+};
+
+template<class First, class Second>
+struct codec<std::pair<First, Second>> : detail::json_value_codec<
+    std::pair<First, Second>, detail::positional_codec<std::pair<First, Second>, First, Second>> {
+    static Json schema() requires SchemaProvider<First> && SchemaProvider<Second> {
+        return detail::positional_schema<First, Second>();
+    }
+};
+
+template<class V, class Compare, class Allocator>
+struct codec<std::map<std::string, V, Compare, Allocator>> : detail::json_value_codec<
+    std::map<std::string, V, Compare, Allocator>,
+    detail::string_map_codec<std::map<std::string, V, Compare, Allocator>, Compare, Allocator>> {
+    static Json schema() requires SchemaProvider<V> { return detail::string_map_schema<V>(); }
+};
+
+template<class V, class Hash, class Equal, class Allocator>
+struct codec<std::unordered_map<std::string, V, Hash, Equal, Allocator>> : detail::json_value_codec<
+    std::unordered_map<std::string, V, Hash, Equal, Allocator>,
+    detail::string_map_codec<std::unordered_map<std::string, V, Hash, Equal, Allocator>, Hash, Equal, Allocator>> {
+    static Json schema() requires SchemaProvider<V> { return detail::string_map_schema<V>(); }
 };
 
 namespace detail {
