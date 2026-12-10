@@ -85,7 +85,7 @@ jobs:
           sudo apt-get install -y clang-18 clang-tools-18
       - name: Build and test import mcp
         run: |
-          cmake --preset stdio -DMCP_ENABLE_MODULES=ON -DMCP_BUILD_EXAMPLES=OFF
+          cmake --preset stdio -DMCP_ENABLE_MODULES=ON -DMCP_BUILD_METADATA_GENERATOR=ON -DMCP_BUILD_EXAMPLES=OFF
           cmake --build --preset stdio --parallel 2
           ctest --preset stdio
           cmake --install build/stdio --prefix "${PWD}/build/module-stage"

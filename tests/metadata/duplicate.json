@@ -1,0 +1,7 @@
+{
+  "model": "metadata_test::Record",
+  "fields": [
+    {"member": "id", "name": "id", "aliases": ["label"]},
+    {"member": "label", "name": "label"}
+  ]
+}

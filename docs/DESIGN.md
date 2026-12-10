@@ -639,3 +639,34 @@ síncrono usa os streams das respostas POST. Streams GET permanentes,
 reconexão SSE por último ID de evento e chamadas iniciadas pelo servidor
 que esperam uma resposta antes de concluir o POST requerem outro fluxo.
 [Streamable HTTP no MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http)
+
+## Metadata gerada
+
+A fronteira de um gerador é uma especialização C++ de `mcp::reflect<T>` com
+`fields`, a mesma usada por descrições manuais. O gerador pode emitir
+`field<&T::member>`, `accessed_field<A>` ou `indexed_field<P, I>`. Um frontend
+baseado em Clang pode resolver nomes e membros antes de emitir esse código.
+Um provider de reflexão da linguagem pode preencher a mesma tupla a partir de
+descritores obtidos na compilação. Em ambos os casos, nomes no wire, aliases,
+visibilidade e construtores de hidratação continuam explícitos.
+
+O modelgen do GambiarraORM separa o frontend do schema que ele preenche e
+dos geradores que o consomem. O Protobuf também separa a entrada do gerador
+do código gerado, com descritores passados ao plugin. A prova de conceito
+deste SDK aplica essa separação com estruturas locais `Model` e `Field`,
+validação e emissão C++. [Modelgen do GambiarraORM](https://github.com/Fabio3rs/GambiarraORM/tree/main/modelgen) ·
+[API de plugin do Protobuf](https://protobuf.dev/reference/cpp/api-docs/google.protobuf.compiler.plugin.pb/)
+
+```sh
+cmake -S . -B build/metadata -DMCP_BUILD_METADATA_GENERATOR=ON
+cmake --build build/metadata --target mcp_metadata_gen
+build/metadata/mcp_metadata_gen tests/metadata/record.json > record_metadata.hpp
+```
+
+O gerador usa metadata JSON explícita para um tipo C++ já declarado. O
+arquivo gerado deve ser incluído depois da declaração do tipo, de `<tuple>`,
+`<string_view>` e do header de reflexão ou de `import mcp;`. O compilador
+verifica os ponteiros para membros e a validade de cada política para o
+tipo real. Os testes geram esse arquivo no build e usam a mesma saída em
+consumidores por header e por módulo. Nenhum frontend de AST é necessário
+para compilar ou usar o SDK.

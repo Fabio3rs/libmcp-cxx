@@ -12,6 +12,7 @@ option(MCP_ENABLE_MODULES "Build the C++23 module import mcp" OFF)
 option(MCP_ENABLE_HTTP "Build the cpp-httplib HTTP transport" OFF)
 option(MCP_BUILD_EXAMPLES "Build the prototype examples" ${PROJECT_IS_TOP_LEVEL})
 option(MCP_BUILD_TESTS "Build the prototype tests" ${PROJECT_IS_TOP_LEVEL})
+option(MCP_BUILD_METADATA_GENERATOR "Build the optional MCP metadata generator" OFF)
 option(MCP_BUILD_BENCHMARKS "Build optional MCP performance benchmarks" OFF)
 option(MCP_TEST_PYTHON_SDK "Run interoperability tests with the official Python MCP SDK and Hypothesis" OFF)
 option(MCP_INSTALL "Generate installation and package rules" ${PROJECT_IS_TOP_LEVEL})
@@ -130,8 +131,42 @@ if(MCP_BUILD_BENCHMARKS)
   endif()
 endif()
 
+if(MCP_BUILD_METADATA_GENERATOR)
+  add_executable(mcp_metadata_gen tools/mcp_metadata_gen.cpp)
+  target_link_libraries(mcp_metadata_gen PRIVATE mcp::core)
+endif()
+
 if(MCP_BUILD_TESTS)
   enable_testing()
+  if(MCP_BUILD_METADATA_GENERATOR)
+    set(_metadata_header "${CMAKE_CURRENT_BINARY_DIR}/record_metadata.hpp")
+    add_custom_command(OUTPUT "${_metadata_header}"
+      COMMAND ${CMAKE_COMMAND}
+        "-DGENERATOR=$<TARGET_FILE:mcp_metadata_gen>"
+        "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/tests/metadata/record.json"
+        "-DOUTPUT=${_metadata_header}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/metadata/generate.cmake"
+      DEPENDS mcp_metadata_gen tests/metadata/record.json tests/metadata/generate.cmake
+      VERBATIM)
+    add_custom_target(mcp_test_metadata DEPENDS "${_metadata_header}")
+    add_executable(mcp_generated_metadata_tests tests/metadata/generated_test.cpp)
+    add_dependencies(mcp_generated_metadata_tests mcp_test_metadata)
+    target_include_directories(mcp_generated_metadata_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(mcp_generated_metadata_tests PRIVATE mcp::core)
+    add_test(NAME generated_metadata COMMAND mcp_generated_metadata_tests)
+    add_test(NAME invalid_metadata COMMAND mcp_metadata_gen
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/metadata/duplicate.json")
+    set_tests_properties(invalid_metadata PROPERTIES WILL_FAIL TRUE)
+    if(MCP_ENABLE_MODULES)
+      add_executable(mcp_generated_module_tests tests/metadata/generated_test.cpp)
+      add_dependencies(mcp_generated_module_tests mcp_test_metadata)
+      target_include_directories(mcp_generated_module_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+      target_compile_definitions(mcp_generated_module_tests PRIVATE MCP_TEST_IMPORT)
+      set_property(TARGET mcp_generated_module_tests PROPERTY CXX_SCAN_FOR_MODULES ON)
+      target_link_libraries(mcp_generated_module_tests PRIVATE mcp::module)
+      add_test(NAME generated_metadata_module COMMAND mcp_generated_module_tests)
+    endif()
+  endif()
   add_executable(mcp_typing_tests tests/typing_tests.cpp)
   target_link_libraries(mcp_typing_tests PRIVATE mcp::core)
   add_test(NAME typing COMMAND mcp_typing_tests)

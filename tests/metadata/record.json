@@ -1,0 +1,8 @@
+{
+  "model": "metadata_test::Record",
+  "fields": [
+    {"member": "id", "name": "id", "aliases": ["identifier"], "visibility": "input"},
+    {"member": "label", "name": "label", "description": "Rótulo \"wire\"", "omittable": true},
+    {"member": "status", "name": "status", "visibility": "output"}
+  ]
+}
