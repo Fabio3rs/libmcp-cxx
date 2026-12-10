@@ -139,6 +139,21 @@ void test_typed_result_content() {
     check((*result)["result"] == wire, "dispatch serializes typed content");
 }
 
+void test_shared_structured_result() {
+    const mcp::Json object{{"nested", {{"key", mcp::Json::array({1, 2, 3})}}}};
+    const auto cached = mcp::ToolResult::structured(object);
+    const auto& projection = cached.json();
+    mcp::Server server{"shared-result", "1"};
+    server.tool("cached", mcp::args(), [cached] { return cached; });
+    mcp::Session session;
+    ready(server, session);
+    for (int i = 0; i < 2; ++i) {
+        const auto response = server.dispatch(session, request("tools/call", {{"name", "cached"}}));
+        check((*response)["result"] == projection, "dispatch preserves a shared structured result");
+    }
+    check(cached.json()["structuredContent"] == object, "cached result remains available");
+}
+
 void test_inferred_tools() {
     Counter borrowed;
     mcp::Server server{"inferred", "1"};
@@ -342,6 +357,7 @@ int main() {
     try {
         test_request_context();
         test_typed_result_content();
+        test_shared_structured_result();
         test_inferred_tools();
         test_tool_groups();
         test_standalone_tool();

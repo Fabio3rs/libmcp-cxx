@@ -112,7 +112,9 @@ private:
     struct State;
 
     ToolResult(std::vector<Content> content, bool is_error, std::optional<Json> structured);
-    [[nodiscard]] Json to_wire() const;
+    [[nodiscard]] Json wire_content() const;
+    [[nodiscard]] Json to_wire() const &;
+    [[nodiscard]] Json to_wire() &&;
     std::shared_ptr<State> state_;
 };
 

@@ -34,7 +34,7 @@ struct ToolResult::State {
 
     const std::vector<Content> content;
     const bool is_error;
-    const std::optional<Json> structured;
+    std::optional<Json> structured;
     std::once_flag wire_once;
     Json wire;
 };
@@ -73,14 +73,29 @@ bool ToolResult::has_structured_content() const noexcept {
     return state_ && state_->structured.has_value();
 }
 
-Json ToolResult::to_wire() const {
+Json ToolResult::wire_content() const {
     if (!state_) return nullptr;
     auto items = Json::array();
     for (const auto& item : content()) {
         items.push_back(std::visit([](const auto& value) { return protocol::write_content(value); }, item));
     }
-    Json result{{"content", std::move(items)}, {"isError", is_error()}};
+    return {{"content", std::move(items)}, {"isError", is_error()}};
+}
+
+Json ToolResult::to_wire() const & {
+    auto result = wire_content();
     if (has_structured_content()) result["structuredContent"] = *state_->structured;
+    return result;
+}
+
+Json ToolResult::to_wire() && {
+    auto result = wire_content();
+    if (has_structured_content()) {
+        // Only the dispatcher consumes its local result. A copy retained by
+        // the callback must keep both its payload and its JSON projection.
+        if (state_.use_count() == 1) result["structuredContent"] = std::move(*state_->structured);
+        else result["structuredContent"] = *state_->structured;
+    }
     return result;
 }
 
@@ -255,7 +270,7 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request) cons
             if (entry->descriptor.output_schema && !result.is_error() &&
                 !result.has_structured_content())
                 throw std::runtime_error("Missing structured result");
-            return success(id, result.to_wire());
+            return success(id, std::move(result).to_wire());
         } catch (const ValidationError& e) {
             return success(id, ToolResult::error(e.what()).to_wire());
         } catch (const ToolError& e) {

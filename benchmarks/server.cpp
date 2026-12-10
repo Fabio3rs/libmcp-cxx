@@ -17,6 +17,13 @@
 #include <string_view>
 #include <vector>
 
+#ifdef MCP_BENCH_ALLOCATIONS
+namespace benchmark_allocations {
+void begin() noexcept;
+void end(std::size_t& calls, std::size_t& bytes) noexcept;
+}
+#endif
+
 namespace {
 
 struct Item {
@@ -53,8 +60,6 @@ volatile std::uint64_t sink = 0;
 template<class Run>
 void measure(std::string_view workload, std::string_view operation, std::size_t bytes,
              std::size_t iterations, std::size_t samples, Run run) {
-    std::vector<double> elapsed;
-    elapsed.reserve(samples);
     const auto warmup = std::min<std::size_t>(iterations, 100);
     const auto execute = [&](std::size_t count) {
         std::uint64_t checksum = 0;
@@ -62,6 +67,19 @@ void measure(std::string_view workload, std::string_view operation, std::size_t 
         sink = checksum;
     };
     execute(warmup);
+#ifdef MCP_BENCH_ALLOCATIONS
+    std::size_t calls = 0;
+    std::size_t allocated_bytes = 0;
+    benchmark_allocations::begin();
+    for (std::size_t sample = 0; sample < samples; ++sample) execute(iterations);
+    benchmark_allocations::end(calls, allocated_bytes);
+    const auto operations = static_cast<double>(samples) * iterations;
+    std::cout << workload << ',' << operation << ',' << bytes << ',' << warmup << ','
+              << iterations << ',' << samples << ',' << calls / operations << ','
+              << allocated_bytes / operations << '\n';
+#else
+    std::vector<double> elapsed;
+    elapsed.reserve(samples);
     for (std::size_t sample = 0; sample < samples; ++sample) {
         const auto start = Clock::now();
         execute(iterations);
@@ -73,6 +91,7 @@ void measure(std::string_view workload, std::string_view operation, std::size_t 
     std::cout << workload << ',' << operation << ',' << bytes << ',' << warmup << ','
               << iterations << ',' << samples << ',' << elapsed[(samples - 1) / 2] << ','
               << elapsed[p95] << '\n';
+#endif
 }
 
 mcp::Json request(std::string_view method, mcp::Json params) {
@@ -131,6 +150,9 @@ void benchmark(std::string_view label, Input input, std::size_t iterations, std:
     run("encode", [&](auto) { return mcp::encode(input).size(); });
     run("dispatch_call", [&](auto) {
         return server.dispatch(session, wire)->at("result").at("structuredContent").size();
+    });
+    run("round_trip", [&](auto) {
+        return server.dispatch(session, mcp::parse_message(bytes))->dump().size();
     });
     run("serialize_result", [&](auto) {
         return mcp::ToolResult::structured(encoded).json().dump().size();
@@ -197,7 +219,12 @@ int main(int argc, char** argv) {
             return serve(argv[1]);
         if (argc > 2) throw std::invalid_argument("usage: mcp_server_bench [samples | --stdio | --http]");
         const auto samples = argc == 2 ? sample_count(argv[1]) : 25;
-        std::cout << "workload,operation,request_bytes,warmup,iterations,samples,p50_ns_per_op,p95_ns_per_op\n"
+        std::cout << "workload,operation,request_bytes,warmup,iterations,samples,"
+#ifdef MCP_BENCH_ALLOCATIONS
+                  << "cpp_allocations_per_op,cpp_allocated_bytes_per_op\n"
+#else
+                  << "p50_ns_per_op,p95_ns_per_op\n"
+#endif
                   << std::fixed << std::setprecision(2);
         std::move_only_function<unsigned(unsigned)> callback = [](unsigned value) { return value + 1; };
         measure("trivial", "callback", 0, 100000, samples, [&](std::size_t i) {

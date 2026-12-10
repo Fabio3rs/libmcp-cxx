@@ -41,7 +41,7 @@ The separate trivial callback row measures a `std::move_only_function` over
 
 The fixture verifies initialization and an echo round trip before timing. The
 measurements cover single-threaded server work. Transport and build measurements
-use the separate procedures below. Per-request allocation counts remain unmeasured.
+and per-request allocation counts use the separate procedures below.
 
 ## Initial measurement
 
@@ -132,3 +132,57 @@ build/perf-consumer/mcp_consumer
 The first Native Lab build with GCC 13.3.0 took 8.73 seconds and reported
 659,616 KiB maximum RSS for the build command. The resulting 606,096-byte
 consumer linked to the installed package and ran successfully.
+
+## Allocations and structured-result copies
+
+On Linux with static SDK libraries, the optional
+`mcp_server_alloc_bench` target runs the same fixtures and counts successful
+C++ allocations and requested bytes on the calling thread. It replaces the
+ordinary and aligned global allocation functions in the benchmark executable.
+The counts exclude direct C allocator calls, allocator overhead, and other
+threads. Requested bytes are cumulative over an operation, independently of
+when an allocation is freed. The timing executable keeps the normal allocator.
+
+```sh
+cmake --build build/perf --target mcp_server_alloc_bench mcp_server_bench
+build/perf/mcp_server_alloc_bench 10 > build/perf/allocations.csv
+build/perf/mcp_server_bench 25 > build/perf/timing.csv
+```
+
+Compare `dispatch_call` for calls starting from a parsed request, and
+`round_trip` for JSON bytes parsed, dispatched and dumped to response bytes
+in-process. The dispatcher can consume a result whose state is uniquely owned.
+It moves that result's `structuredContent` into the wire object. If a
+callback holds another copy of the result, dispatch preserves that copy and
+its cached projection.
+
+The comparison below used the same GCC 13.3.0 Release setup and 10 batches
+per allocation row. Each number is per operation.
+
+| Workload | Dispatch allocations | Dispatch bytes | Round-trip allocations | Round-trip bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 66 → 63 | 4,444 → 4,300 | 118 → 115 | 7,810 → 7,666 |
+| Small | 140 → 125 | 10,745 → 9,913 | 213 → 198 | 15,157 → 14,325 |
+| Medium | 1,637 → 1,433 | 144,546 → 131,258 | 2,123 → 1,919 | 179,456 → 166,168 |
+| Large | 24,689 → 21,601 | 2,233,998 → 2,024,870 | 31,427 → 28,339 | 2,755,152 → 2,546,024 |
+
+Separate sequential runs with the ordinary allocator used 25 samples per row.
+p50 / p95 are in microseconds per operation.
+
+| Workload | Dispatch before | Dispatch after | Round trip before | Round trip after |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 2.65 / 3.77 | 2.26 / 2.31 | 5.29 / 5.58 | 4.71 / 4.90 |
+| Small | 5.24 / 5.41 | 4.74 / 4.85 | 9.75 / 12.79 | 9.01 / 9.69 |
+| Medium | 69.17 / 80.31 | 58.30 / 63.20 | 104.96 / 106.19 | 94.47 / 105.85 |
+| Large | 995.84 / 1,031.25 | 879.62 / 943.32 | 1,590.64 / 1,683.94 | 1,446.63 / 1,537.82 |
+
+The transport rerun used one process per version and transport, with 250
+measured calls per workload. The following rows report the large workload.
+Peak RSS is for the entire server run. Transport timings include the Python
+driver and varied by workload. The medium workload was slower in both
+transports in this run.
+
+| Transport | Large calls/s | Large p50 / p95 (µs) | Peak RSS (KiB) |
+| --- | ---: | ---: | ---: |
+| stdio | 399 → 397 | 2,358 / 2,872 → 2,284 / 3,400 | 4,996 → 4,812 |
+| http | 443 → 510 | 2,068 / 2,662 → 1,855 / 2,191 | 5,632 → 5,468 |
