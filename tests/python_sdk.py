@@ -18,10 +18,56 @@ INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
 SDK_VERSION = "2.3.0"
 PROFILES = {"quick": 100, "normal": 1_000, "extended": 10_000, "release": 10_000}
+CATALOG = ("CMake", "Conan", "cpp-httplib", "cxx_execute", "GambiarraORM", "pkg-config")
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 def is_json_integer(value):
     return type(value) is int or (type(value) is float and value.is_integer())
+
+
+@st.composite
+def search_arguments(draw):
+    query_name = draw(st.sampled_from(("query", "q")))
+    limit_name = draw(st.sampled_from(("limit", "max_results")))
+    query = draw(st.one_of(st.sampled_from(("", "C", "CMAKE", "pkg-", "ORM")),
+                           st.text(max_size=16)))
+    arguments = {query_name: query}
+    if draw(st.booleans()):
+        arguments[limit_name] = draw(st.one_of(
+            st.none(), st.integers(0, 65535), st.integers(0, 65535).map(float),
+        ))
+    if draw(st.booleans()):
+        arguments["case_sensitive"] = draw(st.booleans())
+
+    mutation = draw(st.sampled_from((
+        None, None, "missing-query", "duplicate-query", "duplicate-limit",
+        "invalid-limit", "invalid-case", "unknown-property",
+    )))
+    if mutation == "missing-query":
+        del arguments[query_name]
+    elif mutation == "duplicate-query":
+        arguments["q" if query_name == "query" else "query"] = query
+    elif mutation == "duplicate-limit":
+        arguments["limit"] = arguments["max_results"] = 1
+    elif mutation == "invalid-limit":
+        arguments[limit_name] = draw(st.sampled_from((-1, 65536, False, 1.5, "1")))
+    elif mutation == "invalid-case":
+        arguments["case_sensitive"] = draw(st.sampled_from((None, 0, 1, "true")))
+    elif mutation == "unknown-property":
+        arguments["unknown"] = None
+
+    expected = None
+    if mutation is None:
+        limit = arguments.get(limit_name)
+        sensitive = arguments.get("case_sensitive", False)
+        needle = query if sensitive else query.translate(ASCII_LOWER)
+        matches = [item for item in CATALOG
+                   if needle in (item if sensitive else item.translate(ASCII_LOWER))]
+        if limit is not None:
+            matches = matches[:int(limit)]
+        expected = {"matches": matches, "count": len(matches)}
+    return arguments, expected
 
 
 async def drain_stderr(stream):
@@ -173,21 +219,28 @@ def main():
 
     @settings(max_examples=PROFILES[args.profile], deadline=None, print_blob=True,
               derandomize=deterministic, **database)
-    @example(a=INT32_MIN, b=INT32_MAX, message="")
-    @example(a=float(INT32_MIN), b=float(INT32_MAX), message="a\x00\n😀")
-    @example(a=INT32_MAX + 1, b=0, message="overflow")
-    @example(a=INT32_MIN - 1, b=0, message="underflow")
-    @example(a=True, b=2, message="boolean")
+    @example(a=INT32_MIN, b=INT32_MAX, message="",
+             search=({"q": "", "limit": 0}, {"matches": [], "count": 0}))
+    @example(a=float(INT32_MIN), b=float(INT32_MAX), message="a\x00\n😀",
+             search=({"q": "CMAKE", "max_results": 65535.0}, {"matches": ["CMake"], "count": 1}))
+    @example(a=INT32_MAX + 1, b=0, message="overflow", search=({"query": "C", "limit": 65536}, None))
+    @example(a=INT32_MIN - 1, b=0, message="underflow", search=({"query": "C", "limit": -1}, None))
+    @example(a=True, b=2, message="boolean", search=({"query": "C", "limit": False}, None))
     @given(
         a=operands,
         b=operands,
         message=st.text(max_size=64),
+        search=search_arguments(),
     )
-    def fuzz_tools(a, b, message):
+    def fuzz_tools(a, b, message, search):
+        arguments, expected = search
+        assert search_schema.is_valid(arguments) == (expected is not None)
+
         async def exercise(session):
-            result, echoed = await asyncio.gather(
+            result, echoed, found = await asyncio.gather(
                 call(session, "sum", {"a": a, "b": b}),
                 call(session, "echo", {"message": message}),
+                call(session, "search", arguments),
             )
             valid = all(is_json_integer(value) and INT32_MIN <= value <= INT32_MAX
                         for value in (a, b))
@@ -198,6 +251,8 @@ def main():
             assert len(echoed.content) == 1
             assert isinstance(echoed.content[0], types.TextContent)
             assert echoed.content[0].text == message
+            assert bool(found.is_error) == (expected is None)
+            assert found.structured_content == expected
 
         portal.call(exercise, session)
 
@@ -205,6 +260,8 @@ def main():
         fuzz_tools = seed(args.seed)(fuzz_tools)
     with start_blocking_portal() as portal:
         with portal.wrap_async_context_manager(open_session(connect())) as session:
+            tools = {tool.name: tool for tool in portal.call(session.list_tools).tools}
+            search_schema = Draft202012Validator(tools["search"].input_schema)
             fuzz_tools()
     print(f"{args.transport}: official SDK matrix and Hypothesis checks passed")
 

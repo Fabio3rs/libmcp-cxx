@@ -217,6 +217,14 @@ tool com estado. A suíte mantém a sequência de inicialização e encerra
 as sessões de matriz e de propriedades separadamente. Os perfis de
 10.000 casos e TSan ainda não foram executados.
 
+O gerador de buscas agora combina aliases, ausência de campos, nulos,
+defaults e limites de `uint16_t`. Mutações controladas introduzem aliases
+duplicados, tipos incorretos e propriedades desconhecidas. Um oráculo
+Python calcula o resultado esperado, e o validador Draft 2020-12 confere
+se o schema anunciado aceita as mesmas entradas. Com ASan e UBSan, os
+transportes stdio e HTTP passaram no perfil normal com 1.000 exemplos
+por transporte e semente 20261210.
+
 ### Módulo instalado e launcher
 
 Em 2026-12-10, o Native Lab compilou e executou consumidores CMake de
