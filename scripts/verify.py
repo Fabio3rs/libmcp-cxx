@@ -25,9 +25,31 @@ def executable(build, name):
     raise FileNotFoundError(name)
 
 
-def verify_consumer(root, build, relocated, suffix, *, http, shared, jobs, package_config=None):
+def consumer_toolchain(cache):
+    generator_options = (("CMAKE_GENERATOR_PLATFORM", "-A"), ("CMAKE_GENERATOR_TOOLSET", "-T"))
+    entries = {}
+    for line in cache.read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        name = key.partition(":")[0]
+        if separator:
+            entries[name] = value
+    configure = ["-G", entries["CMAKE_GENERATOR"]]
+    for name, option in generator_options:
+        if entries.get(name):
+            configure.extend((option, entries[name]))
+    compiler = entries["CMAKE_CXX_COMPILER"]
+    configure.append(f"-DCMAKE_CXX_COMPILER={compiler}")
+    compiler_arg = entries.get("CMAKE_CXX_COMPILER_ARG1", "")
+    if compiler_arg:
+        configure.append(f"-DCMAKE_CXX_COMPILER_ARG1={compiler_arg}")
+    return configure, [compiler, *shlex.split(compiler_arg, posix=os.name != "nt")]
+
+
+def verify_consumer(root, build, relocated, suffix, *, toolchain, http, shared, jobs, package_config=None):
+    compiler_options, compiler = toolchain
     consumer_build = build / ("consumer-" + suffix)
     configure = ["cmake", "-S", root / "examples/consumer", "-B", consumer_build,
+                 *compiler_options,
                  "-DCMAKE_BUILD_TYPE=Release",
                  f"-DCONSUMER_WITH_HTTP={'ON' if http else 'OFF'}"]
     if package_config is None:
@@ -49,7 +71,6 @@ def verify_consumer(root, build, relocated, suffix, *, http, shared, jobs, packa
         flags = shlex.split(subprocess.check_output(
             ["pkg-config", "--cflags", "--libs", "--static", "mcp-stdio"], env=environment, text=True))
         binary = build / ("pkgconfig-consumer-" + suffix)
-        compiler = shlex.split(environment.get("CXX", "c++"))
         link_flags = []
         if shared:
             libdir = subprocess.check_output(["pkg-config", "--variable=libdir", "mcp-core"],
@@ -60,10 +81,11 @@ def verify_consumer(root, build, relocated, suffix, *, http, shared, jobs, packa
         run([binary], env=environment)
 
 
-def verify_subproject(root, build, relocated, suffix, *, http, shared, jobs):
+def verify_subproject(root, build, relocated, suffix, *, toolchain, http, shared, jobs):
     consumer = build / ("subproject-" + suffix)
     headers = next(relocated.rglob("mcp_cpp/vendor"), None)
     configure = ["cmake", "-S", root / "examples/consumer", "-B", consumer,
+                 *toolchain[0],
                  "-DCMAKE_BUILD_TYPE=Release", f"-DCONSUMER_MCP_SOURCE={root}",
                  "-DMCP_FETCH_DEPENDENCIES=OFF",
                  f"-DMCP_BUILD_SHARED={'ON' if shared else 'OFF'}",
@@ -79,7 +101,7 @@ def verify_subproject(root, build, relocated, suffix, *, http, shared, jobs):
     run([executable(consumer, "mcp_consumer")], env=environment)
 
 
-def verify_archives(root, build, output, *, http, shared, jobs):
+def verify_archives(root, build, output, *, toolchain, http, shared, jobs):
     session = uuid.uuid4().hex[:8]
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="binary-", dir=output) as workspace:
@@ -95,7 +117,7 @@ def verify_archives(root, build, output, *, http, shared, jobs):
             run(["cmake", "-E", "tar", "xf", archive], cwd=unpacked)
             package_config, = unpacked.rglob("mcp_cppConfig.cmake")
             verify_consumer(root, build, unpacked, tag, http=http, shared=shared,
-                            jobs=jobs, package_config=package_config)
+                            jobs=jobs, toolchain=toolchain, package_config=package_config)
             archives.append(archive)
         for archive in archives:
             archive.replace(output / archive.name)
@@ -127,6 +149,7 @@ def main():
     if shutil.which("ninja") and not (build / "CMakeCache.txt").exists():
         configure += ["-G", "Ninja"]
     run(configure)
+    toolchain = consumer_toolchain(build / "CMakeCache.txt")
     run(["cmake", "--build", build, "--config", "Release", "--parallel", args.jobs])
     run(["ctest", "--test-dir", build, "-C", "Release", "--output-on-failure"])
     if importlib.util.find_spec("jsonschema"):
@@ -140,12 +163,14 @@ def main():
     relocated = build / ("stage-relocated-" + suffix)
     run(["cmake", "--install", build, "--config", "Release", "--prefix", original])
     original.rename(relocated)
-    verify_consumer(root, build, relocated, suffix, http=args.http, shared=args.shared, jobs=args.jobs)
+    verify_consumer(root, build, relocated, suffix, http=args.http, shared=args.shared,
+                    jobs=args.jobs, toolchain=toolchain)
     if args.subproject:
-        verify_subproject(root, build, relocated, suffix, http=args.http, shared=args.shared, jobs=args.jobs)
+        verify_subproject(root, build, relocated, suffix, http=args.http, shared=args.shared,
+                          jobs=args.jobs, toolchain=toolchain)
     if args.archives_dir:
         verify_archives(root, build, args.archives_dir.resolve(),
-                        http=args.http, shared=args.shared, jobs=args.jobs)
+                        http=args.http, shared=args.shared, jobs=args.jobs, toolchain=toolchain)
     print("PASS: build, protocol, installed package and relocation checks")
 
 

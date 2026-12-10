@@ -375,6 +375,8 @@ do etl2md-mcp. O job de macOS ARM64 usa GCC 14 com libstdc++ para obter
 `std::move_only_function`. Os jobs de Windows e macOS incluem testes C++ e
 smoke tests de processo, além da validação de consumidores dos pacotes
 compartilhados extraídos. A matriz do SDK oficial Python roda no Linux.
+O verificador lê o gerador e o compilador do build do SDK para configurar
+os consumidores, inclusive os que usam um pacote extraído.
 Os pacotes MinGW usam a runtime do toolchain; a validação no Windows
 mantém as DLLs do WinLibs no caminho do carregador.
 [LLVMUP no GitHub Actions](https://github.com/Fabio3rs/llvmup#github-actions) ·
