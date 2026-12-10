@@ -319,6 +319,19 @@ Um TGZ de fontes foi extraído e passou pelo manifesto SHA-256. A partir
 dos fontes extraídos, o Clang 18 compilou offline os testes de protocolo
 e metadata, que passaram. Os headers vieram de uma instalação local.
 
+O teste foi repetido na revisão `8ba3248` com módulos. Consumidores externos
+compilaram e executaram contra o TGZ estático com Clang 23.1.2 e o ZIP
+compartilhado com Clang 18. O `cxx_execute` descobriu o módulo por pkg-config
+nos dois prefixos extraídos. O SDK oficial Python executou o script duas
+vezes para cada pacote. O log do launcher registrou compilação na primeira
+execução e reaproveitamento do binário na segunda.
+
+O TGZ de fontes dessa revisão passou pela verificação SHA-256 e pelos
+testes de tipagem e protocolo compilados offline com GCC 14 e HTTP.
+O arquivo fonte local também incluiu os arquivos de configuração Clang
+presentes na raiz do workspace e fora do manifesto. O CPack lê a árvore
+de trabalho ao gerar o arquivo fonte.
+
 ### Projeto pai e submodule
 
 No Native Lab, `verify.py --subproject --http --shared` compilou e executou
