@@ -12,26 +12,8 @@
 namespace mcp {
 
 template<class T>
-struct argument_descriptor {
-    using value_type = T;
-    std::string name;
-    std::string description;
-    std::optional<T> default_value_storage;
-    bool allow_omission = false;
-
-    [[nodiscard]] bool required() const noexcept {
-        return !allow_omission && !default_value_storage.has_value();
-    }
-    [[nodiscard]] auto default_value(T value) const {
-        auto copy = *this;
-        copy.default_value_storage.emplace(std::move(value));
-        return copy;
-    }
-    [[nodiscard]] auto omittable() const requires is_optional_v<T> {
-        auto copy = *this;
-        copy.allow_omission = true;
-        return copy;
-    }
+struct argument_descriptor : detail::descriptor_metadata<T, argument_descriptor<T>> {
+    using detail::descriptor_metadata<T, argument_descriptor<T>>::descriptor_metadata;
 };
 
 template<class T>

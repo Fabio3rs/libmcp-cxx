@@ -59,6 +59,24 @@ qualificações e a categoria de valor do objeto. Uma tupla vazia descreve
 um objeto com zero campos. Um descritor que aponta para um membro
 incompatível com o objeto é rejeitado pelo Concept `Reflected`.
 
+### Restrições de campos e argumentos
+
+`mcp::field` e `mcp::arg` compartilham metadados de nome, descrição,
+omissão, default e limites. A entrada e a saída passam pela mesma regra
+de limites usada para anunciar o contrato.
+
+```cpp
+mcp::field<&Query::limit>("limit").minimum(1).maximum(100).default_value(20)
+mcp::arg<std::string>("query").min_length(1).max_length(120)
+```
+
+Os limites são inclusivos. Comprimento de texto conta pontos de código
+Unicode. Uma propriedade anulável pode receber `null` independentemente
+dos limites aplicáveis ao valor presente. O schema rejeita metadados com
+limites inconsistentes ou defaults fora do contrato. Use as factories
+`mcp::field` e `mcp::arg` para construir os descritores. Eles também
+aceitam construção posicional, mas deixaram de ser agregados.
+
 ## Política de conversão
 
 | C++ | Schema | Regra de leitura |

@@ -26,7 +26,7 @@ int main() {
     try {
         mcp::Server server{"test", "1"};
         int called = 0;
-        server.add_tool("small", "bounded integer", mcp::arguments(mcp::arg<std::uint8_t>("n")),
+        server.add_tool("small", "bounded integer", mcp::arguments(mcp::arg<std::uint8_t>("n").maximum(240)),
             [&](std::uint8_t value) { ++called; return value; });
         server.add_tool("fail", "sanitized unexpected exception", mcp::arguments(), []() -> int {
             throw std::runtime_error("private secret must not leak");
@@ -47,11 +47,11 @@ int main() {
         auto call = [&](const mcp::Json& args) {
             return *server.dispatch(session, request("tools/call", {{"name", "small"}, {"arguments", args}}));
         };
-        auto result = call({{"n", 255}});
-        check(result["result"]["structuredContent"]["value"] == 255, "typed call");
+        auto result = call({{"n", 240}});
+        check(result["result"]["structuredContent"]["value"] == 240, "typed call");
         check(mcp::Json::parse(result["result"]["content"][0]["text"].get<std::string>()) ==
               result["result"]["structuredContent"], "text mirrors structured output");
-        for (const mcp::Json bad : {mcp::Json(-1), mcp::Json(256), mcp::Json(1.1), mcp::Json(true), mcp::Json("7")})
+        for (const mcp::Json bad : {mcp::Json(-1), mcp::Json(241), mcp::Json(256), mcp::Json(1.1), mcp::Json(true), mcp::Json("7")})
             check(call({{"n", bad}})["result"]["isError"] == true, "bad numeric value accepted");
         check(call({{"n", 1}, {"extra", false}})["result"]["isError"] == true, "unknown field");
         check(called == 1, "callback executed for invalid input");

@@ -224,6 +224,61 @@ struct codec<std::vector<T, Allocator>> {
 
 namespace detail {
 
+template<class Descriptor>
+concept BoundedDescriptor = requires(const Descriptor& descriptor) {
+    typename Descriptor::constraint_type;
+    descriptor.constraints.lower;
+    descriptor.constraints.upper;
+};
+
+template<class Descriptor>
+void validate_descriptor_bounds(const Descriptor& descriptor) {
+    if constexpr (BoundedDescriptor<Descriptor>) {
+        const auto& [lower, upper] = descriptor.constraints;
+        if constexpr (std::floating_point<typename Descriptor::constraint_type>) {
+            if ((lower && !std::isfinite(*lower)) || (upper && !std::isfinite(*upper))) {
+                throw std::logic_error("non-finite bound for field or argument: " + descriptor.name);
+            }
+        }
+        if (lower && upper && *lower > *upper) {
+            throw std::logic_error("minimum exceeds maximum for field or argument: " + descriptor.name);
+        }
+    }
+}
+
+template<class Descriptor>
+void apply_descriptor_schema(Json& schema, const Descriptor& descriptor) {
+    if constexpr (BoundedDescriptor<Descriptor>) {
+        const auto& [lower, upper] = descriptor.constraints;
+        constexpr bool length = std::same_as<typename Descriptor::constraint_type, std::string>;
+        if (lower) schema[length ? "minLength" : "minimum"] = mcp::encode(*lower);
+        if (upper) schema[length ? "maxLength" : "maximum"] = mcp::encode(*upper);
+    }
+}
+
+template<class Descriptor, class Value>
+void validate_descriptor_value(const Descriptor& descriptor, const Value& value, const std::string& path) {
+    if constexpr (BoundedDescriptor<Descriptor>) {
+        if constexpr (is_optional_v<Value>) {
+            if (value) validate_descriptor_value(descriptor, *value, path);
+        } else {
+            const auto& [lower, upper] = descriptor.constraints;
+            if (!lower && !upper) return;
+            if constexpr (std::same_as<Value, std::string>) {
+                // Wire strings are decoded UTF-8. JSON Schema counts code points,
+                // so UTF-8 continuation bytes do not contribute to length.
+                const auto length = static_cast<std::size_t>(std::count_if(value.begin(), value.end(),
+                    [](unsigned char byte) { return (byte & 0xc0) != 0x80; }));
+                if (lower && length < *lower) throw ValidationError(path, "string is shorter than minLength");
+                if (upper && length > *upper) throw ValidationError(path, "string is longer than maxLength");
+            } else {
+                if (lower && value < *lower) throw ValidationError(path, "value is below minimum");
+                if (upper && value > *upper) throw ValidationError(path, "value is above maximum");
+            }
+        }
+    }
+}
+
 template<class Tuple>
 void validate_descriptors(const Tuple& descriptors) {
     std::vector<std::string_view> names;
@@ -234,6 +289,7 @@ void validate_descriptors(const Tuple& descriptors) {
                 throw std::logic_error("duplicate field or argument name: " + descriptor.name);
             }
             names.emplace_back(descriptor.name);
+            validate_descriptor_bounds(descriptor);
         }(), ...);
     }, descriptors);
 }
@@ -247,11 +303,13 @@ Json object_schema(const Tuple& descriptors) {
         ([&] {
             using value_type = typename std::remove_cvref_t<decltype(descriptor)>::value_type;
             auto property = mcp::schema<value_type>();
+            apply_descriptor_schema(property, descriptor);
             if (!descriptor.description.empty()) property["description"] = descriptor.description;
             if (descriptor.default_value_storage) {
                 auto value = mcp::encode(*descriptor.default_value_storage);
                 // A custom codec must also accept a declared default on input.
-                (void)mcp::decode<value_type>(value, member_path("$default", descriptor.name));
+                const auto path = member_path("$default", descriptor.name);
+                validate_descriptor_value(descriptor, mcp::decode<value_type>(value, path), path);
                 property["default"] = std::move(value);
             }
             properties[descriptor.name] = std::move(property);
@@ -280,12 +338,28 @@ template<class Descriptor>
 typename Descriptor::value_type read_member(const Json& object, const Descriptor& descriptor, const std::string& path) {
     using value_type = typename Descriptor::value_type;
     const auto found = object.find(descriptor.name);
-    if (found != object.end()) return mcp::decode<value_type>(*found, member_path(path, descriptor.name));
-    if (descriptor.default_value_storage) return *descriptor.default_value_storage;
+    const auto field_path = member_path(path, descriptor.name);
+    if (found != object.end()) {
+        auto value = mcp::decode<value_type>(*found, field_path);
+        if constexpr (BoundedDescriptor<Descriptor>) {
+            if constexpr (std::floating_point<typename Descriptor::constraint_type>) {
+                // Check the wire number before rounding can move it onto an inclusive bound.
+                if (found->is_number()) {
+                    validate_descriptor_value(descriptor, found->template get<long double>(), field_path);
+                }
+            }
+        }
+        validate_descriptor_value(descriptor, value, field_path);
+        return value;
+    }
+    if (descriptor.default_value_storage) {
+        validate_descriptor_value(descriptor, *descriptor.default_value_storage, field_path);
+        return *descriptor.default_value_storage;
+    }
     if constexpr (is_optional_v<value_type>) {
         if (descriptor.allow_omission) return std::nullopt;
     }
-    throw ValidationError(member_path(path, descriptor.name), "required property is missing");
+    throw ValidationError(field_path, "required property is missing");
 }
 
 } // namespace detail
@@ -310,6 +384,11 @@ struct codec<T> {
             if constexpr (is_optional_v<value_type>) {
                 // An explicit null overrides a default, so preserve it.
                 if (descriptor.allow_omission && !member && !descriptor.default_value_storage) return;
+            }
+            if constexpr (detail::BoundedDescriptor<std::remove_cvref_t<decltype(descriptor)>>) {
+                if (descriptor.constraints.lower || descriptor.constraints.upper) {
+                    detail::validate_descriptor_value(descriptor, member, detail::member_path("$", descriptor.name));
+                }
             }
             result[descriptor.name] = mcp::encode(member);
         });

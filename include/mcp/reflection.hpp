@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mcp/descriptor.hpp>
+
 #include <concepts>
 #include <cstddef>
 #include <functional>
@@ -38,17 +40,6 @@ constexpr void for_each_type(Fn&& fn) {
         (visitor.template operator()<Ts>(), ...);
     }(List{}, fn);
 }
-
-template<class T>
-struct optional_traits : std::false_type {};
-
-template<class T>
-struct optional_traits<std::optional<T>> : std::true_type {
-    using value_type = T;
-};
-
-template<class T>
-inline constexpr bool is_optional_v = optional_traits<std::remove_cvref_t<T>>::value;
 
 template<class T>
 struct member_pointer_traits;
@@ -139,7 +130,8 @@ template<Reflected T, auto Member>
 }
 
 template<auto Member>
-struct field_descriptor {
+struct field_descriptor : detail::descriptor_metadata<
+    typename member_pointer_traits<decltype(Member)>::value_type, field_descriptor<Member>> {
     static_assert(std::is_member_object_pointer_v<decltype(Member)>,
                   "mcp::field requires a pointer to a data member");
     static_assert(Member != nullptr, "mcp::field requires a nonnull member pointer");
@@ -148,27 +140,8 @@ struct field_descriptor {
     using model_type = typename traits::model_type;
     static constexpr auto member = Member;
 
-    std::string name;
-    std::string description;
-    std::optional<value_type> default_value_storage;
-    bool allow_omission = false;
-
-    [[nodiscard]] bool required() const noexcept {
-        return !allow_omission && !default_value_storage.has_value();
-    }
-
-    [[nodiscard]] auto default_value(value_type value) const {
-        auto copy = *this;
-        copy.default_value_storage.emplace(std::move(value));
-        return copy;
-    }
-
-    // optional<T> alone means required + nullable. Omission is separate.
-    [[nodiscard]] auto omittable() const requires is_optional_v<value_type> {
-        auto copy = *this;
-        copy.allow_omission = true;
-        return copy;
-    }
+    using metadata = detail::descriptor_metadata<value_type, field_descriptor<Member>>;
+    using metadata::metadata;
 };
 
 template<auto Member>

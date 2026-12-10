@@ -36,6 +36,11 @@ void rejects(Fn&& fn, std::string_view expected = {}) {
 
 struct HiddenValue { std::unique_ptr<int> secret = std::make_unique<int>(73); };
 
+struct Bounded {
+    std::string text;
+    std::optional<int> count;
+};
+
 struct EmptyModel {};
 struct InvalidModel {};
 struct WrongOwner {};
@@ -82,6 +87,14 @@ struct mcp::reflect<Search> {
         mcp::field<&Search::case_sensitive>("case_sensitive").default_value(false),
         mcp::field<&Search::tag>("tag").omittable(),
         mcp::field<&Search::address>("address")};
+};
+
+template<>
+struct mcp::reflect<Bounded> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&Bounded::text>("text").min_length(1).max_length(2),
+        mcp::field<&Bounded::count>("count").minimum(1).maximum(3).default_value(2),
+    };
 };
 
 template<>
@@ -157,6 +170,40 @@ struct mcp::codec<Port> {
 int main() {
     try {
         using mcp::Json;
+        const auto bounds = mcp::schema<Bounded>().at("properties");
+        check(bounds.at("text").at("minLength") == 1 && bounds.at("text").at("maxLength") == 2,
+              "text length bounds are published");
+        check(bounds.at("count").at("minimum") == 1 && bounds.at("count").at("maximum") == 3
+              && bounds.at("count").at("default") == 2, "nullable value bounds and default are published");
+        const auto unicode = std::string("é😀");
+        const auto valid = mcp::decode<Bounded>(Json{{"text", unicode}});
+        check(valid.text == unicode && valid.count == 2, "Unicode length and missing value default");
+        const auto explicit_null = mcp::decode<Bounded>(Json{{"text", "x"}, {"count", nullptr}});
+        check(!explicit_null.count && mcp::encode(explicit_null).at("count").is_null(),
+              "nullable value bypasses numeric bounds");
+        rejects([] { (void)mcp::decode<Bounded>(Json{{"text", ""}}); }, "minLength");
+        rejects([] { (void)mcp::decode<Bounded>(Json{{"text", "x"}, {"count", 4}}); }, "maximum");
+        rejects([] { (void)mcp::encode(Bounded{"abc", 1}); }, "maxLength");
+        rejects([] { (void)mcp::encode(Bounded{"x", 0}); }, "minimum");
+
+        const auto bounded_args = mcp::arguments(mcp::arg<double>("value").minimum(0.5).maximum(1.5));
+        check(bounded_args.schema().at("properties").at("value").at("minimum") == 0.5,
+              "arguments share bound schema");
+        check(std::get<0>(bounded_args.decode(Json{{"value", 1.5}})) == 1.5, "inclusive bound");
+        rejects([&] { (void)bounded_args.decode(Json{{"value", 0.25}}); }, "minimum");
+        const auto float_args = mcp::arguments(mcp::arg<float>("value").minimum(1.0f));
+        rejects([&] {
+            (void)float_args.decode(Json{{"value", std::nextafter(1.0, 0.0)}});
+        }, "minimum");
+        rejects<std::logic_error>([] {
+            (void)mcp::arguments(mcp::arg<int>("value").minimum(2).maximum(1)).schema();
+        }, "minimum exceeds maximum");
+        rejects<std::logic_error>([] {
+            (void)mcp::arguments(mcp::arg<double>("value").maximum(std::numeric_limits<double>::infinity())).schema();
+        }, "non-finite bound");
+        const auto invalid_default = mcp::arguments(mcp::arg<int>("value").minimum(2).default_value(1));
+        rejects([&] { (void)invalid_default.schema(); }, "minimum");
+        rejects([&] { (void)invalid_default.decode(Json::object()); }, "minimum");
         check(mcp::decode<std::uint8_t>(Json(255)) == 255, "uint8 upper boundary");
         rejects([] { (void)mcp::decode<std::uint8_t>(Json(256)); }, "out of range");
         rejects([] { (void)mcp::decode<unsigned>(Json(-1)); });

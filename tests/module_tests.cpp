@@ -9,7 +9,7 @@ struct Input {
 
 template<>
 struct mcp::reflect<Input> {
-    inline static const auto fields = std::tuple{mcp::field<&Input::value>("value")};
+    inline static const auto fields = std::tuple{mcp::field<&Input::value>("value").minimum(1).maximum(21)};
 };
 
 static_assert(mcp::field_count_v<const Input&> == 1);
