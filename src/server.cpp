@@ -251,9 +251,7 @@ Json ToolResult::wire_content() const {
     }
     auto items = Json::array();
     for (const auto &item : content()) {
-        items.push_back(std::visit(
-            [](const auto &value) { return protocol::write_content(value); },
-            item));
+        items.push_back(protocol::write_content(item));
     }
     return {{"content", std::move(items)}, {"isError", is_error()}};
 }
@@ -330,6 +328,25 @@ struct Server::Impl {
             return handler(context, arguments);
         }
     };
+    struct Prompt {
+        Json descriptor;
+        std::map<std::string, bool, std::less<>> required_arguments;
+        PromptHandler render;
+        std::mutex mutex;
+
+        [[nodiscard]] bool accepts(const Json &arguments) const {
+            for (const auto &[key, value] : arguments.items()) {
+                if (!value.is_string() || !required_arguments.contains(key)) {
+                    return false;
+                }
+            }
+            return std::ranges::all_of(
+                required_arguments, [&](const auto &entry) {
+                    return !entry.second || arguments.contains(entry.first);
+                });
+        }
+    };
+    std::map<std::string, std::unique_ptr<Prompt>, std::less<>> prompts;
     struct Resource {
         Json descriptor;
         ResourceReader read;
@@ -423,6 +440,59 @@ Server &Server::add_task_tool(std::string name, std::string description,
                                                std::move(input_schema),
                                                std::move(handler))
                         .description(std::move(description)));
+}
+
+Server &Server::add_raw_prompt(PromptDescriptor descriptor,
+                               PromptHandler render) {
+    if (descriptor.name.empty() || !render) {
+        throw std::invalid_argument("Prompt requires a name and handler");
+    }
+    auto prompt = std::make_unique<Impl::Prompt>();
+    prompt->render = std::move(render);
+    auto &info = prompt->descriptor;
+    info = {{"name", descriptor.name}};
+    if (descriptor.title) {
+        info.emplace("title", *descriptor.title);
+    }
+    if (descriptor.description) {
+        info.emplace("description", *descriptor.description);
+    }
+    auto arguments = Json::array();
+    for (const auto &argument : descriptor.arguments) {
+        if (argument.name.empty() ||
+            !prompt->required_arguments
+                 .emplace(argument.name, argument.required)
+                 .second) {
+            throw std::invalid_argument(
+                "Prompt argument names must be nonempty and unique");
+        }
+        Json field{{"name", argument.name}, {"required", argument.required}};
+        if (argument.description) {
+            field.emplace("description", *argument.description);
+        }
+        if (argument.title) {
+            field.emplace("title", *argument.title);
+        }
+        arguments.push_back(std::move(field));
+    }
+    info.emplace("arguments", std::move(arguments));
+    if (!descriptor.icons.empty()) {
+        auto icons = Json::array();
+        for (const auto &icon : descriptor.icons) {
+            icons.push_back(protocol::write_icon(icon));
+        }
+        info.emplace("icons", std::move(icons));
+    }
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Register prompts before serving requests");
+    }
+    if (!impl_->prompts
+             .try_emplace(std::move(descriptor.name), std::move(prompt))
+             .second) {
+        throw std::invalid_argument("Duplicate prompt name");
+    }
+    return *this;
 }
 
 Server &Server::add_resource(ResourceLink descriptor, ResourceReader read) {
@@ -657,6 +727,7 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         if (modern) {
             if (method == protocol::Method::discover ||
                 method == protocol::Method::list_tools ||
+                method == protocol::Method::list_prompts ||
                 method == protocol::Method::list_resources ||
                 method == protocol::Method::read_resource) {
                 result.emplace("ttlMs", 0);
@@ -677,6 +748,9 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         if (impl_->tasks) {
             advertised.emplace("extensions",
                                protocol::task_capabilities().at("extensions"));
+        }
+        if (!impl_->prompts.empty()) {
+            advertised.emplace("prompts", Json::object());
         }
         if (!impl_->resources.empty()) {
             advertised.emplace("resources", Json::object());
@@ -708,6 +782,7 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                         {
                             .tools = protocol::ToolsCapability{false},
                             .resources = !impl_->resources.empty(),
+                            .prompts = !impl_->prompts.empty(),
                         },
                     .server = {.name = impl_->name, .version = impl_->version},
                 }));
@@ -773,6 +848,7 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
     }
     Json app_meta;
     if (modern && (method == protocol::Method::read_resource ||
+                   method == protocol::Method::get_prompt ||
                    method == protocol::Method::call_tool)) {
         app_meta = protocol::application_metadata(*meta);
     }
@@ -788,6 +864,74 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         .client_capabilities = capabilities,
         .client_info = client_info,
     };
+    if (method == protocol::Method::list_prompts && !impl_->prompts.empty()) {
+        if (params.contains("cursor") ||
+            !protocol::optional_object_member(params, "_meta")) {
+            return fail(protocol::error_code::invalid_params,
+                        "Invalid prompt listing parameters");
+        }
+        auto prompts = Json::array();
+        for (const auto &entry : impl_->prompts) {
+            prompts.push_back(entry.second->descriptor);
+        }
+        return success({{"prompts", std::move(prompts)}});
+    }
+    if (method == protocol::Method::get_prompt && !impl_->prompts.empty()) {
+        const auto *name = protocol::read_string(params, "name");
+        if (name == nullptr ||
+            !protocol::optional_object_member(params, "_meta") ||
+            !protocol::optional_object_member(params, "arguments")) {
+            return fail(protocol::error_code::invalid_params,
+                        "Invalid prompts/get parameters");
+        }
+        if (modern && (params.contains("requestState") ||
+                       params.contains("inputResponses"))) {
+            return fail(
+                protocol::error_code::invalid_params,
+                "This prompt does not accept multi-round-trip requests");
+        }
+        const auto entry = impl_->prompts.find(*name);
+        if (entry == impl_->prompts.end()) {
+            return fail(protocol::error_code::invalid_params,
+                        "Unknown prompt: " + *name);
+        }
+        const auto args = params.find("arguments");
+        const auto &arguments =
+            args == params.end() ? protocol::empty_object() : *args;
+        auto &prompt = *entry->second;
+        if (!prompt.accepts(arguments)) {
+            return fail(protocol::error_code::invalid_params,
+                        "Expected named string arguments matching the prompt "
+                        "descriptor");
+        }
+        try {
+            PromptResult result;
+            {
+                std::scoped_lock lock(prompt.mutex);
+                result = prompt.render(context, arguments);
+            }
+            auto messages = Json::array();
+            for (const auto &message : result.messages) {
+                const auto *role =
+                    message.role == ContentRole::user ? "user" : "assistant";
+                messages.push_back({
+                    {"role", role},
+                    {"content", protocol::write_content(message.content)},
+                });
+            }
+            Json wire{{"messages", std::move(messages)}};
+            if (result.description) {
+                wire.emplace("description", *result.description);
+            } else if (prompt.descriptor.contains("description")) {
+                wire.emplace("description",
+                             prompt.descriptor.at("description"));
+            }
+            return success(std::move(wire));
+        } catch (...) {
+            return fail(protocol::error_code::internal_error,
+                        "Prompt rendering failed");
+        }
+    }
     if (method == protocol::Method::list_resources &&
         !impl_->resources.empty()) {
         if (params.contains("cursor")) {

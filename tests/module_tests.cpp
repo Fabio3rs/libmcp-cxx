@@ -198,6 +198,9 @@ int main() {
     std::istringstream empty;
     mcp::Client client(mcp::stdio_client_transport(empty, replies));
     mcp::Server server{"module-test", "1"};
+    server.prompt(
+        "review", "Review source", mcp::args("code"),
+        [](std::string code) { return mcp::user_message(std::move(code)); });
     server.add_tool<Input>("project",
                            "Project the input onto the output contract",
                            [](Input input) { return input; });

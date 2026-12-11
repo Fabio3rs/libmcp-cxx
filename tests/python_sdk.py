@@ -186,6 +186,32 @@ async def open_session(connection):
             yield session
 
 
+async def check_prompts(connection, modern):
+    async with connection as streams:
+        async with ClientSession(*streams, read_timeout_seconds=5) as session:
+            info = await session.discover() if modern else await session.initialize()
+            assert info.capabilities.prompts is not None
+            assert not info.capabilities.prompts.list_changed
+            page = await session.list_prompts()
+            assert page.next_cursor is None
+            if modern:
+                assert page.ttl_ms == 0 and page.cache_scope == "private"
+            review, = (p for p in page.prompts if p.name == "review")
+            assert [(arg.name, arg.required) for arg in review.arguments] == [("file", True), ("focus", False)]
+            for arguments, expected in [({"file": "main.cpp"}, "main.cpp: general"),
+                                        ({"file": "a", "focus": ""}, "a: ")]:
+                result = await session.get_prompt("review", arguments)
+                assert result.description == review.description
+                msg, = result.messages
+                assert msg.role == "user" and msg.content.text == expected
+            reference = await session.get_prompt("reference")
+            assert reference.description == "Project guide"
+            user, assistant = reference.messages
+            assert user.role == "user" and user.content.type == "text"
+            assert assistant.role == "assistant" and assistant.content.type == "resource_link"
+            assert str(assistant.content.uri) == "memory://guide"
+
+
 async def modern_tools(connection):
     async with connection as streams:
         async with ClientSession(*streams, read_timeout_seconds=5) as session:
@@ -307,6 +333,8 @@ def main():
     hypothesis_settings = settings(max_examples=PROFILES[args.profile], deadline=None, print_blob=True,
                                    derandomize=deterministic, **database)
     if args.codec_fixture:
+        for modern in (False, True):
+            asyncio.run(check_prompts(connect(), modern))
         fuzz_compound_codecs(connect, hypothesis_settings, args.seed)
         print(f"{args.transport}: official SDK compound codec properties passed")
         return

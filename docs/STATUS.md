@@ -2,10 +2,10 @@
 
 | Revisão e transporte | Servidor | Cliente |
 | --- | --- | --- |
-| 2025-11-25 stdio | Handshake, ping, tools e resources. Workers e cancelamento por ID opcionais. | Handshake, ping, listagem, chamadas dinâmicas e tipadas, leitura de resources. |
-| 2025-11-25 HTTP | Sessões com expiração e DELETE, tools e resources. | POST com sessão, JSON ou SSE finito, tools e resources. |
-| 2026-07-28 stdio | Descoberta, capabilities por requisição, identificação, tools, resources e Tasks. | Descoberta explícita ou sondagem, resultados tipados, polling, atualização e cancelamento de Tasks. |
-| 2026-07-28 HTTP | POST sem sessão, conferência de versão, método, nome e parâmetros anotados, tools, resources e Tasks. | Metadados, cabeçalhos padrão e parâmetros anotados por requisição, recursos por URI e operações de Tasks por ID. |
+| 2025-11-25 stdio | Handshake, ping, tools, resources e prompts. Workers e cancelamento por ID opcionais. | Handshake, ping, listagem, chamadas dinâmicas e tipadas, leitura de resources. |
+| 2025-11-25 HTTP | Sessões com expiração e DELETE, tools, resources e prompts. | POST com sessão, JSON ou SSE finito, tools e resources. |
+| 2026-07-28 stdio | Descoberta, capabilities por requisição, identificação, tools, resources, prompts e Tasks. | Descoberta explícita ou sondagem, resultados tipados, polling, atualização e cancelamento de Tasks. |
+| 2026-07-28 HTTP | POST sem sessão, conferência de versão, método, nome e parâmetros anotados, tools, resources, prompts e Tasks. | Metadados, cabeçalhos padrão e parâmetros anotados por requisição, recursos por URI e operações de Tasks por ID. |
 
 | Contrato | 2025-11-25 | 2026-07-28 |
 | --- | --- | --- |
@@ -18,6 +18,14 @@ A API de registro dinâmico é opt-in. Os contratos tipados usam o mesmo callbac
 nas duas revisões. Os testes com o SDK Python exercitam tools em ambos os
 transportes. Os testes C++ cobrem o ciclo de Tasks com entrada externa no
 dispatcher e criação e polling em loopback HTTP.
+
+O servidor anuncia `prompts` quando há templates registrados. Nas duas
+revisões, a listagem cabe em uma página e o registro fecha ao começar a
+servir, inclusive com tools dinâmicas. O cliente C++ ainda não tem métodos
+dedicados para Prompts. Autocomplete, alterações da lista e pedidos de
+entrada adicional durante a renderização ficam para uma etapa posterior.
+Na revisão moderna, `prompts/get` com `requestState` ou `inputResponses`
+retorna `-32602` antes de executar o callback.
 
 **Limites atuais.** Em stdio, o cliente aguarda três segundos pela descoberta
 antes de iniciar o handshake legacy. O prazo é configurável. Depois do

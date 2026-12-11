@@ -459,8 +459,8 @@ records the static and shared package tests and the GCC 14 module limitation.
 
 ## Current protocol scope
 
-The experimental server serves both dated revisions from one tool and resource
-registry. The existing client `initialize(name, version)` uses the 2025-11-25
+The experimental server exposes the same registered tools, resources and
+prompts in both dated revisions. The existing client `initialize(name, version)` uses the 2025-11-25
 handshake. Use `connect(ProtocolVersion::v2026_07_28, name, version)` for
 modern discovery or `connect_auto(name, version)` to probe first. On stdio,
 `StdioOptions::discovery_timeout` defaults to three seconds. A silent peer
@@ -473,6 +473,23 @@ scalar or composite output schema and return its semantic value with
 `ToolResult::structured(value, ProtocolVersion::v2026_07_28)`. The registry
 projects that schema and value into the legacy envelope when needed.
 
+Register a prompt before serving. The argument names come from `mcp::args`.
+A `std::string` parameter is required. An omitted `std::optional<std::string>`
+arrives as `std::nullopt`.
+
+```cpp
+server.prompt("review_code", "Review a source file", mcp::args("code"),
+              [](std::string code) {
+                  return mcp::user_message("Review this C++ code:\n" + code);
+              });
+```
+
+For a runtime descriptor, use `Server::add_raw_prompt(PromptDescriptor, handler)`.
+The handler receives `const RequestContext&` and the validated JSON arguments.
+It returns a `PromptResult` with ordered user and assistant messages. Each
+message carries a `Content` block. Clients discover the templates through
+`prompts/list` and render them through `prompts/get`.
+
 - Register resources with `Server::add_resource`. Its reader receives the
   request context and returns a vector of text or blob contents. Clients use
   `list_resources` and `read_resource`.
@@ -480,9 +497,9 @@ projects that schema and value into the legacy envelope when needed.
   tools to be added during dispatch. The default freezes registration at the
   first dispatch. Explicit `seal()` freezes either kind of registry.
 - Set `StdioOptions::max_concurrent_requests` to a positive bound to process
-  tool calls and resource reads on workers. A `notifications/cancelled`
+  tool calls, resource reads and prompt rendering on workers. A `notifications/cancelled`
   message requests the matching worker's stop token and suppresses its reply.
-- For a modern HTTP tool call or resource read, the server monitors the
+- For a modern HTTP tool call, resource read or prompt request, the server monitors the
   connection and signals the callback on disconnect. Another thread may call
   `HttpClientTransport::cancel_in_flight()` on a dedicated HTTP client.
 - Enable modern Tasks with a `TaskStore` scoped to the caller's authorization

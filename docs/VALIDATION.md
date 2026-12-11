@@ -1,5 +1,16 @@
 # Validação executada
 
+## Prompts
+
+O cliente oficial Python 2.3.0 fez `prompts/list` e `prompts/get` contra
+o fixture C++ nas duas revisões por stdio e por HTTP em loopback. A matriz
+verificou a capability, argumentos obrigatórios e opcionais, string vazia,
+descrições, ordem das mensagens, papéis e um `resource_link`. A configuração
+Clang 18 com ASan e UBSan passou nos 18 testes CTest no Native Lab.
+O teste de `import mcp;` também passou com Clang 23 e libc++.
+[Teste do cliente oficial](../tests/python_sdk.py),
+[fixture](../tests/sdk_codec_server.cpp), [testes do dispatcher](../tests/protocol_tests.cpp).
+
 ## Baseline para as duas revisões
 
 Em `a8f21ebabc8a4123b18f761726501566e47abb6f`, os nove jobs hospedados

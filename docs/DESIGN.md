@@ -617,7 +617,7 @@ por cliente precisam de implementação e testes próprios.
 1. Consolidar a API de descritores e de erros com um consumidor real do etl2md.
 2. Definir executor, cancelamento, contexto de chamada e limites de resposta.
 3. Escolher se JSON continua na API pública ou recebe uma fronteira própria de ABI.
-4. Acrescentar resources/prompts apenas quando houver consumidores e testes.
+4. Validar os contratos de resources e prompts do servidor com uma aplicação consumidora.
 5. Escolher o contrato de módulos e manifests junto ao cxx_execute, distribuindo
    fontes de interface quando suportadas e sem presumir BMIs portáveis.
 6. Montar CI Linux/Windows/macOS e a matriz das opções de backend.

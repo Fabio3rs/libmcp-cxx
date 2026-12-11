@@ -57,6 +57,21 @@ int main(int argc, char **argv) {
     auto server = std::make_shared<mcp::Server>("codec-fixture", "1");
     server->add_tool<Values>("echo_values", "Round-trip typed values",
                              [](Values value) { return value; });
+    server->prompt("review", "Review a source file", mcp::args("file", "focus"),
+                   [](std::string file, std::optional<std::string> focus) {
+                       return mcp::user_message(file + ": " +
+                                                focus.value_or("general"));
+                   });
+    server->add_raw_prompt(
+        {.name = "reference", .title = "Reference"},
+        [](const mcp::RequestContext &, const mcp::Json &) {
+            return mcp::PromptResult{
+                .messages = {mcp::user_message("Read the reference"),
+                             {mcp::ContentRole::assistant,
+                              mcp::ResourceLink{.uri = "memory://guide",
+                                                .name = "guide"}}},
+                .description = "Project guide"};
+        });
     if (argc == 1) {
         return mcp::run_stdio(*server);
     }

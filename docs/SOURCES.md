@@ -31,6 +31,32 @@ resultado desconhecido. [SDK Python v2.3.0](https://github.com/modelcontextproto
 [versionamento](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
 [cenários oficiais de conformance v0.1.16](https://github.com/modelcontextprotocol/conformance/tree/21a9a2febd7100d7c17ac1021ee7f2ed9f66a1e0).
 
+## Prompts no SDK Python 2.3.0
+
+A comparação usou os fontes distribuídos com o pacote Python 2.3.0 do
+lock de testes. `Prompt.from_function` deriva os argumentos da assinatura e
+das anotações via Pydantic. O cliente envia um mapa de strings. Durante a
+renderização, o Python verifica os obrigatórios, injeta o contexto quando
+solicitado e pode converter as strings para os tipos anotados. No C++,
+`Server::prompt` associa os nomes à assinatura e aceita `std::string` e
+`std::optional<std::string>`. O registro dinâmico recebe o contexto e os
+argumentos já validados. [Construção e renderização](https://github.com/modelcontextprotocol/python-sdk/blob/2118f14f8a19bc158d8a1cf90af58d85d187f849/src/mcp/server/mcpserver/prompts/base.py),
+[cliente](https://github.com/modelcontextprotocol/python-sdk/blob/2118f14f8a19bc158d8a1cf90af58d85d187f849/src/mcp/client/session.py).
+
+O `PromptManager` Python mantém a primeira definição de um nome duplicado,
+pode registrar um aviso e oferece remoção. O C++ rejeita o duplicado durante
+o registro e congela o catálogo antes de servir. No Python, uma string retornada
+vira mensagem de usuário e uma sequência preserva a ordem. O C++ torna o
+papel explícito com `user_message` ou `PromptMessage` e permite várias mensagens
+em `PromptResult`. O Python também pode retornar `InputRequiredResult` no
+fluxo moderno. [Registro Python](https://github.com/modelcontextprotocol/python-sdk/blob/2118f14f8a19bc158d8a1cf90af58d85d187f849/src/mcp/server/mcpserver/prompts/manager.py).
+
+Nos dois schemas normativos, `PromptMessage.content` usa `ContentBlock`,
+que já inclui `ResourceLink` na revisão de novembro de 2025. A listagem
+moderna também exige `resultType`, `ttlMs` e `cacheScope`.
+[Schema 2025-11-25](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/38c84e9f93ad191d9eb26d92b945d17bd0efcaf3/schema/2025-11-25/schema.ts),
+[contrato de Prompts 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/prompts).
+
 ## Projetos que motivaram a API
 
 - [GambiarraORM](https://github.com/Fabio3rs/GambiarraORM), revisão analisada anteriormente `dd031251844d6a003161c4ba5274212a1426262a`: padrões em TypeList.hpp, ModelTraits.hpp, ModelSerialization.hpp, BindDriver.hpp, ResultDriver.hpp e modelgen. Pode exigir acesso ao repositório privado do usuário.

@@ -112,6 +112,8 @@ enum class Method : unsigned char {
     initialized,
     list_tools,
     call_tool,
+    list_prompts,
+    get_prompt,
     list_resources,
     read_resource,
     get_task,
@@ -141,6 +143,12 @@ inline Method read_method(std::string_view name) {
     }
     if (name == "tasks/cancel") {
         return Method::cancel_task;
+    }
+    if (name == "prompts/list") {
+        return Method::list_prompts;
+    }
+    if (name == "prompts/get") {
+        return Method::get_prompt;
     }
     if (name == "resources/list") {
         return Method::list_resources;
@@ -293,6 +301,7 @@ struct ToolsCapability {
 struct ServerCapabilities {
     std::optional<ToolsCapability> tools;
     bool resources = false;
+    bool prompts = false;
 };
 struct InitializeRequest {
     std::string_view requested_version;
@@ -455,9 +464,14 @@ read_initialize_result(const Json &wire) {
     if (resources != capabilities->end() && !resources->is_object()) {
         return std::nullopt;
     }
+    const auto prompts = capabilities->find("prompts");
+    if (prompts != capabilities->end() && !prompts->is_object()) {
+        return std::nullopt;
+    }
     ServerCapabilities offered{
         .tools = std::nullopt,
         .resources = resources != capabilities->end(),
+        .prompts = prompts != capabilities->end(),
     };
     if (const auto tools = capabilities->find("tools");
         tools != capabilities->end()) {
@@ -482,6 +496,9 @@ read_initialize_result(const Json &wire) {
 
 inline Json write_result(const InitializeResult &result) {
     auto capabilities = Json::object();
+    if (result.capabilities.prompts) {
+        capabilities.emplace("prompts", Json::object());
+    }
     if (result.capabilities.resources) {
         capabilities.emplace("resources", Json::object());
     }
@@ -783,6 +800,11 @@ inline Json write_content(const EmbeddedResource &embedded) {
     return with_content_metadata(
         {{"type", "resource"}, {"resource", std::move(resource)}},
         embedded.metadata);
+}
+
+inline Json write_content(const Content &content) {
+    return std::visit([](const auto &value) { return write_content(value); },
+                      content);
 }
 
 struct CallToolRequest {

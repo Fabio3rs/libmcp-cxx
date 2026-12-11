@@ -361,7 +361,8 @@ struct HttpTransport::State {
         }
         Session stateless;
         std::optional<Json> reply;
-        if (*method == "tools/call" || *method == "resources/read") {
+        if (*method == "tools/call" || *method == "resources/read" ||
+            *method == "prompts/get") {
             std::stop_source cancelled;
             std::jthread monitor([&](const std::stop_token &done) {
                 std::mutex mutex;

@@ -426,6 +426,158 @@ void test_initialize_result() {
     exercise({{"tools", {{"listChanged", "false"}}}}, false);
 }
 
+using MoveOnlyPrompt = mcp::detail::move_only_function<mcp::PromptMessage()>;
+
+template <class F>
+concept AcceptsPrompt = requires(mcp::Server &server, F &&fn) {
+    server.prompt("review", "", mcp::args(), std::forward<F>(fn));
+};
+
+static_assert(AcceptsPrompt<MoveOnlyPrompt>);
+static_assert(!AcceptsPrompt<MoveOnlyPrompt &>);
+
+void test_prompt_registration() {
+    mcp::Server server{"prompt-registration", "1"};
+    const auto reject_empty = [&](auto callback) {
+        try {
+            server.prompt("review", "", mcp::args(), std::move(callback));
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+        return false;
+    };
+    check(reject_empty(MoveOnlyPrompt{}), "reject empty move-only prompt");
+    check(reject_empty(std::function<mcp::PromptMessage()>{}),
+          "reject empty copyable prompt");
+    check(reject_empty(static_cast<mcp::PromptMessage (*)()>(nullptr)),
+          "reject null prompt function pointer");
+
+    MoveOnlyPrompt handler = [] {
+        mcp::PromptMessage message;
+        message.content = mcp::TextContent{.text = "review"};
+        return message;
+    };
+    server.prompt("review", "", mcp::args(), std::move(handler));
+    mcp::Session session;
+    ready(server, session);
+    const auto reply =
+        server.dispatch(session, request("prompts/get", {{"name", "review"}}));
+    const auto &message = reply->at("result").at("messages").at(0);
+    check(message.at("role") == "user" &&
+              message.at("content").at("text") == "review",
+          "moved prompt handler returns message with default user role");
+}
+
+void test_prompt_dispatch() {
+    using mcp::Json;
+    const Json meta{
+        {"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+        {"io.modelcontextprotocol/clientCapabilities", Json::object()},
+        {"app/label", "sample"}};
+    mcp::Session session;
+    mcp::Server empty{"empty", "1"};
+    check(
+        !empty.dispatch(session, request("server/discover", {{"_meta", meta}}))
+             ->at("result")
+             .at("capabilities")
+             .contains("prompts"),
+        "empty registry omits prompt capability");
+    check(empty.dispatch(session, request("prompts/list", {{"_meta", meta}}))
+                  ->at("error")
+                  .at("code") == -32601,
+          "unadvertised prompt method");
+
+    mcp::Server server{"prompts", "1", mcp::ToolRegistration::while_serving};
+    int calls = 0;
+    auto descriptor = mcp::PromptDescriptor{
+        .name = "review",
+        .arguments = {{.name = "code", .title = "Code", .required = true}}};
+    auto render = [&](const mcp::RequestContext &context,
+                      const Json &arguments) {
+        ++calls;
+        if (arguments.at("code") == "throw") {
+            throw std::runtime_error("private handler detail");
+        }
+        check(context.metadata &&
+                  *context.metadata == Json{{"app/label", "sample"}},
+              "prompt application metadata");
+        return mcp::PromptResult{.messages = {mcp::user_message(
+                                     arguments.at("code").get<std::string>())}};
+    };
+    server.add_raw_prompt(descriptor, render);
+    bool duplicate = false;
+    try {
+        server.add_raw_prompt(descriptor, render);
+    } catch (const std::invalid_argument &) {
+        duplicate = true;
+    }
+    check(duplicate, "duplicate prompt rejected");
+    const auto send = [&](std::string method, Json params) {
+        params["_meta"] = meta;
+        return *server.dispatch(session,
+                                request(std::move(method), std::move(params)));
+    };
+    const auto page = send("prompts/list", Json::object()).at("result");
+    check(page.at("resultType") == "complete" && page.at("ttlMs") == 0 &&
+              page.at("cacheScope") == "private" &&
+              !page.contains("nextCursor"),
+          "modern prompt listing fields");
+    mcp::Session legacy;
+    ready(server, legacy);
+    const auto legacy_page =
+        server.dispatch(legacy, request("prompts/list"))->at("result");
+    check(legacy_page == Json{{"prompts", page.at("prompts")}},
+          "legacy prompt listing fields");
+    check(page.at("prompts").at(0).at("arguments").at(0).at("title") == "Code",
+          "prompt argument title");
+    check(
+        send("prompts/list", {{"cursor", "unknown"}}).at("error").at("code") ==
+            -32602,
+        "invalid prompt cursor");
+    check(send("prompts/get", {{"name", "other"}}).at("error").at("code") ==
+              -32602,
+          "unknown prompt");
+    for (const Json &args :
+         {Json::object(), Json(nullptr), Json::array(), Json{{"code", nullptr}},
+          Json{{"code", 42}}, Json{{"code", "a"}, {"extra", "b"}}}) {
+        check(send("prompts/get", {{"name", "review"}, {"arguments", args}})
+                      .at("error")
+                      .at("code") == -32602,
+              "invalid prompt arguments");
+    }
+    for (const Json &continuation :
+         {Json{{"requestState", 42}}, Json{{"requestState", "old"}},
+          Json{{"inputResponses", false}},
+          Json{{"inputResponses", Json::object()}}}) {
+        Json params{{"name", "review"}, {"arguments", {{"code", "text"}}}};
+        params.update(continuation);
+        check(send("prompts/get", params).at("error").at("code") == -32602,
+              "reject unsupported modern prompt continuation");
+    }
+    check(calls == 0, "rejected requests never invoke renderer");
+    check(send("prompts/get",
+               {{"name", "review"}, {"arguments", {{"code", "text"}}}})
+                  .at("result")
+                  .at("messages")
+                  .at(0)
+                  .at("content")
+                  .at("text") == "text",
+          "valid prompt arguments");
+    check(send("prompts/get",
+               {{"name", "review"}, {"arguments", {{"code", "throw"}}}})
+                  .at("error")
+                  .at("code") == -32603,
+          "handler failure is an internal error");
+    bool frozen = false;
+    try {
+        server.prompt("late", "", mcp::args(),
+                      [] { return mcp::user_message("late"); });
+    } catch (const std::logic_error &) {
+        frozen = true;
+    }
+    check(frozen, "prompt registry frozen even with dynamic tools");
+}
+
 void test_tool_discovery_pagination() {
     mcp::Server server{"paged", "1"};
     server.add_tool("target", "", mcp::arguments(), [] { return 42; });
@@ -1593,6 +1745,8 @@ int main() {
         test_client_response_ids();
         test_remote_rpc_error();
         test_initialize_result();
+        test_prompt_registration();
+        test_prompt_dispatch();
         test_tool_discovery_pagination();
         test_binding();
         test_registry_publication();

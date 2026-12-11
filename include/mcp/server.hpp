@@ -1,6 +1,7 @@
 #pragma once
 
 #include <mcp/api.hpp>
+#include <mcp/prompts.hpp>
 #include <mcp/tasks.hpp>
 
 #include <functional>
@@ -70,6 +71,30 @@ class MCP_CORE_API Server {
         TaskHandle, const RequestContext &, const Json &)>;
     Server &add_task_tool(std::string name, std::string description,
                           Json input_schema, TaskStarter start);
+
+    using PromptHandler = detail::move_only_function<PromptResult(
+        const RequestContext &, const Json &)>;
+    Server &add_raw_prompt(PromptDescriptor descriptor, PromptHandler render);
+
+    template <std::size_t N, class F>
+        requires detail::PromptCallback<F, N>
+    Server &prompt(std::string name, std::string description,
+                   argument_names<N> names, F &&callback) {
+        if constexpr (detail::nullable_prompt_callback<
+                          std::remove_cvref_t<F>>) {
+            if (!callback) {
+                throw std::invalid_argument("Prompt requires a handler");
+            }
+        }
+        PromptDescriptor descriptor{
+            .name = std::move(name),
+            .description = std::move(description),
+        };
+        auto handler = detail::bind_prompt(descriptor, std::move(names),
+                                           std::forward<F>(callback),
+                                           std::make_index_sequence<N>{});
+        return add_raw_prompt(std::move(descriptor), std::move(handler));
+    }
 
     using ResourceReader =
         detail::move_only_function<std::vector<ResourceContents>(

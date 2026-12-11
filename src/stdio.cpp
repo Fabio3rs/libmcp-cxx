@@ -114,7 +114,8 @@ class StdioRequests {
             return true;
         }
         if (call->operation.method != protocol::Method::call_tool &&
-            call->operation.method != protocol::Method::read_resource) {
+            call->operation.method != protocol::Method::read_resource &&
+            call->operation.method != protocol::Method::get_prompt) {
             return false;
         }
         if (workers_.size() >= limit_) {
