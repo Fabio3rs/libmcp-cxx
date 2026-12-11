@@ -658,7 +658,9 @@ recursos fora do subconjunto retornam `unknown`. Contratos demonstravelmente
 incompatíveis geram `CallError::Kind::binding`.
 
 Um binding inconclusivo continua disponível para chamadas. O cliente valida o
-`structuredContent` recebido com o decoder C++ de saída a cada chamada. A
+`structuredContent` recebido com o decoder C++ de saída a cada chamada.
+Resultados envolvidos pelo SDK devem conter somente o campo `value`.
+Metadados que acompanham o resultado permanecem acessíveis em `response`. A
 compatibilidade descreve os schemas anunciados no momento da descoberta e o
 subconjunto implementado da semântica de inclusão.
 [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-validation)

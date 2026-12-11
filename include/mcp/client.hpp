@@ -150,6 +150,9 @@ private:
                 return {std::move(response)};
             } else {
                 static const bool wrap = detail::result_contract<Output>().wrap;
+                if (wrap && (value->size() != 1 || !value->contains("value"))) {
+                    throw ValidationError("$.structuredContent", "expected exactly one field named 'value'");
+                }
                 auto decoded = wrap ? mcp::decode_output<Output>(value->at("value"), "$.structuredContent.value")
                                     : mcp::decode_output<Output>(*value, "$.structuredContent");
                 return {std::move(decoded), std::move(response)};

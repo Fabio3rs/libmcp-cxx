@@ -126,6 +126,22 @@ void test_client_errors() {
     } catch (const mcp::CallError& error) {
         check(error.kind() == mcp::CallError::Kind::invalid_result, "typed client validates remote results");
     }
+    wire_result = mcp::Json{{"content", mcp::Json::array()}, {"structuredContent", {{"value", 42}}},
+                            {"_meta", {{"extension", "keep"}}}};
+    const auto scalar = client.call<MalformedResultContract>();
+    check(scalar.value == 42 && scalar.response == *wire_result,
+          "typed scalar results retain metadata outside structured content");
+    (*wire_result)["structuredContent"]["extra"] = true;
+    try {
+        (void)client.call<MalformedResultContract>();
+        check(false, "typed scalar result accepted an unknown structured field");
+    } catch (const mcp::CallError& error) {
+        check(error.kind() == mcp::CallError::Kind::invalid_result && error.data() == *wire_result,
+              "typed scalar wrapper enforces its advertised object shape");
+    }
+    check(client.call_dynamic("extension") == *wire_result,
+          "dynamic calls preserve structured fields without a local contract");
+    wire_result.reset();
     try {
         (void)client.call_dynamic("failure");
         check(false, "tool error accepted as success");
