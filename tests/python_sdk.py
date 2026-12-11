@@ -302,7 +302,6 @@ def main():
     asyncio.run(run_matrix(connect()))
 
     operands = st.one_of(
-        st.integers(INT32_MIN, INT32_MAX),
         st.integers(INT32_MIN - 1024, INT32_MIN - 1),
         st.integers(INT32_MAX + 1, INT32_MAX + 1024),
         st.integers(INT32_MIN, INT32_MAX).map(float),
@@ -311,6 +310,11 @@ def main():
         st.floats(allow_nan=False, allow_infinity=False),
         st.text(max_size=12),
     )
+
+    def advertised_integer(name):
+        field = sum_schema.schema["properties"][name]
+        assert field["type"] == "integer"
+        return st.integers(min_value=field["minimum"], max_value=field["maximum"])
 
     @hypothesis_settings
     @example(a=INT32_MIN, b=INT32_MAX, message="",
@@ -321,8 +325,8 @@ def main():
     @example(a=INT32_MIN - 1, b=0, message="underflow", search=({"query": "C", "limit": -1}, None))
     @example(a=True, b=2, message="boolean", search=({"query": "C", "limit": False}, None))
     @given(
-        a=operands,
-        b=operands,
+        a=st.one_of(st.deferred(lambda: advertised_integer("a")), operands),
+        b=st.one_of(st.deferred(lambda: advertised_integer("b")), operands),
         message=st.text(max_size=64),
         search=search_arguments(),
     )
@@ -331,13 +335,15 @@ def main():
         assert search_schema.is_valid(arguments) == (expected is not None)
 
         async def exercise(session):
+            sum_arguments = {"a": a, "b": b}
+            valid = all(is_json_integer(value) and INT32_MIN <= value <= INT32_MAX
+                        for value in sum_arguments.values())
+            assert sum_schema.is_valid(sum_arguments) == valid
             result, echoed, found = await asyncio.gather(
-                call(session, "sum", {"a": a, "b": b}),
+                call(session, "sum", sum_arguments),
                 call(session, "echo", {"message": message}),
                 call(session, "search", arguments),
             )
-            valid = all(is_json_integer(value) and INT32_MIN <= value <= INT32_MAX
-                        for value in (a, b))
             assert bool(result.is_error) == (not valid)
             assert result.structured_content == ({"value": int(a) + int(b)} if valid else None)
 
@@ -355,6 +361,8 @@ def main():
     with start_blocking_portal() as portal:
         with portal.wrap_async_context_manager(open_session(connect())) as session:
             tools = {tool.name: tool for tool in portal.call(session.list_tools).tools}
+            Draft202012Validator.check_schema(tools["sum"].input_schema)
+            sum_schema = Draft202012Validator(tools["sum"].input_schema)
             search_schema = Draft202012Validator(tools["search"].input_schema)
             fuzz_tools()
     print(f"{args.transport}: official SDK matrix and Hypothesis checks passed")

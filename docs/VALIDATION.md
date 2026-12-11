@@ -229,6 +229,11 @@ membros ausentes e desconhecidos, Unicode e chamadas concorrentes à
 tool com estado. A suíte mantém a sequência de inicialização e encerra
 as sessões de matriz e de propriedades separadamente.
 
+A geração dos operandos inteiros válidos da tool `sum` usa os limites
+publicados no schema. Os casos de fronteira e inválidos vêm de um gerador
+independente. Cada entrada é classificada pelo validador Draft 2020-12 e
+pelo oráculo de inteiros de 32 bits antes da chamada ao servidor.
+
 O gerador de buscas agora combina aliases, ausência de campos, nulos,
 defaults e limites de `uint16_t`. Mutações controladas introduzem aliases
 duplicados, tipos incorretos e propriedades desconhecidas. Um oráculo
