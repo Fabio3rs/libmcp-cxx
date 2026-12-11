@@ -78,8 +78,8 @@ function(mcp_configure_library target component)
   add_library(mcp::${component} ALIAS ${target})
 endfunction()
 
-set(_mcp_server_sources src/server.cpp src/schema_compatibility.cpp src/tasks.cpp)
-add_library(mcp_core ${_mcp_library_type} ${_mcp_server_sources} src/client.cpp)
+set(_mcp_core_sources src/server.cpp src/schema_compatibility.cpp src/tasks.cpp src/client.cpp)
+add_library(mcp_core ${_mcp_library_type} ${_mcp_core_sources})
 mcp_configure_library(mcp_core core)
 target_link_libraries(mcp_core PUBLIC
   "$<BUILD_INTERFACE:nlohmann_json::nlohmann_json>"
