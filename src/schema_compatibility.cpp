@@ -115,6 +115,7 @@ std::string child_path(const std::string& path, std::string_view key) {
 
 // Establish that the whole schema uses our subset before drawing conclusions.
 std::optional<std::string> unsupported(const Json& schema, const std::string& path, unsigned depth = 0) {
+    if (schema == true) return std::nullopt;
     if (!schema.is_object() || depth == 64) return path + ": unsupported schema structure";
     const auto kind = type(schema);
     if ((kind.empty() && schema.contains("type")) ||

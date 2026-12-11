@@ -408,6 +408,10 @@ void test_binding() {
                             std::move(output));
     };
     add_remote("compatible", in, out);
+    auto unconstrained_property = out;
+    unconstrained_property["properties"]["value"] = true;
+    add_remote("unconstrained-input-property", unconstrained_property, out);
+    add_remote("unconstrained-output-property", in, unconstrained_property);
     add_remote("missing-output", in, std::nullopt);
     auto wide = out;
     wide["properties"]["value"]["maximum"] = std::int64_t{3000000000};
@@ -463,6 +467,9 @@ void test_binding() {
     });
     (void)client.initialize("test-binding", "1");
     const auto bound = client.bind<void, std::int32_t>("compatible");
+    const auto unrestricted = client.bind<ExplicitCallbackInput, std::int32_t>("unconstrained-input-property");
+    check(unrestricted.compatibility().input.status == mcp::Compatibility::compatible &&
+          unrestricted({.value = 42}).value == 42, "boolean true accepts typed input properties");
     check(bound.compatibility().input.status == mcp::Compatibility::compatible &&
           bound.compatibility().output.status == mcp::Compatibility::compatible && bound().value == 42,
           "binding checks containment instead of schema equality");
@@ -515,7 +522,8 @@ void test_binding() {
         catch (const mcp::CallError& error) { rejected = error.kind() == mcp::CallError::Kind::binding; }
         check(rejected, "binding rejects incompatible tuple tails and element types");
     }
-    for (const auto* name : {"wide-output", "exclusive-wide-output", "required-input", "missing-tool"}) {
+    for (const auto* name : {"wide-output", "exclusive-wide-output", "unconstrained-output-property",
+                             "required-input", "missing-tool"}) {
         bool rejected = false;
         try { (void)client.bind<void, std::int32_t>(name); }
         catch (const mcp::CallError& error) { rejected = error.kind() == mcp::CallError::Kind::binding; }
