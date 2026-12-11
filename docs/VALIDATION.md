@@ -390,6 +390,12 @@ e dos arquivos binários CPack TGZ e ZIP. O consumidor como subprojeto
 também passou. Os benchmarks e resultados anteriores que identificam
 0.20.1 preservam a versão usada nessas medições.
 
+Em `96da6b2`, o Native Lab repetiu a verificação de distribuição em
+Release com GCC 14.2, HTTP e bibliotecas compartilhadas. Passaram os 15
+testes com o SDK oficial Python, a validação independente de schemas,
+o consumo como subprojeto e os consumidores CMake e pkg-config da
+instalação relocada e dos pacotes binários TGZ e ZIP.
+
 ### Recuperação de falhas de serialização nas respostas
 
 Uma tool que retorna um byte UTF-8 inválido provocava uma exceção no
@@ -486,6 +492,11 @@ a licença MIT e excluíram os diretórios temporários do fixture.
 No mesmo CPack, um caminho com colchetes ainda produziu arquivos vazios.
 O job Linux verifica o manifesto dentro de cada arquivo de fontes antes
 do upload.
+
+Em `96da6b2`, o Native Lab gerou e extraiu novamente os pacotes de
+fontes TGZ e ZIP. Cada árvore passou pelo manifesto SHA-256 e compilou
+offline com GCC 14.2 em Release, usando o header JSON já disponível
+localmente. Os testes de tipagem e protocolo passaram nos dois arquivos.
 
 ### Projeto pai e submodule
 
