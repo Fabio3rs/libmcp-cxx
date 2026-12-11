@@ -1,6 +1,5 @@
-#!/usr/bin/env -S cxx_execute --auto-link --modules --static --cxxflag=-std=c++23
-#include <cstdint>
-
+#!/usr/bin/env -S cxx_execute
+import std;
 import mcp;
 
 int main() {

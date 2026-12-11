@@ -325,6 +325,41 @@ g++-14 -std=c++23 -fmodules-ts vector_consumer.cpp vector_probe.o -o vector_cons
 Com Clang 23.1.2, o build estático com módulos passou nos seis testes,
 incluindo geração de metadata, importação do SDK e protocolo.
 
+### Instalação user-local com Clang e libc++
+
+O Native Lab compilou o SDK estático com Clang 23.1.2, libc++, CMake
+3.30.1, Ninja, módulos e HTTP, com downloads desabilitados e headers das
+dependências já disponíveis. A libc++ instalada fornece o módulo `std`,
+mas não fornece `std::move_only_function`. O SDK usa seu fallback de
+ownership exclusivo para callbacks nesse caso. O build de referência
+passou nos sete testes, incluindo o consumidor do módulo, stdio e HTTP.
+
+A libc++ do LLVMUP vive fora do caminho padrão do loader. A primeira
+execução do CTest encontrou uma libc++ do sistema incompatível. Definir
+`CMAKE_BUILD_RPATH` para o diretório da libc++ selecionada corrigiu os
+executáveis do build e do consumidor CMake. No fluxo por script,
+cxx_execute obteve o caminho de runtime pela metadata do toolchain.
+Os testes externos rodaram sem `LD_LIBRARY_PATH`.
+
+A instalação e os consumidores ficaram em um diretório temporário fora
+do checkout, com um `HOME` de teste e prefixo `$HOME/.local`. O
+pkg-config encontrou `mcp-core`, `mcp-stdio` e `mcp-http` na versão
+0.1.0. `cxx_execute modules capabilities` identificou
+`standard_library_manifest: yes`, e `modules find mcp` encontrou
+`include/mcp/modules/mcp.cppm` via `mcp-stdio.pc`. Nenhum arquivo instalado
+de descoberta continha o caminho do checkout. O consumidor CMake
+`find_package` foi compilado e executado com headers, HTTP e módulos.
+
+O script com `import std;` e `import mcp;` executou pelo shebang e passou
+em duas sessões do SDK oficial Python, incluindo listagem e chamada de
+`sum(20, 22)`. Um teste com cache inicialmente vazio confirmou que a
+segunda execução direta preservou o inode e o timestamp do binário
+compilado. O diagnóstico posterior do launcher registrou
+`Binary cache: HIT (external validation disabled)`. O JSON-RPC de ping
+foi validado em stdout com os diagnósticos capturados em stderr.
+O snippet de configuração Bash foi testado com duas cargas sucessivas,
+mantendo entradas pré-existentes sem duplicá-las.
+
 ### Fuzzing nativo com libFuzzer
 
 `MCP_BUILD_FUZZERS=ON` adiciona três executáveis de teste. Eles usam uma

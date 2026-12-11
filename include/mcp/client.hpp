@@ -1,6 +1,7 @@
 #pragma once
 
 #include <mcp/api.hpp>
+#include <mcp/detail/move_only_function.hpp>
 #include <mcp/protocol.hpp>
 #include <mcp/tool.hpp>
 
@@ -17,8 +18,8 @@ namespace mcp {
 // Synchronous message transport. Implementations own framing and timeouts.
 // receive returns nullopt at EOF. The version is absent before negotiation.
 struct ClientTransport {
-    std::move_only_function<void(const Json&, std::optional<ProtocolVersion>)> send;
-    std::move_only_function<std::optional<Json>()> receive;
+    detail::move_only_function<void(const Json&, std::optional<ProtocolVersion>)> send;
+    detail::move_only_function<std::optional<Json>()> receive;
 };
 
 class MCP_CORE_API CallError : public std::runtime_error {

@@ -3,6 +3,7 @@
 #include <mcp/api.hpp>
 #include <mcp/arguments.hpp>
 #include <mcp/callable.hpp>
+#include <mcp/detail/move_only_function.hpp>
 #include <mcp/expected_traits.hpp>
 #include <mcp/protocol.hpp>
 
@@ -130,8 +131,8 @@ enum class ToolExecution { Serialized, Concurrent };
 
 class ToolDefinition {
 public:
-    using Handler = std::move_only_function<ToolResult(const Json&)>;
-    using ContextHandler = std::move_only_function<ToolResult(const RequestContext&, const Json&)>;
+    using Handler = detail::move_only_function<ToolResult(const Json&)>;
+    using ContextHandler = detail::move_only_function<ToolResult(const RequestContext&, const Json&)>;
 
     ToolDefinition(std::string name, Json input, Handler handler, std::optional<Json> output = std::nullopt)
         : name_(std::move(name)), input_(std::move(input)), output_(std::move(output)),

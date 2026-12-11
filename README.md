@@ -17,8 +17,8 @@ and Streamable HTTP, with an optional C++ module.
 
 ## Quick start
 
-Build with a compiler and standard library that support C++23 and
-`std::move_only_function`, CMake 3.24 or later, and a build tool. Python
+Build with a C++23 compiler and standard library, CMake 3.24 or later,
+and a build tool. Python
 is used only for development tests, including interoperability with the
 official MCP Python SDK. CMake reuses dependencies found locally and
 checks SHA-256 hashes when downloading pinned headers.
@@ -209,6 +209,208 @@ Enable `MCP_ENABLE_HTTP` for `mcp::http`, or `MCP_ENABLE_MODULES` for
 `mcp::module` and `import mcp;`. The pkg-config names are `mcp-core`,
 `mcp-stdio`, and `mcp-http`. See the [packaging guide](docs/PACKAGING.md)
 for CMake subprojects, Conan, CPack, and cxx_execute.
+
+## User-local installation (Linux, no root required)
+
+Use `~/.local` as a reusable prefix for the SDK and the
+[cxx_execute launcher](https://github.com/Fabio3rs/cxx_execute). Add this
+Bash snippet to `~/.bashrc`, or adapt it to your shell. Reloading it keeps
+existing entries and adds each missing directory only once.
+
+```bash
+_mcp_prepend_path() {
+    local name=$1 entry=$2 old
+    old=${!name-}
+    case ":$old:" in
+        *":$entry:"*) ;;
+        *) export "$name=$entry${old:+:$old}" ;;
+    esac
+}
+_mcp_prepend_path PATH "$HOME/.local/bin"
+_mcp_prepend_path CMAKE_PREFIX_PATH "$HOME/.local"
+_mcp_prepend_path PKG_CONFIG_PATH "$HOME/.local/share/pkgconfig"
+_mcp_prepend_path PKG_CONFIG_PATH "$HOME/.local/lib/pkgconfig"
+unset -f _mcp_prepend_path
+```
+
+`PATH` finds the launcher and other user tools. `CMAKE_PREFIX_PATH` lets
+`find_package` discover the SDK. `PKG_CONFIG_PATH` lets pkg-config and
+cxx_execute find the SDK metadata while retaining their default search paths.
+
+### Select a toolchain and install
+
+The reference workflow uses Clang 23.1.2 with libc++, CMake 3.28 or newer
+with C++ module support, Ninja, pkg-config, and the matching
+`clang-scan-deps`. For `import std;`, use libc++ with its installed module
+interface and manifest. Choose a cxx_execute build that supports both
+standard-library modules and pkg-config module discovery.
+[LLVMUP](https://github.com/Fabio3rs/llvmup) is an optional way to install
+and activate the toolchain. With LLVMUP installed, the reference version
+can be selected in a subshell:
+
+```bash
+llvmup install llvmorg-23.1.2
+llvmup shell llvmorg-23.1.2
+```
+
+An equivalent toolchain installed separately can be selected on `PATH`.
+
+Build and consume the SDK with compatible compiler versions, C++ standard
+library and ABI settings. In particular, use `-stdlib=libc++` on both sides.
+Keep nlohmann/json 3.12.0 and its configuration consistent across the
+boundary. The HTTP component also uses cpp-httplib 0.20.1 with compatible
+feature macros. The build can discover matching dependencies or download
+the pinned files.
+
+From the SDK checkout, configure a fresh build directory and install the
+static libraries. The build runtime path lets CTest use this toolchain's
+libc++ when it lives outside the system loader paths. Reuse it for external
+CMake consumers when needed.
+
+```bash
+libcxx_runtime="$(clang++ -stdlib=libc++ -print-file-name=libc++.so.1)"
+cmake -S . -B build/user-local -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$HOME/.local" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_CXX_COMPILER="$(command -v clang++)" \
+    -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+    -DCMAKE_BUILD_RPATH="$(dirname "$libcxx_runtime")" \
+    -DMCP_BUILD_SHARED=OFF \
+    -DMCP_ENABLE_MODULES=ON \
+    -DMCP_ENABLE_HTTP=ON \
+    -DMCP_BUILD_TESTS=ON \
+    -DMCP_BUILD_EXAMPLES=ON
+
+cmake --build build/user-local --parallel
+ctest --test-dir build/user-local --output-on-failure --no-tests=error
+cmake --install build/user-local
+```
+
+Set `MCP_ENABLE_HTTP=OFF` for stdio only. For a conventional headers build,
+set `MCP_ENABLE_MODULES=OFF` and use the compiler and standard library
+that your consumers use. A conventional CMake consumer can call
+`find_package(mcp_cpp CONFIG REQUIRED COMPONENTS stdio)`, link
+`mcp::stdio`, and include `<mcp/stdio.hpp>`. The same installation commands
+accept another prefix, including a temporary directory for testing.
+
+### Check package and module discovery
+
+```bash
+pkg-config --modversion mcp-core
+pkg-config --modversion mcp-stdio
+pkg-config --modversion mcp-http  # if installed
+pkg-config --print-variables mcp-stdio
+pkg-config --variable=pcfiledir mcp-stdio
+pkg-config --variable=cxx_module_mcp mcp-stdio
+pkg-config --cflags --libs mcp-stdio
+pkg-config --static --libs mcp-stdio
+pkg-config --print-requires mcp-stdio
+
+cxx_execute modules paths
+cxx_execute modules capabilities
+cxx_execute modules find mcp
+```
+
+This excerpt shows discovery in the temporary test installation. The temporary
+prefix is abbreviated as `<prefix>` and paths are normalized for readability.
+
+```text
+mcp:
+  <prefix>/include/mcp/modules/mcp.cppm
+    from: pkg-config mcp-stdio (<prefix>/lib/pkgconfig/mcp-stdio.pc, cxx_module_mcp)
+    packages: mcp-stdio
+    cflags: -I<prefix>/include -I<prefix>/include/mcp_cpp/vendor
+    libs: -L<prefix>/lib -lmcp_stdio -lmcp_core
+
+$ pkg-config --print-requires mcp-stdio
+mcp-core = 0.1.0
+$ pkg-config --static --libs mcp-stdio
+-L<prefix>/lib -lmcp_stdio -lmcp_core -pthread
+```
+
+The pkg-config entry points to the installed source interface. It also
+provides includes and link flags for stdio and the transitive core library.
+cxx_execute compiles the interface with the script's toolchain. It uses
+the pkg-config search path and requires no recursive scan of the prefix.
+
+### Run an independent script
+
+In a directory outside the SDK checkout, create a `.cxx.conf` beside the
+script. This configuration selects libc++ for both compilation and linking.
+Use the same Clang on `PATH` used for the installation. If `CXX` is set,
+ensure that it selects that compiler too.
+
+```toml
+compiler = "clang++"
+modules = true
+auto_link = true
+standard = "c++23"
+cxxflags = ["-stdlib=libc++"]
+ldflags = ["-stdlib=libc++"]
+```
+
+Copy the [standalone module server](examples/cxx_execute_module_server.cpp)
+as `server.cpp`, or save the following script.
+
+```cpp
+#!/usr/bin/env -S cxx_execute
+import std;
+import mcp;
+
+int main() {
+    mcp::Server server{"cxx-execute-module", "0.1.0"};
+    server.tool("sum", mcp::args("a", "b"), [](std::int32_t a, std::int32_t b) {
+        return std::int64_t{a} + b;
+    });
+    return mcp::run_stdio(server);
+}
+```
+
+```bash
+chmod +x server.cpp
+./server.cpp
+```
+
+The server waits for MCP messages on stdin and writes JSON-RPC on stdout.
+Launch it from an MCP client for an interactive test. With the official
+Python SDK installed in the project's test venv, the existing integration
+test opens two sessions, lists the tool and calls it in each session.
+
+```bash
+/path/to/libmcp-cxx/.venv/bin/python \
+    /path/to/libmcp-cxx/tests/cxx_execute_sdk.py ./server.cpp
+```
+
+### Troubleshooting user-local installs
+
+```bash
+type -a cxx_execute clang++ clang-scan-deps cmake
+clang++ --version
+cmake --version
+llvmup status --explain  # if using LLVMUP
+pkg-config --variable=pc_path pkg-config
+pkg-config --print-requires mcp-stdio
+pkg-config --static --libs mcp-stdio
+cxx_execute modules capabilities
+cxx_execute modules find mcp
+```
+
+- For a missing executable or package, check `PATH`, `PKG_CONFIG_PATH`
+  and the actual library directory chosen by GNUInstallDirs.
+- For a missing `mcp`, check whether `cxx_module_mcp` points to a readable
+  interface. For a missing `std`, check the compiler's libc++ module
+  manifest with `clang++ -stdlib=libc++ -print-library-module-manifest-path`.
+- For scanner or CMake errors, verify the matching `clang-scan-deps` and
+  reconfigure in a fresh Ninja build directory with a module-capable CMake.
+- For unresolved symbols, inspect pkg-config's transitive flags and check
+  for mixed libc++ and libstdc++ objects or mismatched nlohmann/json
+  headers. The launcher supports explicit `--compiler` and
+  `--package=mcp-stdio` for diagnostics. Use `--static` to request
+  private static-link flags explicitly.
+- If a shared library is missing at runtime, inspect the executable with
+  `ldd`. Restore the required library to the expected loader location,
+  configure a consumer-specific runtime path, or use the static SDK build.
 
 ### Import the C++ module
 

@@ -342,23 +342,19 @@ metadata e usa as bibliotecas stdio e core do pacote para o link. O objeto
 da interface compilado pelo CMake fica no alvo `mcp::module`, separado
 das bibliotecas anunciadas pelo pkg-config.
 
-Com uma versão de `cxx_execute` que reconhece `cxx_modules` no pkg-config,
-o exemplo de servidor pode ser executado com:
+O fluxo recomendado instala os arquivos em `~/.local` ou em outro prefixo
+do usuário e permite usar `import std;` e `import mcp;` no mesmo script.
+Siga a [instalação user-local](../README.md#user-local-installation-linux-no-root-required)
+para configurar Clang e libc++, registrar o prefixo nas buscas do ambiente
+e verificar o pacote com o launcher e o SDK oficial Python.
 
-```sh
-export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-export CXX=clang++-18
-cxx_execute modules find mcp
-./examples/cxx_execute_module_server.cpp
-```
-
-Para executar o teste via SDK oficial Python sobre o pacote estático:
-
-```sh
-.venv/bin/python tests/cxx_execute_sdk.py cxx_execute --compiler clang++-18 \
-  --auto-link --modules --static --cxxflag=-std=c++23 \
-  examples/cxx_execute_module_server.cpp
-```
+O arquivo `mcp-stdio.pc` usa caminhos relativos ao próprio pacote e
+declara `Requires: mcp-core`. Com bibliotecas estáticas,
+`pkg-config --static --libs mcp-stdio` inclui as dependências privadas
+necessárias no link. O launcher descobre a interface pelo mesmo arquivo
+pkg-config, e o CMake exporta o componente `mcp::module` para consumidores
+convencionais. Ambos recompilam a interface para o compilador e a ABI do
+consumidor.
 
 ### Símbolos em bibliotecas compartilhadas
 
@@ -380,8 +376,8 @@ O job de módulos no Linux instala o pacote oficial completo
 `llvmorg-23.1.2` via LLVMUP e usa `clang-scan-deps` da mesma distribuição.
 O job de Windows usa o CMake do runner para resolver as dependências e o bundle
 WinLibs x64 com GCC, MinGW-w64 e UCRT, seguindo a configuração do workflow
-do etl2md-mcp. O job de macOS ARM64 usa GCC 14 com libstdc++ para obter
-`std::move_only_function`. Os jobs de Windows e macOS incluem testes C++ e
+do etl2md-mcp. O job de macOS ARM64 usa GCC 14 com libstdc++.
+Os jobs de Windows e macOS incluem testes C++ e
 smoke tests de processo, além da validação de consumidores dos pacotes
 compartilhados extraídos. A matriz do SDK oficial Python roda no Linux.
 O verificador lê o gerador e o compilador do build do SDK para configurar
