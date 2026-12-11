@@ -263,6 +263,14 @@ e serialização de callbacks mutáveis, passou em dez repetições com Clang 18
 e ThreadSanitizer no Native Lab. O TSan foi aplicado ao teste de protocolo
 em processo.
 
+A repetição com Clang 18 encontrou falsos positivos na detecção de codecs
+de campos refletidos. A lista transitiva de campos passou a ser formada
+por uma função auxiliar no namespace interno. As asserções de compilação
+para tipos recursivos, direcionais e sem codec passaram, assim como dez
+repetições consecutivas do teste de protocolo com TSan.
+Os testes HTTP de expiração de sessão e SSE finito também passaram
+com Clang 18 e TSan, usando cpp-httplib 0.65.0.
+
 Um servidor de teste dedicado amplia a matriz Python em ambos os transportes.
 Ele ecoa uma struct com `float`, enum, tupla, vetor, mapa ordenado,
 mapa não ordenado, par, array fixo, optional e variantes com e sem tag.

@@ -557,15 +557,18 @@ Schema object_schema(const Tuple& descriptors, SchemaDirection direction = Schem
 
 } // namespace detail
 
+namespace detail {
+
+template<class T, std::size_t... I>
+auto reflected_contract_members(std::index_sequence<I...>) -> type_list<field_value_t<T, I>...>;
+
+} // namespace detail
+
 template<Reflected T>
 struct codec<T> : detail::json_value_codec<T, detail::reflected_codec<T>> {
-private:
-    template<std::size_t... I>
-    static auto members(std::index_sequence<I...>) -> type_list<field_value_t<T, I>...>;
-
-public:
     template<SchemaDirection Direction>
-    using contract_members = decltype(members(detail::reflected_indices_t<T, Direction>{}));
+    using contract_members = decltype(detail::reflected_contract_members<T>(
+        detail::reflected_indices_t<T, Direction>{}));
 
     static Schema make_schema(SchemaDirection direction) {
         return detail::object_schema(describe<T>(), direction);
