@@ -86,6 +86,14 @@ tradução, com os diagnósticos do check tratados como erros.
 
 ### Tipagem
 
+As definições resolvidas de schemas recursivos armazenam um identificador
+obrigatório. Somente os frames ativos mantêm um identificador opcional.
+O check `bugprone-unchecked-optional-access` passou no header do codec.
+A configuração Linux compartilhada passou nos 13 testes. Clang 23.1.2
+com módulos, ASan e UBSan passou nos 14 testes. O validador independente
+aceitou os 15 schemas de codecs e os cinco schemas e 28 casos de protocolo.
+
+
 O build Release por headers com GCC 14 passou nos testes de tipagem e
 protocolo após separar a atribuição de campos por índice em uma função
 de runtime. Antes da mudança, o compilador emitia um erro interno em

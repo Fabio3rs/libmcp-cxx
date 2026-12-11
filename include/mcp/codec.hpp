@@ -48,9 +48,15 @@ struct SchemaFrame {
     std::optional<std::size_t> definition;
 };
 
+struct ResolvedSchemaFrame {
+    const void* type;
+    SchemaDirection direction;
+    std::size_t definition;
+};
+
 struct SchemaContext {
     std::vector<SchemaFrame> active;
-    std::vector<SchemaFrame> defined;
+    std::vector<ResolvedSchemaFrame> defined;
     std::vector<SchemaDefinition> definitions;
     std::size_t next_id = 0;
 };
@@ -113,7 +119,7 @@ inline std::string schema_definition_name(std::size_t id) {
 template<class Generator>
 Schema schema_node(const void* type, SchemaDirection direction, Generator&& generate) {
     auto& context = *active_schema_context;
-    const auto matches = [&](const SchemaFrame& frame) {
+    const auto matches = [&](const auto& frame) {
         return frame.type == type && frame.direction == direction;
     };
     if (const auto active = std::find_if(context.active.begin(), context.active.end(), matches);
@@ -123,7 +129,7 @@ Schema schema_node(const void* type, SchemaDirection direction, Generator&& gene
     }
     if (const auto defined = std::find_if(context.defined.begin(), context.defined.end(), matches);
         defined != context.defined.end()) {
-        return Schema{ReferenceSchema{schema_definition_name(*defined->definition)}};
+        return Schema{ReferenceSchema{schema_definition_name(defined->definition)}};
     }
     if (context.active.size() >= 128) throw std::logic_error("schema nesting limit exceeded");
     schema_frame_scope frame_scope(context, type, direction);
@@ -131,8 +137,9 @@ Schema schema_node(const void* type, SchemaDirection direction, Generator&& gene
     auto node = std::forward<Generator>(generate)();
     const auto& frame = context.active.back();
     if (frame.definition) {
-        context.definitions.push_back({schema_definition_name(*frame.definition), node});
-        context.defined.push_back(frame);
+        const auto id = *frame.definition;
+        context.definitions.push_back({schema_definition_name(id), node});
+        context.defined.push_back({frame.type, frame.direction, id});
     }
     return node;
 }
