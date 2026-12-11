@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -42,6 +43,31 @@ parse_protocol_version(std::string_view name) noexcept {
     }
     return std::nullopt;
 }
+
+struct PromptReference {
+    std::string name;
+};
+
+struct ResourceTemplateReference {
+    std::string uri;
+};
+
+using CompletionReference =
+    std::variant<PromptReference, ResourceTemplateReference>;
+using CompletionArguments = std::map<std::string, std::string, std::less<>>;
+
+struct CompletionRequest {
+    CompletionReference reference;
+    std::string argument;
+    std::string value;
+    CompletionArguments context;
+};
+
+struct CompletionResult {
+    std::vector<std::string> values;
+    std::optional<std::size_t> total{};
+    std::optional<bool> has_more{};
+};
 
 using RequestId = std::variant<std::int64_t, std::uint64_t, std::string_view>;
 

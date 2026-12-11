@@ -444,6 +444,240 @@ concept AcceptsPrompt = requires(mcp::Server &server, F &&fn) {
 static_assert(AcceptsPrompt<MoveOnlyPrompt>);
 static_assert(!AcceptsPrompt<MoveOnlyPrompt &>);
 
+void test_completion() {
+    mcp::Server server{"complete", "1"};
+    server.prompt("review", "", mcp::args("language", "framework"),
+                  [](std::string, std::string) { return mcp::PromptResult{}; },
+                  {"review"});
+    server.add_completion(
+        mcp::PromptReference{"review"}, "framework",
+        [](const mcp::RequestContext &, std::string_view prefix,
+           const mcp::CompletionArguments &context) {
+            if (context.contains("language") &&
+                context.at("language") == "python" &&
+                std::string_view("flask").starts_with(prefix)) {
+                return mcp::CompletionResult{.values = {"flask"}};
+            }
+            return mcp::CompletionResult{};
+        });
+    server.add_resource_template(
+        {.uri_template = "test://objects/{id}", .name = "Objects"},
+        [](const mcp::RequestContext &, std::string_view, const mcp::Json &) {
+            return std::vector<mcp::ResourceContents>{};
+        });
+    server.add_completion(
+        mcp::ResourceTemplateReference{"test://objects/{id}"}, "id",
+        [](const mcp::RequestContext &, std::string_view,
+           const mcp::CompletionArguments &) {
+            return mcp::CompletionResult{
+                .values = std::vector<std::string>(105, "id")};
+        });
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::AuthContext auth{
+            .subject = "reader", .issuer = "fixture", .scopes = {"review"}};
+        mcp::Session session;
+        std::optional<mcp::Json> reply;
+        mcp::Client client(
+            {[&](const mcp::Json &message, auto) {
+                 reply = server.dispatch(session, message, {}, &auth);
+             },
+             [&] { return std::exchange(reply, std::nullopt); }});
+        const auto connected =
+            client.connect(version, "completion-fixture", "1");
+        check(connected.at("capabilities").contains("completions"),
+              "Completion capability advertised after registration");
+        const mcp::CompletionRequest prompt{mcp::PromptReference{"review"},
+                                            "framework",
+                                            "fl",
+                                            {{"language", "python"}}};
+        check(client.complete(prompt).values ==
+                  std::vector<std::string>{"flask"},
+              "Completion uses prefix and previous arguments");
+        check(
+            client
+                .complete({mcp::PromptReference{"review"}, "language", "", {}})
+                .values.empty(),
+            "Arguments without a handler return no suggestions");
+        const auto template_result = client.complete(
+            {mcp::ResourceTemplateReference{"test://objects/{id}"},
+             "id",
+             "",
+             {}});
+        check(template_result.values.size() == 100 &&
+                  template_result.total == 105 &&
+                  template_result.has_more == true,
+              "Template completion enforces the protocol result limit");
+        auth.scopes.clear();
+        bool denied = false;
+        try {
+            (void)client.complete(prompt);
+        } catch (const mcp::CallError &error) {
+            denied = error.code() == -32602;
+        }
+        check(denied,
+              "Completion does not disclose restricted prompt arguments");
+    }
+}
+
+void test_resource_templates() {
+    mcp::Server server{"templates", "1"};
+    server.set_catalog_page_size(1);
+    const auto read = [](const mcp::RequestContext &, std::string_view uri,
+                         const mcp::Json &arguments) {
+        return std::vector<mcp::ResourceContents>{mcp::TextResourceContents{
+            std::string(uri), arguments.at("id").get<std::string>(),
+            "text/plain"}};
+    };
+    server.add_resource_template(
+        {.uri_template = "test://objects/{id}/data", .name = "Objects"}, read);
+    server.add_resource_template(
+        {.uri_template = "test://private/{id}.json", .name = "Private"}, read,
+        {"private"});
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::AuthContext auth{
+            .subject = "reader", .issuer = "fixture", .scopes = {"private"}};
+        mcp::Session session;
+        std::optional<mcp::Json> reply;
+        mcp::Client client(
+            {[&](const mcp::Json &message, auto) {
+                 reply = server.dispatch(session, message, {}, &auth);
+             },
+             [&] { return std::exchange(reply, std::nullopt); }});
+        (void)client.connect(version, "template-test", "1");
+        check(client.list_resources().at("resources").empty(),
+              "Template-only server advertises resources");
+        const auto page = client.list_resource_templates();
+        const auto cursor = page.at("nextCursor").get<std::string>();
+        check(page.at("resourceTemplates").at(0).at("uriTemplate") ==
+                      "test://objects/{id}/data" &&
+                  client.list_resource_templates(cursor)
+                          .at("resourceTemplates")
+                          .at(0)
+                          .at("name") == "Private",
+              "Resource templates use catalog pagination");
+        check(client.read_resource("test://objects/a%20b/data")
+                          .at("contents")
+                          .at(0)
+                          .at("text") == "a b" &&
+                  client.read_resource("test://private/a.b.json")
+                          .at("contents")
+                          .at(0)
+                          .at("text") == "a.b",
+              "Resource templates decode scalar values and preserve literal "
+              "suffixes");
+        auth.scopes.clear();
+        check(client.list_resource_templates().at("resourceTemplates").size() ==
+                  1,
+              "Resource templates are filtered by scope");
+        for (const auto *uri :
+             {"test://private/a.json", "test://objects/%ZZ/data",
+              "test://objects/a/b/data"}) {
+            bool rejected = false;
+            try {
+                (void)client.read_resource(uri);
+            } catch (const mcp::CallError &error) {
+                rejected =
+                    error.code() ==
+                    (version == mcp::ProtocolVersion::v2025_11_25 ? -32002
+                                                                  : -32602);
+            }
+            check(rejected,
+                  "Unauthorized or malformed URI cannot resolve a template");
+        }
+    }
+}
+
+void test_catalog_pagination() {
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Server server{"catalog", "1",
+                           mcp::ToolRegistration::while_serving};
+        server.set_catalog_page_size(1);
+        server.tool("a", mcp::args(), [] { return 1; });
+        server.add_tool(mcp::make_tool("b", mcp::args(), [] {
+                            return 2;
+                        }).require_scope("private"));
+        server.tool("c", mcp::args(), [] { return 3; });
+        server.prompt("a", "First", mcp::args(), [] {
+            return mcp::PromptResult{{mcp::user_message("First page")}};
+        });
+        server.prompt("b", "Second", mcp::args("word"), [](std::string word) {
+            return mcp::PromptResult{{mcp::user_message(std::move(word))}};
+        });
+        for (const auto *uri : {"test://a", "test://b"}) {
+            server.add_resource(
+                {.uri = uri, .name = uri}, [uri](const mcp::RequestContext &) {
+                    return std::vector<mcp::ResourceContents>{
+                        mcp::TextResourceContents{uri, uri, "text/plain"}};
+                });
+        }
+        mcp::AuthContext principal{.subject = "owner", .issuer = "fixture"};
+        mcp::Session session;
+        std::optional<mcp::Json> reply;
+        mcp::Client client(
+            {[&](const mcp::Json &message, auto) {
+                 reply = server.dispatch(session, message, {}, &principal);
+             },
+             [&] { return std::exchange(reply, std::nullopt); }});
+        (void)client.connect(version, "catalog-fixture", "1");
+        const auto first = client.list_tools();
+        check(first.tools.size() == 1 && first.tools.front().name == "a" &&
+                  first.next_cursor,
+              "tool catalog publishes a continuation");
+        const auto second = client.list_tools(first.next_cursor);
+        check(second.tools.size() == 1 && second.tools.front().name == "c" &&
+                  !second.next_cursor,
+              "tool catalog filters restricted entries before paging");
+
+        const auto expect_invalid_cursor = [&](auto operation) {
+            bool rejected = false;
+            try {
+                operation();
+            } catch (const mcp::CallError &error) {
+                rejected = error.code() == -32602;
+            }
+            check(rejected,
+                  "catalog rejects cursor outside its original scope");
+        };
+        expect_invalid_cursor(
+            [&] { (void)client.list_resources(first.next_cursor); });
+        principal.subject = "different";
+        expect_invalid_cursor(
+            [&] { (void)client.list_tools(first.next_cursor); });
+        principal.subject = "owner";
+        principal.scopes = {"private"};
+        expect_invalid_cursor(
+            [&] { (void)client.list_tools(first.next_cursor); });
+        principal.scopes.clear();
+
+        const auto resources = client.list_resources();
+        check(
+            client.list_resources(resources.at("nextCursor").get<std::string>())
+                    .at("resources")
+                    .at(0)
+                    .at("uri") == "test://b",
+            "resource catalog paginates");
+        const auto prompts = client.list_prompts();
+        check(client.list_prompts(prompts.at("nextCursor").get<std::string>())
+                      .at("prompts")
+                      .at(0)
+                      .at("name") == "b",
+              "prompt catalog paginates");
+        check(client.get_prompt("b", {{"word", "hello"}})
+                      .at("messages")
+                      .at(0)
+                      .at("content")
+                      .at("text") == "hello",
+              "client renders a parameterized prompt");
+
+        server.tool("d", mcp::args(), [] { return 4; });
+        expect_invalid_cursor(
+            [&] { (void)client.list_tools(first.next_cursor); });
+    }
+}
+
 void test_prompt_registration() {
     mcp::Server server{"prompt-registration", "1"};
     const auto reject_empty = [&](auto callback) {
@@ -2018,6 +2252,9 @@ int main() {
         test_client_response_ids();
         test_remote_rpc_error();
         test_initialize_result();
+        test_catalog_pagination();
+        test_resource_templates();
+        test_completion();
         test_prompt_registration();
         test_prompt_dispatch();
         test_tool_discovery_pagination();

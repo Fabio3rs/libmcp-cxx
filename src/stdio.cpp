@@ -146,7 +146,8 @@ class StdioRequests {
             } else if (call->operation.method != protocol::Method::call_tool &&
                        call->operation.method !=
                            protocol::Method::read_resource &&
-                       call->operation.method != protocol::Method::get_prompt) {
+                       call->operation.method != protocol::Method::get_prompt &&
+                       call->operation.method != protocol::Method::complete) {
                 return false;
             } else if (active_.size() >= limit_) {
                 error = "Concurrent request limit reached";

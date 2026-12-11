@@ -189,6 +189,13 @@ class MCP_CORE_API Client {
     [[nodiscard]] Json
     list_resources(const std::optional<std::string> &cursor = {});
     [[nodiscard]] Json read_resource(std::string_view uri);
+    [[nodiscard]] Json
+    list_resource_templates(const std::optional<std::string> &cursor = {});
+    [[nodiscard]] Json
+    list_prompts(const std::optional<std::string> &cursor = {});
+    [[nodiscard]] CompletionResult complete(const CompletionRequest &request);
+    [[nodiscard]] Json get_prompt(std::string_view name,
+                                  Json arguments = Json::object());
     [[nodiscard]] ToolListPage
     list_tools(std::optional<std::string> cursor = {});
     [[nodiscard]] Json call_with_tasks(std::string_view name,
@@ -329,6 +336,8 @@ class MCP_CORE_API Client {
     ToolsState tools_ = ToolsState::not_initialized;
     Json request_metadata_;
     bool resources_ = false;
+    bool prompts_ = false;
+    bool completions_ = false;
     bool tasks_ = false;
     bool failed_ = false;
 };

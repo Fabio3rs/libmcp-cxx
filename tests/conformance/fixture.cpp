@@ -55,6 +55,15 @@ void register_fixture(mcp::Server &server) {
             return std::vector<mcp::ResourceContents>{mcp::BlobResourceContents{
                 "test://static-binary", pixel.data, pixel.mime_type}};
         });
+    server.add_resource_template(
+        {.uri_template = "test://template/{id}/data",
+         .name = "Data",
+         .mime_type = "application/json"},
+        [](const mcp::RequestContext &, std::string_view uri,
+           const mcp::Json &arguments) {
+            return std::vector<mcp::ResourceContents>{mcp::TextResourceContents{
+                std::string(uri), arguments.dump(), "application/json"}};
+        });
     server.prompt("test_simple_prompt", "Text prompt", mcp::args(), [] {
         return mcp::PromptResult{{mcp::user_message("Fixture prompt")}};
     });
@@ -62,6 +71,19 @@ void register_fixture(mcp::Server &server) {
         "test_prompt_with_arguments", "Parameterized prompt",
         mcp::args("arg1", "arg2"), [](std::string first, std::string second) {
             return mcp::PromptResult{{mcp::user_message(first + " " + second)}};
+        });
+    server.add_completion(
+        mcp::PromptReference{"test_prompt_with_arguments"}, "arg1",
+        [](const mcp::RequestContext &, std::string_view prefix,
+           const mcp::CompletionArguments &) {
+            mcp::CompletionResult result;
+            for (std::string_view value :
+                 {"paris", "park", "party", "testing"}) {
+                if (value.starts_with(prefix)) {
+                    result.values.emplace_back(value);
+                }
+            }
+            return result;
         });
     server.prompt("test_prompt_with_embedded_resource", "Resource prompt",
                   mcp::args("resourceUri"), [](std::string uri) {
@@ -77,6 +99,7 @@ void register_fixture(mcp::Server &server) {
 
 int serve() {
     auto server = std::make_shared<mcp::Server>("libmcp-cxx-conformance", "1");
+    server->set_catalog_page_size(2);
     register_fixture(*server);
     httplib::Server http;
     const auto port = http.bind_to_any_port("127.0.0.1");
@@ -136,6 +159,8 @@ void run_client(std::string_view url) {
         (void)client.call_dynamic("test_headers");
         (void)client.list_resources();
         (void)client.read_resource("file:///path/to/file%20name.txt");
+        (void)client.list_prompts();
+        (void)client.get_prompt("test_prompt");
     } else if (scenario == "http-invalid-tool-headers") {
         const auto catalog = client.list_tools();
         if (catalog.tools.size() != 1 ||

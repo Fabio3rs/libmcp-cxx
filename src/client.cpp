@@ -212,6 +212,8 @@ Json Client::accept_initialize(Json result) {
                         std::move(result));
     }
     resources_ = negotiated->capabilities.resources;
+    prompts_ = negotiated->capabilities.prompts;
+    completions_ = negotiated->capabilities.completions;
     version_ = negotiated->version;
     send(protocol::write_notification("notifications/initialized"));
     tools_ = negotiated->capabilities.tools ? ToolsState::available
@@ -266,11 +268,15 @@ Json Client::accept_discovery(Json result) {
                      }) ||
         caps == result.end() || !caps->is_object() ||
         !protocol::optional_object_member(*caps, "tools") ||
-        !protocol::optional_object_member(*caps, "resources")) {
+        !protocol::optional_object_member(*caps, "resources") ||
+        !protocol::optional_object_member(*caps, "prompts") ||
+        !protocol::optional_object_member(*caps, "completions")) {
         throw CallError(CallError::Kind::invalid_result,
                         "Invalid server/discover result", {}, result);
     }
     resources_ = caps->contains("resources");
+    prompts_ = caps->contains("prompts");
+    completions_ = caps->contains("completions");
     tasks_ = protocol::supports_tasks(*caps);
     tools_ = caps->contains("tools") ? ToolsState::available
                                      : ToolsState::unavailable;
@@ -477,6 +483,28 @@ Json Client::list_resources(const std::optional<std::string> &cursor) {
     return result;
 }
 
+Json Client::list_resource_templates(const std::optional<std::string> &cursor) {
+    if (!resources_) {
+        throw CallError(CallError::Kind::protocol,
+                        "Resource capability unavailable");
+    }
+    auto result =
+        exchange("resources/templates/list", protocol::write_params({cursor}));
+    const auto templates = result.find("resourceTemplates");
+    if (templates == result.end() || !templates->is_array() ||
+        (result.contains("nextCursor") &&
+         !protocol::read_string(result, "nextCursor")) ||
+        !std::ranges::all_of(*templates, [](const Json &item) {
+            return protocol::read_string(item, "name") &&
+                   protocol::read_string(item, "uriTemplate");
+        })) {
+        throw CallError(CallError::Kind::invalid_result,
+                        "Invalid resources/templates/list result", {},
+                        std::move(result));
+    }
+    return result;
+}
+
 Json Client::read_resource(std::string_view uri) {
     if (!resources_) {
         throw CallError(CallError::Kind::protocol,
@@ -499,13 +527,94 @@ Json Client::read_resource(std::string_view uri) {
     return result;
 }
 
+CompletionResult Client::complete(const CompletionRequest &request) {
+    if (!completions_) {
+        throw CallError(CallError::Kind::protocol,
+                        "Completion capability unavailable");
+    }
+    auto params = protocol::write_params(request);
+    if (!protocol::read_completion_request(params)) {
+        throw std::invalid_argument("Invalid completion reference or argument");
+    }
+    auto response = exchange("completion/complete", std::move(params));
+    if (auto result = protocol::read_completion_result(response)) {
+        return std::move(*result);
+    }
+    throw CallError(CallError::Kind::invalid_result,
+                    "Invalid completion response", {}, std::move(response));
+}
+
+Json Client::list_prompts(const std::optional<std::string> &cursor) {
+    if (!prompts_) {
+        throw CallError(CallError::Kind::protocol,
+                        "Prompt capability unavailable");
+    }
+    auto result = exchange("prompts/list", protocol::write_params({cursor}));
+    const auto prompts = result.find("prompts");
+    if (prompts == result.end() || !prompts->is_array() ||
+        (result.contains("nextCursor") &&
+         !protocol::read_string(result, "nextCursor")) ||
+        !std::ranges::all_of(*prompts, [](const Json &prompt) {
+            return protocol::read_string(prompt, "name") != nullptr;
+        })) {
+        throw CallError(CallError::Kind::invalid_result,
+                        "Invalid prompts/list result", {}, std::move(result));
+    }
+    return result;
+}
+
+Json Client::get_prompt(std::string_view name, Json arguments) {
+    if (!prompts_) {
+        throw CallError(CallError::Kind::protocol,
+                        "Prompt capability unavailable");
+    }
+    if (name.empty() || !arguments.is_object() ||
+        !std::ranges::all_of(arguments, [](const Json &argument) {
+            return argument.is_string();
+        })) {
+        throw std::invalid_argument(
+            "Prompt requires a name and an object of string arguments");
+    }
+    auto result = exchange(
+        "prompts/get", {{"name", name}, {"arguments", std::move(arguments)}});
+    const auto messages = result.find("messages");
+    if (messages == result.end() || !messages->is_array() ||
+        (result.contains("description") &&
+         !protocol::read_string(result, "description")) ||
+        !std::ranges::all_of(*messages, [](const Json &message) {
+            const auto *role = protocol::read_string(message, "role");
+            if (!role || (*role != "user" && *role != "assistant")) {
+                return false;
+            }
+            const auto content = message.find("content");
+            if (content == message.end()) {
+                return false;
+            }
+            const auto *type = protocol::read_string(*content, "type");
+            return type &&
+                   (*type == "text"
+                        ? protocol::read_string(*content, "text") != nullptr
+                        : protocol::valid_non_text_content(*content, *type));
+        })) {
+        throw CallError(CallError::Kind::invalid_result,
+                        "Invalid prompts/get result", {}, std::move(result));
+    }
+    return result;
+}
+
 RemoteTool Client::find_tool(std::string_view name) {
     if (name.empty()) {
         throw std::invalid_argument("Binding requires a tool name");
     }
     std::optional<std::string> cursor;
     std::unordered_set<std::string> seen;
+    constexpr std::size_t max_pages = 1024;
+    std::size_t pages = 0;
     do {
+        if (++pages > max_pages) {
+            throw CallError(CallError::Kind::protocol,
+                            "Tool catalog page limit exceeded");
+        }
         auto page = list_tools(std::move(cursor));
         for (auto &tool : page.tools) {
             if (tool.name == name) {

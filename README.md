@@ -210,6 +210,52 @@ The host controls the listener and can register additional routes.
 Run `./build/local/mcp_http_server 8080 /integrations/mcp` to try a custom
 mount alongside the example's `/health` route.
 
+### Paginação e prompts no cliente
+
+O servidor pagina tools, resources e prompts em ambas as revisões.
+`Server::set_catalog_page_size(size)` configura o limite antes de servir
+requisições (100 por padrão). Passe o `nextCursor` da resposta como `cursor`
+na próxima chamada da mesma listagem. Os cursores expiram em cinco
+minutos, são vinculados à identidade e são invalidados se o catálogo
+mudar. Reinicie a listagem se um cursor for rejeitado.
+
+O cliente C++ oferece `Client::list_prompts(cursor)` e
+`Client::get_prompt(name, arguments)`, preservando os campos da resposta.
+Para `prompts/get`, os argumentos são um objeto JSON com valores string.
+
+### Resource Templates
+
+Registre com `Server::add_resource_template` e descubra com
+`Client::list_resource_templates(cursor)`. O registro aceita expressões
+escalares simples, como `test://objects/{id}/data`, separadas por
+delimitadores de URI. O callback recebe a URI concreta e os argumentos
+decodificados. As listagens respeitam a paginação e os scopes configurados.
+Recursos registrados com URI exata têm precedência.
+
+### Completion
+
+Associe um callback a um argumento de Prompt ou Resource Template com
+`Server::add_completion`. O callback recebe o prefixo, os argumentos
+anteriores e o `RequestContext`. A operação usa os mesmos scopes do
+objeto referenciado. O servidor devolve no máximo 100 sugestões.
+
+```cpp
+server.add_completion(mcp::PromptReference{"review"}, "language",
+    [](const mcp::RequestContext&, std::string_view prefix,
+       const mcp::CompletionArguments&) {
+        mcp::CompletionResult result;
+        if (std::string_view("python").starts_with(prefix)) {
+            result.values.emplace_back("python");
+        }
+        return result;
+    });
+
+// Após conectar o cliente
+auto result = client.complete({
+    mcp::PromptReference{"review"}, "language", "py", {}
+});
+```
+
 ### Chamadas HTTP simultâneas
 
 Crie `HttpClientTransport` com uma factory de conexões e invoque

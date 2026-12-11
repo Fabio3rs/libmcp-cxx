@@ -5,10 +5,13 @@
 #include <mcp/validation_error.hpp>
 
 #include "protocol_messages.hpp"
+#include "random_id.hpp"
+#include "resource_template.hpp"
 #include "schema_children.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -333,7 +336,10 @@ struct Server::Impl {
             return handler(context, arguments);
         }
     };
+    using Completers = std::map<std::string, CompletionHandler, std::less<>>;
+    bool has_completions = false;
     struct Prompt {
+        Completers completions;
         Json descriptor;
         std::map<std::string, bool, std::less<>> required_arguments;
         PromptHandler render;
@@ -362,6 +368,26 @@ struct Server::Impl {
             : descriptor(std::move(info)), read(std::move(reader)) {}
     };
     std::map<std::string, std::unique_ptr<Resource>, std::less<>> resources;
+    struct TemplateResource {
+        Completers completions;
+        Json descriptor;
+        detail::UriTemplate pattern;
+        ResourceTemplateReader read;
+        std::vector<std::string> required_scopes;
+        std::mutex mutex;
+
+        TemplateResource(Json info, std::string_view uri_template,
+                         ResourceTemplateReader reader,
+                         std::vector<std::string> scopes)
+            : descriptor(std::move(info)), pattern(uri_template),
+              read(std::move(reader)), required_scopes(std::move(scopes)) {}
+    };
+    std::map<std::string, std::unique_ptr<TemplateResource>, std::less<>>
+        resource_templates;
+
+    bool has_resources() const {
+        return !resources.empty() || !resource_templates.empty();
+    }
     std::string name, version;
     std::shared_ptr<TaskStore> tasks;
     const ToolRegistration registration;
@@ -376,6 +402,85 @@ struct Server::Impl {
         const auto it = tools.find(name);
         return it == tools.end() ? nullptr : it->second.get();
     }
+    struct CatalogCursor {
+        std::string last_key;
+        std::size_t generation;
+        Json partition;
+        std::chrono::steady_clock::time_point expires;
+    };
+    std::size_t page_size = 100;
+    mutable std::mutex cursor_mutex;
+    mutable std::map<std::string, CatalogCursor, std::less<>> cursors;
+
+    template <class Catalog, class Select>
+    std::optional<Json>
+    catalog_page(std::string_view field, const Catalog &catalog,
+                 const Json &params, ProtocolVersion wire_version,
+                 const AuthContext *auth, Select select) const {
+        const auto listing = protocol::read_list_tools(params);
+        if (!listing || !protocol::optional_object_member(params, "_meta")) {
+            return std::nullopt;
+        }
+        auto scopes = auth ? auth->scopes : std::vector<std::string>{};
+        std::ranges::sort(scopes);
+        scopes.erase(std::unique(scopes.begin(), scopes.end()), scopes.end());
+        const auto partition = Json::array(
+            {field, protocol_version_name(wire_version),
+             auth ? auth->issuer : "", auth ? auth->subject : "", scopes});
+        const auto now = std::chrono::steady_clock::now();
+        auto item = catalog.begin();
+        if (listing->cursor) {
+            std::scoped_lock lock(cursor_mutex);
+            const auto found = cursors.find(*listing->cursor);
+            if (found == cursors.end() || found->second.expires <= now ||
+                found->second.generation != catalog.size() ||
+                found->second.partition != partition) {
+                return std::nullopt;
+            }
+            item = catalog.upper_bound(found->second.last_key);
+        }
+        auto entries = Json::array();
+        std::string last_key;
+        bool has_more = false;
+        for (; item != catalog.end(); ++item) {
+            const auto &entry = *item->second;
+            if (!detail::permits_scopes(auth, entry.required_scopes)) {
+                continue;
+            }
+            if (entries.size() == page_size) {
+                has_more = true;
+                break;
+            }
+            entries.push_back(select(entry.descriptor));
+            last_key = item->first;
+        }
+        Json result{{std::string(field), std::move(entries)}};
+        if (has_more) {
+            std::scoped_lock lock(cursor_mutex);
+            std::erase_if(cursors, [now](const auto &entry) {
+                return entry.second.expires <= now;
+            });
+            constexpr std::size_t max_cursors = 1024;
+            if (cursors.size() == max_cursors) {
+                const auto oldest = std::ranges::min_element(
+                    cursors, {},
+                    [](const auto &entry) { return entry.second.expires; });
+                cursors.erase(oldest);
+            }
+            const auto token = detail::random_id();
+            if (!cursors
+                     .emplace(token,
+                              CatalogCursor{std::move(last_key), catalog.size(),
+                                            partition,
+                                            now + std::chrono::minutes(5)})
+                     .second) {
+                throw std::runtime_error("Catalog cursor collision");
+            }
+            result["nextCursor"] = token;
+        }
+        return result;
+    }
+
     // Published under registry_mutex after the last possible insertion.
     mutable std::atomic<bool> sealed = false;
     Impl(std::string n, std::string v, ToolRegistration policy)
@@ -397,6 +502,18 @@ Server::Server(std::string name, std::string version,
 Server::~Server() = default;
 Server::Server(Server &&) noexcept = default;
 Server &Server::operator=(Server &&) noexcept = default;
+
+void Server::set_catalog_page_size(std::size_t size) {
+    if (size == 0) {
+        throw std::invalid_argument("Catalog page size must be positive");
+    }
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error(
+            "Configure catalog pagination before serving requests");
+    }
+    impl_->page_size = size;
+}
 
 void Server::enable_tasks(std::shared_ptr<TaskStore> store) {
     if (!store) {
@@ -533,6 +650,80 @@ Server &Server::add_resource(ResourceLink descriptor, ResourceReader read,
              .second) {
         throw std::invalid_argument("Duplicate resource URI");
     }
+    return *this;
+}
+
+Server &
+Server::add_resource_template(ResourceTemplate descriptor,
+                              ResourceTemplateReader read,
+                              std::vector<std::string> required_scopes) {
+    if (descriptor.name.empty() || !read) {
+        throw std::invalid_argument(
+            "Resource template requires a name and reader");
+    }
+    Json info{{"name", descriptor.name},
+              {"uriTemplate", descriptor.uri_template}};
+    if (descriptor.title) {
+        info.emplace("title", *descriptor.title);
+    }
+    if (descriptor.description) {
+        info.emplace("description", *descriptor.description);
+    }
+    if (descriptor.mime_type) {
+        info.emplace("mimeType", *descriptor.mime_type);
+    }
+    auto entry = std::make_unique<Impl::TemplateResource>(
+        std::move(info), descriptor.uri_template, std::move(read),
+        std::move(required_scopes));
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error(
+            "Register resource templates before serving requests");
+    }
+    if (!impl_->resource_templates
+             .try_emplace(std::move(descriptor.uri_template), std::move(entry))
+             .second) {
+        throw std::invalid_argument("Duplicate resource template URI");
+    }
+    return *this;
+}
+
+Server &Server::add_completion(CompletionReference reference,
+                               std::string argument,
+                               CompletionHandler complete) {
+    if (!complete || argument.empty()) {
+        throw std::invalid_argument(
+            "Completion requires an argument and handler");
+    }
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Register completions before serving requests");
+    }
+    auto &handlers = std::visit(
+        [&](const auto &target) -> Impl::Completers & {
+            if constexpr (std::is_same_v<std::decay_t<decltype(target)>,
+                                         PromptReference>) {
+                const auto entry = impl_->prompts.find(target.name);
+                if (entry != impl_->prompts.end() &&
+                    entry->second->required_arguments.contains(argument)) {
+                    return entry->second->completions;
+                }
+            } else {
+                const auto entry = impl_->resource_templates.find(target.uri);
+                if (entry != impl_->resource_templates.end() &&
+                    entry->second->pattern.has_variable(argument)) {
+                    return entry->second->completions;
+                }
+            }
+            throw std::invalid_argument(
+                "Unknown completion target or argument");
+        },
+        reference);
+    if (!handlers.try_emplace(std::move(argument), std::move(complete))
+             .second) {
+        throw std::invalid_argument("Duplicate completion handler");
+    }
+    impl_->has_completions = true;
     return *this;
 }
 
@@ -769,6 +960,7 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                 method == protocol::Method::list_tools ||
                 method == protocol::Method::list_prompts ||
                 method == protocol::Method::list_resources ||
+                method == protocol::Method::list_resource_templates ||
                 method == protocol::Method::read_resource) {
                 result.emplace("ttlMs", 0);
                 result.emplace("cacheScope", "private");
@@ -792,7 +984,10 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         if (!impl_->prompts.empty()) {
             advertised.emplace("prompts", Json::object());
         }
-        if (!impl_->resources.empty()) {
+        if (impl_->has_completions) {
+            advertised.emplace("completions", Json::object());
+        }
+        if (impl_->has_resources()) {
             advertised.emplace("resources", Json::object());
         }
         return success({
@@ -821,8 +1016,9 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                     .capabilities =
                         {
                             .tools = protocol::ToolsCapability{false},
-                            .resources = !impl_->resources.empty(),
+                            .resources = impl_->has_resources(),
                             .prompts = !impl_->prompts.empty(),
+                            .completions = impl_->has_completions,
                         },
                     .server = {.name = impl_->name, .version = impl_->version},
                 }));
@@ -877,17 +1073,27 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         return fail(detail::protocol::error_code::invalid_params,
                     "Invalid task request or unknown taskId");
     }
+    const auto wire_version =
+        modern ? ProtocolVersion::v2026_07_28 : session.version;
     if (method == protocol::Method::list_tools) {
-        const auto listing = protocol::read_list_tools(params);
-        if (!listing || listing->cursor) {
-            return fail(detail::protocol::error_code::invalid_params,
-                        "This prototype does not issue pagination cursors");
+        std::shared_lock lock(impl_->registry_mutex, std::defer_lock);
+        if (!impl_->sealed.load(std::memory_order_acquire)) {
+            lock.lock();
         }
-        return success(list_tools(
-            modern ? ProtocolVersion::v2026_07_28 : session.version, auth));
+        auto page = impl_->catalog_page(
+            "tools", impl_->tools, params, wire_version, auth,
+            [wire_version](const auto &descriptor) {
+                return protocol::write_tool(descriptor, wire_version);
+            });
+        if (!page) {
+            return fail(protocol::error_code::invalid_params,
+                        "Invalid tool catalog cursor");
+        }
+        return success(std::move(*page));
     }
     Json app_meta;
-    if (modern && (method == protocol::Method::read_resource ||
+    if (modern && (method == protocol::Method::complete ||
+                   method == protocol::Method::read_resource ||
                    method == protocol::Method::get_prompt ||
                    method == protocol::Method::call_tool)) {
         app_meta = protocol::application_metadata(*meta);
@@ -905,19 +1111,61 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         .client_info = client_info,
         .auth = auth,
     };
-    if (method == protocol::Method::list_prompts && !impl_->prompts.empty()) {
-        if (params.contains("cursor") ||
-            !protocol::optional_object_member(params, "_meta")) {
+    if (method == protocol::Method::complete && impl_->has_completions) {
+        const auto request = protocol::read_completion_request(params);
+        if (!request) {
             return fail(protocol::error_code::invalid_params,
-                        "Invalid prompt listing parameters");
+                        "Invalid completion parameters");
         }
-        auto prompts = Json::array();
-        for (const auto &entry : impl_->prompts) {
-            if (detail::permits_scopes(auth, entry.second->required_scopes)) {
-                prompts.push_back(entry.second->descriptor);
+        const auto unknown_reference = [&] {
+            return fail(protocol::error_code::invalid_params,
+                        "Unknown completion reference");
+        };
+        const auto complete_entry = [&](auto &entry) {
+            if (!detail::permits_scopes(auth, entry.required_scopes)) {
+                return unknown_reference();
             }
+            const auto handler = entry.completions.find(request->argument);
+            if (handler == entry.completions.end()) {
+                return success(protocol::write_completion_result({}));
+            }
+            std::scoped_lock lock(entry.mutex);
+            return success(protocol::write_completion_result(
+                handler->second(context, request->value, request->context)));
+        };
+        try {
+            if (const auto *prompt =
+                    std::get_if<PromptReference>(&request->reference)) {
+                const auto entry = impl_->prompts.find(prompt->name);
+                return entry == impl_->prompts.end()
+                           ? unknown_reference()
+                           : complete_entry(*entry->second);
+            }
+            const auto &uri =
+                std::get<ResourceTemplateReference>(request->reference).uri;
+            if (const auto entry = impl_->resource_templates.find(uri);
+                entry != impl_->resource_templates.end()) {
+                return complete_entry(*entry->second);
+            }
+            if (const auto entry = impl_->resources.find(uri);
+                entry != impl_->resources.end() &&
+                detail::permits_scopes(auth, entry->second->required_scopes)) {
+                return success(protocol::write_completion_result({}));
+            }
+            return unknown_reference();
+        } catch (...) {
+            return fail(protocol::error_code::internal_error,
+                        "Completion failed");
         }
-        return success({{"prompts", std::move(prompts)}});
+    }
+    if (method == protocol::Method::list_prompts && !impl_->prompts.empty()) {
+        auto page = impl_->catalog_page("prompts", impl_->prompts, params,
+                                        wire_version, auth, std::identity{});
+        if (!page) {
+            return fail(protocol::error_code::invalid_params,
+                        "Invalid prompt catalog cursor");
+        }
+        return success(std::move(*page));
     }
     if (method == protocol::Method::get_prompt && !impl_->prompts.empty()) {
         const auto *name = protocol::read_string(params, "name");
@@ -976,45 +1224,80 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                         "Prompt rendering failed");
         }
     }
-    if (method == protocol::Method::list_resources &&
-        !impl_->resources.empty()) {
-        if (params.contains("cursor")) {
-            return fail(detail::protocol::error_code::invalid_params,
-                        "Unknown resource cursor");
+    if (method == protocol::Method::list_resources && impl_->has_resources()) {
+        auto page = impl_->catalog_page("resources", impl_->resources, params,
+                                        wire_version, auth, std::identity{});
+        if (!page) {
+            return fail(protocol::error_code::invalid_params,
+                        "Invalid resource catalog cursor");
         }
-        auto resources = Json::array();
-        for (const auto &entry : impl_->resources) {
-            if (detail::permits_scopes(auth, entry.second->required_scopes)) {
-                resources.push_back(entry.second->descriptor);
-            }
-        }
-        return success({{"resources", std::move(resources)}});
+        return success(std::move(*page));
     }
-    if (method == protocol::Method::read_resource &&
-        !impl_->resources.empty()) {
+    if (method == protocol::Method::list_resource_templates &&
+        impl_->has_resources()) {
+        auto page =
+            impl_->catalog_page("resourceTemplates", impl_->resource_templates,
+                                params, wire_version, auth, std::identity{});
+        if (!page) {
+            return fail(protocol::error_code::invalid_params,
+                        "Invalid resource template catalog cursor");
+        }
+        return success(std::move(*page));
+    }
+    if (method == protocol::Method::read_resource && impl_->has_resources()) {
         const auto *uri = protocol::read_string(params, "uri");
         if ((uri == nullptr) ||
             !protocol::optional_object_member(params, "_meta")) {
             return fail(detail::protocol::error_code::invalid_params,
                         "Invalid resource request");
         }
-        const auto entry = impl_->resources.find(*uri);
-        if (entry == impl_->resources.end() ||
-            !detail::permits_scopes(auth, entry->second->required_scopes)) {
-            auto missing =
+        const auto missing = [&] {
+            auto error =
                 fail(modern ? detail::protocol::error_code::invalid_params
                             : detail::protocol::error_code::resource_not_found,
                      "Resource not found");
-            missing.at("error").emplace("data", Json{{"uri", *uri}});
-            return missing;
-        }
-        try {
+            error.at("error").emplace("data", Json{{"uri", *uri}});
+            return error;
+        };
+        const auto render = [&](auto &entry, auto &&reader) {
             auto contents = Json::array();
-            std::scoped_lock lock(entry->second->mutex);
-            for (const auto &value : entry->second->read(context)) {
+            std::scoped_lock lock(entry.mutex);
+            for (const auto &value : reader()) {
                 contents.push_back(protocol::write_resource_contents(value));
             }
             return success({{"contents", std::move(contents)}});
+        };
+        try {
+            if (const auto found = impl_->resources.find(*uri);
+                found != impl_->resources.end()) {
+                auto &entry = *found->second;
+                if (!detail::permits_scopes(auth, entry.required_scopes)) {
+                    return missing();
+                }
+                return render(entry, [&] { return entry.read(context); });
+            }
+            Impl::TemplateResource *selected = nullptr;
+            Json arguments;
+            for (const auto &item : impl_->resource_templates) {
+                auto &entry = *item.second;
+                if (!detail::permits_scopes(auth, entry.required_scopes)) {
+                    continue;
+                }
+                if (auto match = entry.pattern.match(*uri)) {
+                    if (selected) {
+                        return fail(protocol::error_code::invalid_params,
+                                    "Resource URI matches multiple templates");
+                    }
+                    selected = &entry;
+                    arguments = std::move(*match);
+                }
+            }
+            if (!selected) {
+                return missing();
+            }
+            return render(*selected, [&] {
+                return selected->read(context, *uri, arguments);
+            });
         } catch (...) {
             return fail(detail::protocol::error_code::internal_error,
                         "Resource read failed");

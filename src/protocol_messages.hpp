@@ -114,7 +114,9 @@ enum class Method : unsigned char {
     call_tool,
     list_prompts,
     get_prompt,
+    complete,
     list_resources,
+    list_resource_templates,
     read_resource,
     get_task,
     update_task,
@@ -147,11 +149,17 @@ inline Method read_method(std::string_view name) {
     if (name == "prompts/list") {
         return Method::list_prompts;
     }
+    if (name == "completion/complete") {
+        return Method::complete;
+    }
     if (name == "prompts/get") {
         return Method::get_prompt;
     }
     if (name == "resources/list") {
         return Method::list_resources;
+    }
+    if (name == "resources/templates/list") {
+        return Method::list_resource_templates;
     }
     if (name == "resources/read") {
         return Method::read_resource;
@@ -302,6 +310,7 @@ struct ServerCapabilities {
     std::optional<ToolsCapability> tools;
     bool resources = false;
     bool prompts = false;
+    bool completions = false;
 };
 struct InitializeRequest {
     std::string_view requested_version;
@@ -464,6 +473,10 @@ read_initialize_result(const Json &wire) {
     if (resources != capabilities->end() && !resources->is_object()) {
         return std::nullopt;
     }
+    const auto completions = capabilities->find("completions");
+    if (completions != capabilities->end() && !completions->is_object()) {
+        return std::nullopt;
+    }
     const auto prompts = capabilities->find("prompts");
     if (prompts != capabilities->end() && !prompts->is_object()) {
         return std::nullopt;
@@ -472,6 +485,7 @@ read_initialize_result(const Json &wire) {
         .tools = std::nullopt,
         .resources = resources != capabilities->end(),
         .prompts = prompts != capabilities->end(),
+        .completions = completions != capabilities->end(),
     };
     if (const auto tools = capabilities->find("tools");
         tools != capabilities->end()) {
@@ -496,6 +510,9 @@ read_initialize_result(const Json &wire) {
 
 inline Json write_result(const InitializeResult &result) {
     auto capabilities = Json::object();
+    if (result.capabilities.completions) {
+        capabilities.emplace("completions", Json::object());
+    }
     if (result.capabilities.prompts) {
         capabilities.emplace("prompts", Json::object());
     }
@@ -666,6 +683,134 @@ inline Json write_result(const ListToolsResult &result,
         tools.push_back(write_tool(tool.get(), version));
     }
     return {{"tools", std::move(tools)}};
+}
+
+inline constexpr std::size_t max_completion_values = 100;
+
+inline Json write_params(const CompletionRequest &request) {
+    const auto ref = std::visit(
+        [](const auto &reference) -> Json {
+            if constexpr (std::is_same_v<std::decay_t<decltype(reference)>,
+                                         PromptReference>) {
+                return {{"type", "ref/prompt"}, {"name", reference.name}};
+            } else {
+                return {{"type", "ref/resource"}, {"uri", reference.uri}};
+            }
+        },
+        request.reference);
+    Json params{
+        {"ref", ref},
+        {"argument", {{"name", request.argument}, {"value", request.value}}}};
+    if (!request.context.empty()) {
+        params["context"] = {{"arguments", request.context}};
+    }
+    return params;
+}
+
+inline std::optional<CompletionRequest>
+read_completion_request(const Json &params) {
+    const auto ref = params.find("ref");
+    const auto argument = params.find("argument");
+    if (ref == params.end() || argument == params.end() ||
+        !optional_object_member(params, "context") ||
+        !optional_object_member(params, "_meta")) {
+        return std::nullopt;
+    }
+    const auto *type = read_string(*ref, "type");
+    const auto *name = read_string(*argument, "name");
+    const auto *value = read_string(*argument, "value");
+    if (!type || !name || name->empty() || !value) {
+        return std::nullopt;
+    }
+    CompletionReference reference;
+    if (*type == "ref/prompt") {
+        const auto *target = read_string(*ref, "name");
+        if (!target || target->empty()) {
+            return std::nullopt;
+        }
+        reference = PromptReference{*target};
+    } else if (*type == "ref/resource") {
+        const auto *target = read_string(*ref, "uri");
+        if (!target || target->empty()) {
+            return std::nullopt;
+        }
+        reference = ResourceTemplateReference{*target};
+    } else {
+        return std::nullopt;
+    }
+    CompletionRequest result{std::move(reference), *name, *value, {}};
+    if (const auto context = params.find("context"); context != params.end()) {
+        if (const auto arguments = context->find("arguments");
+            arguments != context->end()) {
+            if (!arguments->is_object()) {
+                return std::nullopt;
+            }
+            for (const auto &[key, item] : arguments->items()) {
+                if (!item.is_string()) {
+                    return std::nullopt;
+                }
+                result.context.emplace(key,
+                                       item.get_ref<const std::string &>());
+            }
+        }
+    }
+    return result;
+}
+
+inline Json write_completion_result(CompletionResult result) {
+    const auto count = result.values.size();
+    if (result.total && *result.total < count) {
+        throw std::invalid_argument(
+            "Completion total is smaller than the result");
+    }
+    if (count > max_completion_values) {
+        result.values.resize(max_completion_values);
+        result.total = result.total.value_or(count);
+        result.has_more = true;
+    }
+    Json response{{"values", std::move(result.values)}};
+    if (result.total) {
+        response["total"] = *result.total;
+    }
+    if (result.has_more) {
+        response["hasMore"] = *result.has_more;
+    }
+    return {{"completion", std::move(response)}};
+}
+
+inline std::optional<CompletionResult>
+read_completion_result(const Json &result) {
+    const auto completion = result.find("completion");
+    if (completion == result.end() || !completion->is_object()) {
+        return std::nullopt;
+    }
+    const auto values = completion->find("values");
+    if (values == completion->end() || !values->is_array() ||
+        values->size() > max_completion_values ||
+        !std::ranges::all_of(
+            *values, [](const Json &value) { return value.is_string(); })) {
+        return std::nullopt;
+    }
+    CompletionResult parsed{.values = values->get<std::vector<std::string>>()};
+    if (const auto total = completion->find("total");
+        total != completion->end()) {
+        if (!total->is_number_integer() ||
+            (!total->is_number_unsigned() && total->get<std::int64_t>() < 0) ||
+            total->get<std::uint64_t>() < values->size() ||
+            total->get<std::uint64_t>() >
+                std::numeric_limits<std::size_t>::max()) {
+            return std::nullopt;
+        }
+        parsed.total = total->get<std::size_t>();
+    }
+    if (const auto more = completion->find("hasMore");
+        more != completion->end()) {
+        if (!more->is_boolean()) {
+            return std::nullopt;
+        }
+        parsed.has_more = more->get<bool>();
+    }
+    return parsed;
 }
 
 inline void write_meta(Json &object, const std::optional<Json> &meta) {

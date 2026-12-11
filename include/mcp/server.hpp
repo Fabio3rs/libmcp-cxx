@@ -31,6 +31,14 @@ MCP_CORE_API Json rpc_error(Json id, int code, std::string message);
 MCP_CORE_API Json parse_message(
     std::string_view bytes, std::size_t max_depth = detail::default_json_depth);
 
+struct ResourceTemplate {
+    std::string uri_template;
+    std::string name;
+    std::optional<std::string> title{};
+    std::optional<std::string> description{};
+    std::optional<std::string> mime_type{};
+};
+
 enum class ToolRegistration : unsigned char { before_serving, while_serving };
 
 namespace detail {
@@ -67,6 +75,7 @@ class MCP_CORE_API Server {
     // Configure one task store for each server authorization domain before
     // dispatch.
     void enable_tasks(std::shared_ptr<TaskStore> store);
+    void set_catalog_page_size(std::size_t size);
     using TaskStarter = detail::move_only_function<void(
         TaskHandle, const RequestContext &, const Json &)>;
     Server &
@@ -108,6 +117,21 @@ class MCP_CORE_API Server {
             const RequestContext &)>;
     Server &add_resource(ResourceLink descriptor, ResourceReader read,
                          std::vector<std::string> required_scopes = {});
+
+    using ResourceTemplateReader =
+        detail::move_only_function<std::vector<ResourceContents>(
+            const RequestContext &, std::string_view uri,
+            const Json &arguments)>;
+    Server &
+    add_resource_template(ResourceTemplate descriptor,
+                          ResourceTemplateReader read,
+                          std::vector<std::string> required_scopes = {});
+
+    using CompletionHandler = detail::move_only_function<CompletionResult(
+        const RequestContext &, std::string_view prefix,
+        const CompletionArguments &)>;
+    Server &add_completion(CompletionReference reference, std::string argument,
+                           CompletionHandler complete);
 
     Server &add_tool(ToolDefinition tool);
     Server &add_tools(ToolGroup group);
