@@ -494,6 +494,30 @@ static_assert(mcp::Decodable<OwnedRecord, ObjectReader>);
 static_assert(!mcp::Decodable<ReadOnlyWithoutFactory, ObjectReader>);
 static_assert(mcp::Encodable<ReadOnlyWithoutFactory, ObjectWriter>);
 
+template<class Input, class Output>
+concept CanBindToolTypes = requires(mcp::Client& client) {
+    client.template bind<Input, Output>("example");
+};
+
+template<class Args, class Result>
+struct ClientContract {
+    using Input = Args;
+    using Output = Result;
+    using Error = void;
+    static constexpr auto name = "example";
+    static constexpr auto description = "Client-only contract test";
+};
+
+template<class Contract>
+concept CanCallToolContract = requires(mcp::Client& client, const typename Contract::Input& args) {
+    client.template call<Contract>(args);
+};
+
+static_assert(CanBindToolTypes<ReadOnlyWithoutFactory, int>);
+static_assert(!CanBindToolTypes<int, std::vector<ReadOnlyWithoutFactory>>);
+static_assert(CanCallToolContract<ClientContract<ReadOnlyWithoutFactory, int>>);
+static_assert(!CanCallToolContract<ClientContract<int, std::vector<ReadOnlyWithoutFactory>>>);
+
 template<>
 struct mcp::reflect<RecordIo> {
     inline static const auto fields = std::tuple{

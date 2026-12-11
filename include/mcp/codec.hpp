@@ -573,29 +573,35 @@ public:
 
 namespace detail {
 
-template<SchemaDirection Direction, class T, class... Seen>
+template<SchemaDirection Direction, bool Reading, class T, class... Seen>
 consteval bool supports_json_contract(type_list<Seen...>) {
     using Value = std::remove_cvref_t<T>;
     if constexpr (type_list_contains_v<type_list<Seen...>, Value>) {
         return true;
     } else if constexpr (!SchemaProvider<Value>) {
         return false;
-    } else if constexpr (Direction == SchemaDirection::Input &&
-                         !Decodable<Value, JsonValueReader>) {
+    } else if constexpr (Reading && !Decodable<Value, BasicJsonValueReader<Direction>>) {
         return false;
-    } else if constexpr (Direction == SchemaDirection::Output &&
-                         !Encodable<Value, JsonValueWriter>) {
+    } else if constexpr (!Reading && !Encodable<Value, BasicJsonValueWriter<Direction>>) {
         return false;
     } else if constexpr (requires { typename codec<Value>::template contract_members<Direction>; }) {
         // Check each branch independently. A recursive edge can revisit a
         // checked node while its sibling fields still require validation.
         return []<class... Members>(type_list<Members...>) {
-            return (supports_json_contract<Direction, Members>(type_list<Seen..., Value>{}) && ...);
+            return (supports_json_contract<Direction, Reading, Members>(type_list<Seen..., Value>{}) && ...);
         }(typename codec<Value>::template contract_members<Direction>{});
     } else {
         return true;
     }
 }
+
+template<SchemaDirection Direction, class T>
+concept JsonReadableContract = std::is_void_v<T> ||
+    supports_json_contract<Direction, true, T>(type_list<>{});
+
+template<SchemaDirection Direction, class T>
+concept JsonWritableContract = std::is_void_v<T> ||
+    supports_json_contract<Direction, false, T>(type_list<>{});
 
 } // namespace detail
 

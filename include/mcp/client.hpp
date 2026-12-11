@@ -71,6 +71,15 @@ struct ToolCompatibility {
     SchemaCompatibility output;
 };
 
+namespace detail {
+
+template<class Input, class Output>
+concept ClientToolTypes = JsonWritableContract<SchemaDirection::Input, Input>
+    && !std::same_as<std::remove_cvref_t<Output>, ToolResult>
+    && JsonReadableContract<SchemaDirection::Output, Output>;
+
+} // namespace detail
+
 class Client;
 
 template<class Input, class Output>
@@ -108,20 +117,20 @@ public:
 
     template<ToolContract Contract>
         requires (!std::is_void_v<typename Contract::Input> &&
-                  !std::same_as<typename Contract::Output, ToolResult>)
+                  detail::ClientToolTypes<typename Contract::Input, typename Contract::Output>)
     [[nodiscard]] TypedCallResult<typename Contract::Output> call(const typename Contract::Input& arguments) {
         return call_as<typename Contract::Output>(std::string_view(Contract::name), mcp::encode_input(arguments));
     }
 
     template<ToolContract Contract>
         requires (std::is_void_v<typename Contract::Input> &&
-                  !std::same_as<typename Contract::Output, ToolResult>)
+                  detail::ClientToolTypes<typename Contract::Input, typename Contract::Output>)
     [[nodiscard]] TypedCallResult<typename Contract::Output> call() {
         return call_as<typename Contract::Output>(std::string_view(Contract::name), Json::object());
     }
 
     template<class Input, class Output>
-        requires (!std::same_as<Output, ToolResult>)
+        requires detail::ClientToolTypes<Input, Output>
     [[nodiscard]] BoundTool<Input, Output> bind(std::string_view name) & MCP_LIFETIME_BOUND {
         const auto input = [] {
             if constexpr (std::is_void_v<Input>) return mcp::arguments().schema();

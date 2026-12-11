@@ -509,6 +509,8 @@ declarado exige um retorno `std::expected<Output, Error>`. O Concept
 Use `server.add_tool<Contrato>(callback)` quando a implementação estiver
 separada. O cliente pode usar `client.call<Contrato>()` ou fornecer os
 argumentos do contrato sem importar o callback.
+As chamadas e bindings tipados exigem um encoder de entrada e um decoder
+de saída para o cliente, inclusive nos membros dos codecs compostos.
 `mcp::ToolInput` exige um schema de entrada e um decoder compatível com
 o servidor, e `mcp::ToolOutput` exige um schema de saída e um encoder.
 Esses Concepts verificam os campos participantes e os elementos dos codecs
