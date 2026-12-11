@@ -25,14 +25,18 @@ def executable(build, name):
     raise FileNotFoundError(name)
 
 
-def consumer_toolchain(cache):
-    generator_options = (("CMAKE_GENERATOR_PLATFORM", "-A"), ("CMAKE_GENERATOR_TOOLSET", "-T"))
+def read_cache(cache):
     entries = {}
     for line in cache.read_text(encoding="utf-8").splitlines():
         key, separator, value = line.partition("=")
         name = key.partition(":")[0]
         if separator:
             entries[name] = value
+    return entries
+
+
+def consumer_toolchain(entries):
+    generator_options = (("CMAKE_GENERATOR_PLATFORM", "-A"), ("CMAKE_GENERATOR_TOOLSET", "-T"))
     configure = ["-G", entries["CMAKE_GENERATOR"]]
     for name, option in generator_options:
         if entries.get(name):
@@ -59,13 +63,15 @@ def consumer_toolchain(cache):
     return configure, command
 
 
-def verify_consumer(root, build, relocated, suffix, *, toolchain, http, shared, jobs, package_config=None):
+def verify_consumer(root, build, relocated, suffix, *, toolchain, http, shared, modules, jobs,
+                    package_config=None):
     compiler_options, compiler = toolchain
     consumer_build = build / ("consumer-" + suffix)
     configure = ["cmake", "-S", root / "examples/consumer", "-B", consumer_build,
                  *compiler_options,
                  "-DCMAKE_BUILD_TYPE=Release",
-                 f"-DCONSUMER_WITH_HTTP={'ON' if http else 'OFF'}"]
+                 f"-DCONSUMER_WITH_HTTP={'ON' if http else 'OFF'}",
+                 f"-DCONSUMER_WITH_MODULE={'ON' if modules else 'OFF'}"]
     if package_config is None:
         configure.append(f"-DCMAKE_PREFIX_PATH={relocated}")
     else:
@@ -79,6 +85,8 @@ def verify_consumer(root, build, relocated, suffix, *, toolchain, http, shared, 
             bin_dir = next(relocated.rglob("*mcp_core.dll")).parent
         environment["PATH"] = str(bin_dir) + os.pathsep + environment.get("PATH", "")
     run([executable(consumer_build, "mcp_consumer")], env=environment)
+    if modules:
+        run([executable(consumer_build, "mcp_module_consumer")], env=environment)
     if os.name != "nt" and shutil.which("pkg-config"):
         pc_dir = next(relocated.rglob("mcp-stdio.pc")).parent
         environment["PKG_CONFIG_PATH"] = str(pc_dir) + os.pathsep + environment.get("PKG_CONFIG_PATH", "")
@@ -100,7 +108,7 @@ def verify_consumer(root, build, relocated, suffix, *, toolchain, http, shared, 
         run([binary], env=environment)
 
 
-def verify_subproject(root, build, relocated, suffix, *, toolchain, http, shared, jobs):
+def verify_subproject(root, build, relocated, suffix, *, toolchain, http, shared, modules, jobs):
     consumer = build / ("subproject-" + suffix)
     headers = next(relocated.rglob("mcp_cpp/vendor"), None)
     configure = ["cmake", "-S", root / "examples/consumer", "-B", consumer,
@@ -108,7 +116,8 @@ def verify_subproject(root, build, relocated, suffix, *, toolchain, http, shared
                  "-DCMAKE_BUILD_TYPE=Release", f"-DCONSUMER_MCP_SOURCE={root}",
                  "-DMCP_FETCH_DEPENDENCIES=OFF",
                  f"-DMCP_BUILD_SHARED={'ON' if shared else 'OFF'}",
-                 f"-DCONSUMER_WITH_HTTP={'ON' if http else 'OFF'}"]
+                 f"-DCONSUMER_WITH_HTTP={'ON' if http else 'OFF'}",
+                 f"-DCONSUMER_WITH_MODULE={'ON' if modules else 'OFF'}"]
     if headers is not None:
         configure.append(f"-DCONSUMER_DEPENDENCY_HEADERS={headers}")
     run(configure)
@@ -118,9 +127,11 @@ def verify_subproject(root, build, relocated, suffix, *, toolchain, http, shared
         core_dll = next(consumer.rglob("*mcp_core.dll"))
         environment["PATH"] = str(core_dll.parent) + os.pathsep + environment.get("PATH", "")
     run([executable(consumer, "mcp_consumer")], env=environment)
+    if modules:
+        run([executable(consumer, "mcp_module_consumer")], env=environment)
 
 
-def verify_archives(root, build, output, *, toolchain, http, shared, jobs):
+def verify_archives(root, build, output, *, toolchain, http, shared, modules, jobs):
     session = uuid.uuid4().hex[:8]
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="binary-", dir=output) as workspace:
@@ -136,7 +147,7 @@ def verify_archives(root, build, output, *, toolchain, http, shared, jobs):
             run(["cmake", "-E", "tar", "xf", archive], cwd=unpacked)
             package_config, = unpacked.rglob("mcp_cppConfig.cmake")
             verify_consumer(root, build, unpacked, tag, http=http, shared=shared,
-                            jobs=jobs, toolchain=toolchain, package_config=package_config)
+                            modules=modules, jobs=jobs, toolchain=toolchain, package_config=package_config)
             archives.append(archive)
         for archive in archives:
             archive.replace(output / archive.name)
@@ -168,7 +179,12 @@ def main():
     if shutil.which("ninja") and not (build / "CMakeCache.txt").exists():
         configure += ["-G", "Ninja"]
     run(configure)
-    toolchain = consumer_toolchain(build / "CMakeCache.txt")
+    cache = read_cache(build / "CMakeCache.txt")
+    toolchain = consumer_toolchain(cache)
+    module_option = cache.get("MCP_ENABLE_MODULES", "").upper()
+    modules = module_option not in {
+        "", "OFF", "FALSE", "NO", "N", "0", "IGNORE", "NOTFOUND"
+    } and not module_option.endswith("-NOTFOUND")
     run(["cmake", "--build", build, "--config", "Release", "--parallel", args.jobs])
     run(["ctest", "--test-dir", build, "-C", "Release", "--output-on-failure"])
     if importlib.util.find_spec("jsonschema"):
@@ -183,13 +199,13 @@ def main():
     run(["cmake", "--install", build, "--config", "Release", "--prefix", original])
     original.rename(relocated)
     verify_consumer(root, build, relocated, suffix, http=args.http, shared=args.shared,
-                    jobs=args.jobs, toolchain=toolchain)
+                    modules=modules, jobs=args.jobs, toolchain=toolchain)
     if args.subproject:
         verify_subproject(root, build, relocated, suffix, http=args.http, shared=args.shared,
-                          jobs=args.jobs, toolchain=toolchain)
+                          modules=modules, jobs=args.jobs, toolchain=toolchain)
     if args.archives_dir:
         verify_archives(root, build, args.archives_dir.resolve(),
-                        http=args.http, shared=args.shared, jobs=args.jobs, toolchain=toolchain)
+                        http=args.http, shared=args.shared, modules=modules, jobs=args.jobs, toolchain=toolchain)
     print("PASS: build, protocol, installed package and relocation checks")
 
 

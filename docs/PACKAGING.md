@@ -215,6 +215,10 @@ extraídos e os builds de consumidores ficam em `--build-dir`.
 O verificador reutiliza as opções de ABI e de runtime do cache CMake ao
 compilar os consumidores, inclusive o consumidor direto por pkg-config.
 Com `--http`, esse consumidor também usa `mcp-http`.
+Se o cache em `--build-dir` tiver `MCP_ENABLE_MODULES` habilitado, o
+verificador também compila e executa o consumidor de `import mcp;`
+na instalação relocada, nos pacotes extraídos e, com `--subproject`,
+na montagem em um projeto pai.
 
 O CPack também recebe configuração de pacote de fontes. Builds, prefixos de
 staging, arquivos compactados, presets locais gerados e caches Python são
