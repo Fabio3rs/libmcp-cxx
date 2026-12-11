@@ -508,6 +508,10 @@ incluem limites inteiros, valores nulos e chaves Unicode e com aspas.
 O target de codecs e schemas completou mais 50.000 execuções com Clang 18,
 ASan/UBSan, semente 20261210 e limite de 4.096 bytes, sem artefatos de falha.
 
+Na revisão `f6b1d0f`, passaram os três testes CTest e mais 50.000
+execuções por target com Clang 18, ASan/UBSan, semente 20261210 e limite
+de 4.096 bytes por entrada.
+
 ### Arquivos CPack extraídos
 
 O Native Lab gerou TGZ e ZIP binários para GCC 13 Release estático com stdio
@@ -568,6 +572,13 @@ compartilhadas e o consumidor externo. Sob Wine, o consumidor instalado,
 inicialização, isolamento e encerramento de sessões. Esse teste encontrou
 e cobriu a propagação de Winsock para consumidores e a geração de IDs
 pelo sistema no Windows.
+
+Com cpp-httplib 0.65.0, o cross-build compartilhado com GCC 13 MinGW
+POSIX passou. Sob Wine, passaram 254 verificações de protocolo, a
+expiração de sessão HTTP, SSE finito e os consumidores dos binários
+TGZ e ZIP extraídos. O consumidor instalado passou com o valor padrão
+de `_WIN32_WINNT` e com `0x0A01` explícito. Um teste de compilação usando
+os flags de pkg-config confirmou os dois valores.
 
 No GitHub Actions, o Windows 2025 passou com WinLibs GCC 16.2.0 x64
 e UCRT. Os cinco testes CTest passaram, e os três consumidores executaram

@@ -393,5 +393,11 @@ O verificador lê o gerador e o compilador do build do SDK para configurar
 os consumidores, inclusive os que usam um pacote extraído.
 Os pacotes MinGW usam a runtime do toolchain; a validação no Windows
 mantém as DLLs do WinLibs no caminho do carregador.
+O componente HTTP usa o mínimo Windows 10 exigido pelo cpp-httplib 0.65.0.
+O header público `mcp/http.hpp` aplica `_WIN32_WINNT=0x0A00` quando a
+macro ainda está indefinida, inclusive em instalações CMake, Conan e
+pkg-config. Se a aplicação inclui headers do Windows ou `httplib.h`
+antes de `mcp/http.hpp`, configure `_WIN32_WINNT` para `0x0A00` ou
+superior no build da aplicação.
 [LLVMUP no GitHub Actions](https://github.com/Fabio3rs/llvmup#github-actions) ·
 [Workflow Windows do etl2md-mcp](https://github.com/Fabio3rs/etl2md-mcp/blob/master/.github/workflows/windows-build.yml)

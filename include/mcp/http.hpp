@@ -1,5 +1,11 @@
 #pragma once
 
+// cpp-httplib 0.65 requires Windows 10 APIs. Select that baseline before
+// including Windows headers, while preserving an explicit consumer target.
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0A00
+#endif
+
 #include <mcp/api.hpp>
 #include <mcp/server.hpp>
 #include <mcp/client.hpp>
