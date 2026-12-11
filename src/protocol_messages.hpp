@@ -27,6 +27,25 @@ inline Json write_id(const RequestId& id) {
     return std::visit([](auto value) { return Json(value); }, id);
 }
 
+inline bool matches_numeric_id(const RequestId& id, std::uint64_t expected) {
+    return std::visit([expected](auto value) {
+        if constexpr (std::is_integral_v<decltype(value)>) return std::cmp_equal(value, expected);
+        else return false;
+    }, id);
+}
+
+inline Json write_request(const RequestId& id, std::string_view method, Json params) {
+    return {{"jsonrpc", "2.0"}, {"id", write_id(id)}, {"method", method}, {"params", std::move(params)}};
+}
+
+inline Json write_notification(std::string_view method) {
+    return {{"jsonrpc", "2.0"}, {"method", method}};
+}
+
+inline Json write_success(const RequestId& id, Json result) {
+    return {{"jsonrpc", "2.0"}, {"id", write_id(id)}, {"result", std::move(result)}};
+}
+
 enum class Method { ping, initialize, initialized, list_tools, call_tool, unknown };
 
 inline Method read_method(std::string_view name) {
@@ -119,6 +138,10 @@ inline std::optional<Implementation> read_implementation(const Json& object) {
     return Implementation{*name, *version};
 }
 
+inline Json write_implementation(const Implementation& implementation) {
+    return {{"name", implementation.name}, {"version", implementation.version}};
+}
+
 inline std::optional<InitializeRequest> read_initialize(const Json& params) {
     const auto* version = read_string(params, "protocolVersion");
     const auto capabilities = params.find("capabilities");
@@ -128,6 +151,12 @@ inline std::optional<InitializeRequest> read_initialize(const Json& params) {
     const auto implementation = read_implementation(*client);
     if (!implementation) return std::nullopt;
     return InitializeRequest{*version, {*capabilities}, *implementation};
+}
+
+inline Json write_params(const InitializeRequest& request) {
+    return {{"protocolVersion", request.requested_version},
+            {"capabilities", request.capabilities.advertised},
+            {"clientInfo", write_implementation(request.client)}};
 }
 
 struct InitializeResult {
@@ -165,7 +194,7 @@ inline Json write_result(const InitializeResult& result) {
     }
     return {{"protocolVersion", protocol_version_name(result.version)},
             {"capabilities", std::move(capabilities)},
-            {"serverInfo", {{"name", result.server.name}, {"version", result.server.version}}}};
+            {"serverInfo", write_implementation(result.server)}};
 }
 
 struct ToolDescriptor {

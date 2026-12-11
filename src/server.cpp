@@ -27,9 +27,6 @@ namespace mcp {
 namespace {
 namespace protocol = detail::protocol;
 
-Json success(const RequestId& id, Json value) {
-    return {{"jsonrpc", "2.0"}, {"id", protocol::write_id(id)}, {"result", std::move(value)}};
-}
 bool named_object_schema(const Json& schema) {
     return schema.is_object() && schema.contains("type") && schema["type"] == "object";
 }
@@ -329,14 +326,14 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request, std:
         return rpc_error(protocol::write_id(id), code, std::move(message));
     };
     if (!params.is_object()) return fail(-32602, "params must be an object");
-    if (method == protocol::Method::ping) return success(id, Json::object());
+    if (method == protocol::Method::ping) return protocol::write_success(id, Json::object());
     if (method == protocol::Method::initialize) {
         if (session.phase != Session::Phase::fresh) return fail(-32600, "Session already initialized");
         const auto initialize = protocol::read_initialize(params);
         if (!initialize)
             return fail(-32602, "initialize requires protocolVersion, capabilities and clientInfo");
         const auto version = parse_protocol_version(initialize->requested_version).value_or(default_protocol_version);
-        auto reply = success(id, protocol::write_result(protocol::InitializeResult{
+        auto reply = protocol::write_success(id, protocol::write_result(protocol::InitializeResult{
             version, {protocol::ToolsCapability{false}}, {impl_->name, impl_->version}}));
         session.version = version;
         session.phase = Session::Phase::initialized;
@@ -348,7 +345,7 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request, std:
         const auto listing = protocol::read_list_tools(params);
         if (!listing || listing->cursor)
             return fail(-32602, "This prototype does not issue pagination cursors");
-        return success(id, list_tools());
+        return protocol::write_success(id, list_tools());
     }
     if (method == protocol::Method::call_tool) {
         const auto invocation = protocol::read_call_tool(params);
@@ -364,15 +361,15 @@ std::optional<Json> Server::dispatch(Session& session, const Json& request, std:
             if (entry.descriptor.output_schema && !result.is_error() &&
                 !result.has_structured_content())
                 throw std::runtime_error("Missing structured result");
-            return success(id, std::move(result).to_wire());
+            return protocol::write_success(id, std::move(result).to_wire());
         } catch (const ValidationError& e) {
-            return success(id, ToolResult::error(e.what()).to_wire());
+            return protocol::write_success(id, ToolResult::error(e.what()).to_wire());
         } catch (const ToolError& e) {
-            return success(id, ToolResult::error(e.what()).to_wire());
+            return protocol::write_success(id, ToolResult::error(e.what()).to_wire());
         } catch (const std::exception&) {
-            return success(id, ToolResult::error("Tool execution failed").to_wire());
+            return protocol::write_success(id, ToolResult::error("Tool execution failed").to_wire());
         } catch (...) {
-            return success(id, ToolResult::error("Tool execution failed").to_wire());
+            return protocol::write_success(id, ToolResult::error("Tool execution failed").to_wire());
         }
     }
     return fail(-32601, "Method not found: " + std::string(method_name));

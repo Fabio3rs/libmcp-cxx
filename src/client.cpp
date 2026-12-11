@@ -57,21 +57,20 @@ Json Client::exchange(std::string_view method, Json params) {
     if (next_id_ == std::numeric_limits<std::uint64_t>::max())
         throw std::overflow_error("MCP request ID space exhausted");
     const auto id = next_id_++;
-    send({{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", std::move(params)}});
+    send(protocol::write_request(id, method, std::move(params)));
     for (;;) {
         const auto message = receive();
         const auto envelope = protocol::read_envelope(message);
         if (std::holds_alternative<protocol::Notification>(envelope)) continue;
         if (const auto* request = std::get_if<protocol::Request>(&envelope)) {
-            auto request_id = protocol::write_id(request->id);
             if (request->operation.method == protocol::Method::ping && request->operation.params.is_object())
-                send({{"jsonrpc", "2.0"}, {"id", std::move(request_id)}, {"result", Json::object()}});
+                send(protocol::write_success(request->id, Json::object()));
             else
-                send(rpc_error(std::move(request_id), -32601, "Unsupported server request"));
+                send(rpc_error(protocol::write_id(request->id), -32601, "Unsupported server request"));
             continue;
         }
         const auto* response = std::get_if<protocol::Response>(&envelope);
-        if (!response || protocol::write_id(response->id) != Json(id) ||
+        if (!response || !protocol::matches_numeric_id(response->id, id) ||
             std::holds_alternative<protocol::InvalidResponse>(response->payload)) {
             failed_ = true;
             throw CallError(CallError::Kind::protocol, "Invalid or mismatched MCP response", {}, message);
@@ -85,17 +84,15 @@ Json Client::exchange(std::string_view method, Json params) {
 
 Json Client::initialize(std::string name, std::string version) {
     if (version_) throw std::logic_error("MCP client already initialized");
-    auto result = exchange("initialize", {
-        {"protocolVersion", protocol_version}, {"capabilities", Json::object()},
-        {"clientInfo", {{"name", std::move(name)}, {"version", std::move(version)}}},
-    });
+    auto result = exchange("initialize", protocol::write_params(protocol::InitializeRequest{
+        protocol_version, {protocol::empty_object()}, {name, version}}));
     const auto negotiated = protocol::read_initialize_result(result);
     if (!negotiated) {
         failed_ = true;
         throw CallError(CallError::Kind::protocol, "Invalid or unsupported initialize result", {}, std::move(result));
     }
     version_ = negotiated->version;
-    send({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+    send(protocol::write_notification("notifications/initialized"));
     ready_ = true;
     return result;
 }

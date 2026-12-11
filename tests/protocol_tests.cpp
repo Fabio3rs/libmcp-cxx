@@ -195,6 +195,32 @@ void test_remote_rpc_error() {
     exercise({{"code", -32602}, {"message", nullptr}}, false);
 }
 
+void test_client_response_ids() {
+    const auto exercise = [](mcp::Json response_id, bool valid) {
+        std::optional<mcp::Json> pending;
+        mcp::Client client({
+            [&](const mcp::Json& message, std::optional<mcp::ProtocolVersion>) {
+                check(message.at("id") == 1, "client emits a numeric ID");
+                pending = mcp::Json{{"jsonrpc", "2.0"}, {"id", response_id}, {"result", mcp::Json::object()}};
+            },
+            [&] { return std::exchange(pending, std::nullopt); },
+        });
+        try {
+            client.ping();
+            check(valid, "client accepted a mismatched response ID");
+        } catch (const mcp::CallError& error) {
+            check(!valid && error.kind() == mcp::CallError::Kind::protocol,
+                  "client rejected a valid numeric ID");
+        }
+    };
+    exercise(std::int64_t{1}, true);
+    exercise(std::uint64_t{1}, true);
+    exercise("1", false);
+    exercise(1.0, false);
+    exercise(-1, false);
+    exercise(std::numeric_limits<std::uint64_t>::max(), false);
+}
+
 void test_initialize_result() {
     const auto exercise = [](mcp::Json capabilities, bool accepted) {
         const mcp::Json result = {{"protocolVersion", mcp::protocol_version},
@@ -744,6 +770,7 @@ int main() {
     try {
         test_request_context();
         test_client_errors();
+        test_client_response_ids();
         test_remote_rpc_error();
         test_initialize_result();
         test_tool_discovery_pagination();
