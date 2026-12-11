@@ -42,7 +42,21 @@ def consumer_toolchain(cache):
     compiler_arg = entries.get("CMAKE_CXX_COMPILER_ARG1", "")
     if compiler_arg:
         configure.append(f"-DCMAKE_CXX_COMPILER_ARG1={compiler_arg}")
-    return configure, [compiler, *shlex.split(compiler_arg, posix=os.name != "nt")]
+    flags_keys = ("CMAKE_CXX_FLAGS", "CMAKE_CXX_FLAGS_RELEASE",
+                  "CMAKE_EXE_LINKER_FLAGS", "CMAKE_EXE_LINKER_FLAGS_RELEASE")
+    runtime_path = entries.get("CMAKE_BUILD_RPATH", "")
+    for key in (*flags_keys, "CMAKE_BUILD_RPATH"):
+        if key in entries:
+            configure.append(f"-D{key}={entries[key]}")
+
+    command = [compiler, *shlex.split(compiler_arg, posix=os.name != "nt")]
+    # The direct pkg-config consumer also needs the SDK's compiler ABI and
+    # runtime settings. CMake applies these itself for the other consumers.
+    if os.name != "nt":
+        for key in flags_keys:
+            command.extend(shlex.split(entries.get(key, "")))
+        command.extend(f"-Wl,-rpath,{path}" for path in runtime_path.split(";") if path)
+    return configure, command
 
 
 def verify_consumer(root, build, relocated, suffix, *, toolchain, http, shared, jobs, package_config=None):
@@ -68,15 +82,20 @@ def verify_consumer(root, build, relocated, suffix, *, toolchain, http, shared, 
     if os.name != "nt" and shutil.which("pkg-config"):
         pc_dir = next(relocated.rglob("mcp-stdio.pc")).parent
         environment["PKG_CONFIG_PATH"] = str(pc_dir) + os.pathsep + environment.get("PKG_CONFIG_PATH", "")
+        packages = ["mcp-stdio"]
+        consumer_flags = []
+        if http:
+            packages.append("mcp-http")
+            consumer_flags.append("-DMCP_CONSUMER_HTTP")
         flags = shlex.split(subprocess.check_output(
-            ["pkg-config", "--cflags", "--libs", "--static", "mcp-stdio"], env=environment, text=True))
+            ["pkg-config", "--cflags", "--libs", "--static", *packages], env=environment, text=True))
         binary = build / ("pkgconfig-consumer-" + suffix)
         link_flags = []
         if shared:
             libdir = subprocess.check_output(["pkg-config", "--variable=libdir", "mcp-core"],
                                              env=environment, text=True).strip()
             link_flags.append("-Wl,-rpath," + libdir)
-        run([*compiler, "-std=c++23", root / "examples/consumer/main.cpp",
+        run([*compiler, "-std=c++23", *consumer_flags, root / "examples/consumer/main.cpp",
              "-o", binary, *flags, *link_flags], env=environment)
         run([binary], env=environment)
 

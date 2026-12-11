@@ -212,6 +212,9 @@ extrair cada pacote e compilar e executar consumidores externos por CMake e
 pkg-config onde disponível. O CI usa esse caminho antes de coletar os
 artefatos binários. Os pacotes validados ficam em `DIR`; os diretórios
 extraídos e os builds de consumidores ficam em `--build-dir`.
+O verificador reutiliza as opções de ABI e de runtime do cache CMake ao
+compilar os consumidores, inclusive o consumidor direto por pkg-config.
+Com `--http`, esse consumidor também usa `mcp-http`.
 
 O CPack também recebe configuração de pacote de fontes. Builds, prefixos de
 staging, arquivos compactados, presets locais gerados e caches Python são

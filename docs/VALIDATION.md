@@ -368,6 +368,15 @@ foi validado em stdout com os diagnósticos capturados em stderr.
 O snippet de configuração Bash foi testado com duas cargas sucessivas,
 mantendo entradas pré-existentes sem duplicá-las.
 
+A configuração compartilhada com HTTP também passou com Clang 23.1.2 e
+libc++ no Native Lab. O verificador recebeu o build configurado com
+`CMAKE_CXX_FLAGS=-stdlib=libc++` e `CMAKE_BUILD_RPATH` no cache CMake.
+Sem flags de compilação ou de linking no ambiente e com downloads
+desabilitados, passaram os 13 testes CTest, a validação independente de
+schemas e os consumidores CMake e pkg-config da instalação relocada e
+dos arquivos binários TGZ e ZIP. O consumidor pkg-config linkou stdio e
+HTTP nos três casos.
+
 ### Fuzzing nativo com libFuzzer
 
 `MCP_BUILD_FUZZERS=ON` adiciona três executáveis de teste. Eles usam uma

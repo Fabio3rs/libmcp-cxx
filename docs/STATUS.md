@@ -1,6 +1,6 @@
 # Auditoria do objetivo static-first
 
-A última revisão hospedada verificada nesta auditoria é [`66e91a5`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48679074130), com nove jobs aprovados. O resultado inclui Windows, macOS, módulos no Linux e compilação das árvores extraídas dos pacotes de fontes.
+A última revisão hospedada verificada nesta auditoria é [`f25898a`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48682587641), com nove jobs aprovados. O resultado inclui Windows, macOS, módulos com libstdc++ e libc++ no Linux e compilação das árvores extraídas dos pacotes de fontes.
 
 | Etapa | Evidência consultada | Lacuna ou limite verificado |
 | --- | --- | --- |
