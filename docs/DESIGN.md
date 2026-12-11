@@ -616,7 +616,10 @@ pela aplicação e reaproveita os limites de framing e parsing do servidor.
 
 `list_tools()` retorna uma página de descritores, com `next_cursor` para a
 próxima chamada e os schemas recebidos preservados como JSON. `call_dynamic()`
-devolve o resultado de wire, incluindo campos de extensão. `call<Contrato>()`
+devolve o resultado de wire, incluindo campos de extensão. O cliente verifica
+os campos obrigatórios de texto, imagem, áudio, links e recursos incorporados.
+Tipos de conteúdo desconhecidos permanecem acessíveis na resposta.
+`call<Contrato>()`
 codifica a entrada e decodifica `structuredContent` no tipo de saída declarado.
 `encode_input()` serializa campos de entrada nas requisições, inclusive
 em estruturas aninhadas. `decode_output()` valida os campos de saída sem aplicar

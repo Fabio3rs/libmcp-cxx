@@ -370,6 +370,19 @@ struct ToolCallFailure { std::string_view message; };
 enum class InvalidToolCallResult { envelope, content };
 using CallToolResult = std::variant<ToolCallSuccess, ToolCallFailure, InvalidToolCallResult>;
 
+inline bool valid_non_text_content(const Json& item, std::string_view type) {
+    if (type == "image" || type == "audio")
+        return read_string(item, "data") && read_string(item, "mimeType");
+    if (type == "resource_link")
+        return read_string(item, "uri") && read_string(item, "name");
+    if (type == "resource") {
+        const auto resource = item.find("resource");
+        return resource != item.end() && resource->is_object() && read_string(*resource, "uri") &&
+               (read_string(*resource, "text") || read_string(*resource, "blob"));
+    }
+    return true; // Unknown content types remain available to dynamic clients.
+}
+
 inline CallToolResult read_call_tool_result(const Json& result) {
     const auto content = result.find("content");
     const auto failure = result.find("isError");
@@ -384,6 +397,7 @@ inline CallToolResult read_call_tool_result(const Json& result) {
     for (const auto& item : *content) {
         const auto* type = read_string(item, "type");
         if (!type) return InvalidToolCallResult::content;
+        if (*type != "text" && !valid_non_text_content(item, *type)) return InvalidToolCallResult::content;
         if (*type == "text" || (failed && !error_text)) {
             const auto* text = read_string(item, "text");
             if (*type == "text" && !text) return InvalidToolCallResult::content;

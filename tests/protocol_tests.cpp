@@ -175,6 +175,16 @@ void test_client_errors() {
     check_wire_error(mcp::CallError::Kind::invalid_result, "Invalid tool content");
     (*wire_result)["structuredContent"] = 42;
     check_wire_error(mcp::CallError::Kind::invalid_result, "Invalid tools/call result");
+    for (const auto& malformed : mcp::Json::array({
+             {{"type", "image"}, {"data", "AQID"}},
+             {{"type", "audio"}, {"data", 42}, {"mimeType", "audio/wav"}},
+             {{"type", "resource_link"}, {"uri", "example://resource"}},
+             {{"type", "resource"}, {"resource", {{"uri", "example://resource"}}}},
+             {{"type", "resource"}, {"resource", {{"blob", "AQID"}}}},
+         })) {
+        wire_result = mcp::Json{{"content", mcp::Json::array({malformed})}};
+        check_wire_error(mcp::CallError::Kind::invalid_result, "Invalid tool content");
+    }
     wire_result.reset();
     client.ping();
 }
@@ -593,6 +603,17 @@ void test_typed_result_content() {
     ready(server, session);
     const auto result = server.dispatch(session, request("tools/call", {{"name", "mixed"}}));
     check((*result)["result"] == wire, "dispatch serializes typed content");
+
+    mcp::Session client_session;
+    std::optional<mcp::Json> pending;
+    mcp::Client client({
+        [&](const mcp::Json& message, std::optional<mcp::ProtocolVersion>) {
+            pending = server.dispatch(client_session, message);
+        },
+        [&] { return std::exchange(pending, std::nullopt); },
+    });
+    (void)client.initialize("content-client", "1");
+    check(client.call_dynamic("mixed") == wire, "client accepts all standard content shapes and their metadata");
 }
 
 void test_shared_structured_result() {
