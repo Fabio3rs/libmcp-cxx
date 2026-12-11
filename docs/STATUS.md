@@ -25,5 +25,12 @@ No Linux com GCC 14 e bibliotecas compartilhadas, o [exemplo de HTTP integrado](
 
 O [servidor stdio mínimo](../examples/minimal_stdio.cpp) demonstra uma função livre com erro tipado. O smoke test confirmou o schema numérico, o resultado de sucesso e o erro público no GCC 14.2 e no Clang 23.1.2 com ASan/UBSan. O fallback por exceção passou no Clang 18 com ASan/UBSan.
 
+A [instalação user-local](../README.md#user-local-installation-linux-no-root-required)
+foi exercitada fora do checkout com Clang 23.1.2 e libc++. O launcher
+descobriu o módulo instalado por pkg-config, reutilizou o cache e serviu
+duas sessões do SDK Python. O consumidor convencional por `find_package`
+também passou. O [job de módulos](../.github/workflows/ci.yml) recompila
+o pacote e seus consumidores em builds separados com libstdc++ e libc++.
+
 Nenhuma versão foi publicada como release durante a auditoria. O objetivo
 permanece aberto enquanto houver lacunas sem evidência suficiente.
