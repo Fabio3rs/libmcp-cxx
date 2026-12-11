@@ -1,5 +1,75 @@
 # Validação executada
 
+## Baseline para as duas revisões
+
+Em `a8f21ebabc8a4123b18f761726501566e47abb6f`, os nove jobs hospedados
+passaram, incluindo as duas configurações Conan, módulos, sanitizers e
+pacotes Windows e macOS. [Execução do CI](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48699919421).
+
+Um build Release limpo com GCC 14.2, HTTP e o SDK Python habilitados passou
+nos 15 testes CTest no Native Lab (13,02 s). Sete testes exercitaram o SDK
+Python. Os headers locais de nlohmann/json e cpp-httplib conferiram com os
+SHA-256 fixados em CMake.
+
+## Testes da implementação de duas revisões
+
+O build Release com GCC 14.2 passou nos 15 testes no Native Lab. As sessões
+modernas do SDK Python 2.3.0 fizeram descoberta, listagem e chamada escalar
+em stdio, HTTP e uma rota HTTP customizada. As sessões legacy também passaram.
+O teste real de HTTP C++ leu uma URI com caracteres não ASCII, criou uma Task,
+consultou seu resultado e interrompeu um callback fechando a conexão.
+
+No teste de pipes entre processos, o cliente negociou com um servidor que
+ignorou a descoberta e com servidores que responderam à sondagem antes ou
+depois da resposta a initialize. O servidor verificou um único initialize e
+uma única chamada de ferramenta. Também foram exercitados ping durante o
+handshake, rejeição de versão moderna e erro do initialize após o timeout.
+
+Em loopback, o cliente HTTP espelhou string com espaços e UTF-8, string com
+sentinela Base64, booleano e inteiro. O servidor rejeitou cabeçalhos ausentes,
+divergentes e malformados com HTTP 400/-32020 e o contador do callback
+confirmou exatamente três execuções válidas. A listagem excluiu ferramentas
+com nomes de cabeçalho duplicados ou anotações em composição de schema.
+O teste HTTP também exigiu -32020 para uma versão de protocolo duplicada.
+A execução final dos 15 testes passou no Native Lab em 24,39 segundos.
+
+No dispatcher, os testes cobrem registros adicionados após a primeira chamada,
+campos reservados de metadata, resultados tipados com arrays, mapas, variantes,
+strings, booleanos, floating-point, inteiros e null, erro de versão,
+fallback de descoberta e um trabalho que recebe input externo. A regressão
+stdio verifica o limite de workers, a entrega do stop token e a supressão da
+resposta da chamada cancelada. Essa suíte passou em dez repetições com TSan.
+O build com ASan e UBSan passou nos 16 testes. No cross-build MinGW POSIX,
+o executável de protocolo passou nas 318 verificações sob Wine e o teste
+HTTP passou em loopback. O gerador de IDs de Tasks e de sessões usa
+BCryptGenRandom no Windows.
+
+A configuração com Clang 23/libc++ passou nos três testes, incluindo
+`module_import`. Consumidores de header e módulo em uma árvore temporária
+fora do checkout compilaram e rodaram contra a instalação. A execução usou
+a libc++ do mesmo toolchain. O teste `tests/cxx_execute_sdk.py` também rodou o
+exemplo em duas sessões contra a instalação via pkg-config, com cache de
+compilação novo. O verificador de distribuição passou com HTTP, build de
+subprojeto, instalação relocada e consumidores CMake e pkg-config extraídos
+de TGZ e ZIP.
+
+O teste da API dinâmica registrou um schema numérico com referência local.
+Verificou o schema recebido em cada revisão e a igualdade entre a projeção
+textual e o valor estruturado. O validador independente aceitou 16 schemas
+de codecs e conferiu cinco schemas de ferramentas em 28 casos de wire.
+
+A formatação foi conferida com clang-format 23.1.2 em 73 fontes e headers C++.
+No exemplo executável de `cxx_execute`, o teste preservou a primeira linha
+do shebang e comparou o corpo com a saída do formatador. O clang-tidy 23.1.2
+passou nas sete unidades de produção de `src/` com a configuração do
+repositório e `--warnings-as-errors=*`. O escopo inclui os headers analisados
+nessas unidades. As supressões locais documentam empréstimos do DOM,
+encaminhamento para capturas de lambdas e assinaturas públicas já exportadas.
+A lista de exceções de tamanho de enum preserva a representação dos enums da
+API anterior.
+
+## Ambiente da auditoria anterior
+
 Data: **2026-12-09**. Ambiente: **Linux x86_64, GCC/libstdc++ 14.2.0**, C++23.
 Ferramentas de build: CMake 4.5.1, Ninja 1.13.2, Conan 2.35.0 e Python 3.12.
 Dependências: nlohmann/json **3.12.0**, cpp-httplib **0.20.1**.

@@ -260,7 +260,9 @@ CheckOptions:
   modernize-use-transparent-functors.SafeMode: 'false'
   modernize-use-using.IgnoreExternC: 'false'
   modernize-use-using.IgnoreMacros: 'true'
-  performance-enum-size.EnumIgnoreList: ''
+  # These existing public enums appear in installed interfaces and descriptors.
+  # Keep their underlying representation across a library upgrade.
+  performance-enum-size.EnumIgnoreList: '::mcp::CallError::Kind;::mcp::Compatibility;::mcp::ContainerKind;::mcp::ProtocolVersion;::mcp::SchemaDirection;::mcp::Session::Phase;::mcp::ToolExecution;::mcp::ContentRole;::mcp::IconTheme'
   performance-faster-string-find.StringLikeClasses: '::std::basic_string;::std::basic_string_view'
   performance-for-range-copy.AllowedTypes: ''
   performance-for-range-copy.WarnOnAllAutoCopies: 'false'

@@ -43,6 +43,42 @@ The fixture verifies initialization and an echo round trip before timing. The
 measurements cover single-threaded server work. Transport and build measurements
 and per-request allocation counts use the separate procedures below.
 
+## Dual-era development baseline
+
+Commit `a8f21eb`, GCC 14.2, Linux x86-64, Ninja Release, static libraries,
+HTTP, examples, SDK tests and benchmarks enabled. The first full build with
+six parallel jobs took 55.16 seconds excluding configure. Unstripped sizes
+were 593,744 bytes for `mcp_typed_stdio`, 1,192,544 for `mcp_http_server`
+and 831,242 for `libmcp_core.a`.
+
+Each executable ran ten samples per workload. The rows measure a complete
+in-process tools/call from request bytes to response bytes.
+
+| Workload | p50 (µs) | p95 (µs) | Allocations/call | Bytes/call |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 3.81 | 3.87 | 87 | 5,288 |
+| Small | 6.83 | 6.90 | 142 | 8,008 |
+| Medium | 67.87 | 70.33 | 1,274 | 75,150 |
+| Large | 1,033.01 | 1,040.44 | 18,574 | 1,144,058 |
+
+### Producing both result projections
+
+The server returns a structured DOM and a text block containing the same JSON.
+Two benchmark rows produce both from one invocation of the typed codec. The
+DOM-first row dumps the DOM. The text-first row uses the direct writer and
+parses its bytes with the transport parser. GCC 14.2 Release, seven samples
+per workload in Native Lab. Times are p50 batch means in microseconds.
+
+| Workload | DOM then text (µs) | Text then DOM (µs) | Allocations, DOM then text | Allocations, text then DOM |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 0.48 | 0.85 | 6 | 11 |
+| Small | 2.52 | 3.14 | 30 | 39 |
+| Medium | 42.33 | 74.81 | 471 | 547 |
+| Large | 715.19 | 1,129.41 | 7,199 | 8,239 |
+
+The SDK uses the DOM-first path for structured tool results. The direct writer
+remains available for consumers whose output is JSON text.
+
 ## Native Lab profiling
 
 The Release benchmark with GCC 14 and static libraries was profiled using

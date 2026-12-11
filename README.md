@@ -459,17 +459,53 @@ records the static and shared package tests and the GCC 14 module limitation.
 
 ## Current protocol scope
 
-- Implements `initialize`, `notifications/initialized`, `ping`,
-  `tools/list`, and `tools/call` for MCP revision **2025-11-25**.
-- Streamable HTTP supports JSON responses, expiring sessions, and DELETE.
-  The client accepts finite SSE streams from POST. Long-lived GET streams
-  and resumption are outside the current transport scope.
-- Callbacks run synchronously. A host can pass in a `std::stop_token`.
-  Transport-driven cancellation, tasks, sampling, elicitation, resources,
-  and prompts are outside the current implementation.
-- Tool registration freezes when the server starts dispatching. Callbacks
-  are serialized per tool by default. `ToolExecution::Concurrent` is an
-  opt-in for thread-safe callbacks.
+The experimental server serves both dated revisions from one tool and resource
+registry. The existing client `initialize(name, version)` uses the 2025-11-25
+handshake. Use `connect(ProtocolVersion::v2026_07_28, name, version)` for
+modern discovery or `connect_auto(name, version)` to probe first. On stdio,
+`StdioOptions::discovery_timeout` defaults to three seconds. A silent peer
+then receives one legacy handshake. On modern HTTP, the client looks up a
+tool's schema before its first call and mirrors parameters annotated with
+`x-mcp-header` into `Mcp-Param-*` headers. A typed
+integer returned as `{"value":42}` in a legacy session becomes `42` on a
+modern request. Both decode to the same C++ value. Raw tools can declare a
+scalar or composite output schema and return its semantic value with
+`ToolResult::structured(value, ProtocolVersion::v2026_07_28)`. The registry
+projects that schema and value into the legacy envelope when needed.
+
+- Register resources with `Server::add_resource`. Its reader receives the
+  request context and returns a vector of text or blob contents. Clients use
+  `list_resources` and `read_resource`.
+- Use `ToolRegistration::while_serving` in the server constructor to allow
+  tools to be added during dispatch. The default freezes registration at the
+  first dispatch. Explicit `seal()` freezes either kind of registry.
+- Set `StdioOptions::max_concurrent_requests` to a positive bound to process
+  tool calls and resource reads on workers. A `notifications/cancelled`
+  message requests the matching worker's stop token and suppresses its reply.
+- For a modern HTTP tool call or resource read, the server monitors the
+  connection and signals the callback on disconnect. Another thread may call
+  `HttpClientTransport::cancel_in_flight()` on a dedicated HTTP client.
+- Enable modern Tasks with a `TaskStore` scoped to the caller's authorization
+  domain. A task tool receives a copyable `TaskHandle`. An external callback
+  can complete it, report a protocol failure, or request input. The client can
+  poll, provide input, and cancel. Task state is held in process until expiry.
+  The default store accepts 256 tasks and retains each for ten minutes.
+
+```cpp
+server.enable_tasks(std::make_shared<mcp::TaskStore>());
+server.add_task_tool("refresh", "Refresh the catalog", mcp::arguments().schema(),
+    [&](mcp::TaskHandle task, const mcp::RequestContext&, const mcp::Json&) {
+        catalog.on_refreshed([task] { task.complete(mcp::ToolResult::text("Ready")); });
+    });
+```
+
+Here `catalog.on_refreshed` is an application-provided event source. The
+starter must copy any arguments it needs after returning. The caller can
+pass client capabilities such as elicitation through
+`Client::set_request_capabilities`. Use `call_with_tasks` when prepared to
+handle both a complete result and a task handle. See the
+[support matrix and transport limits](docs/STATUS.md).
+
 - The module and cxx_execute examples have been verified with Clang.
   See the [validation report](docs/VALIDATION.md) for toolchain details.
 - The SDK pins nlohmann/json 3.12.0 and cpp-httplib 0.65.0. Consumers

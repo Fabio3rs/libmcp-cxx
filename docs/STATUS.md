@@ -1,4 +1,37 @@
-# Auditoria do objetivo static-first
+# Suporte por revisão
+
+| Revisão e transporte | Servidor | Cliente |
+| --- | --- | --- |
+| 2025-11-25 stdio | Handshake, ping, tools e resources. Workers e cancelamento por ID opcionais. | Handshake, ping, listagem, chamadas dinâmicas e tipadas, leitura de resources. |
+| 2025-11-25 HTTP | Sessões com expiração e DELETE, tools e resources. | POST com sessão, JSON ou SSE finito, tools e resources. |
+| 2026-07-28 stdio | Descoberta, capabilities por requisição, identificação, tools, resources e Tasks. | Descoberta explícita ou sondagem, resultados tipados, polling, atualização e cancelamento de Tasks. |
+| 2026-07-28 HTTP | POST sem sessão, conferência de versão, método, nome e parâmetros anotados, tools, resources e Tasks. | Metadados, cabeçalhos padrão e parâmetros anotados por requisição, recursos por URI e operações de Tasks por ID. |
+
+| Contrato | 2025-11-25 | 2026-07-28 |
+| --- | --- | --- |
+| Seleção de versão | `initialize` estabelece uma sessão. | `server/discover` informa as versões disponíveis. |
+| Identificação e capabilities | Cliente e servidor trocam esses dados no handshake. | A requisição traz a revisão, as capabilities e a identidade opcional do cliente. O resultado traz a identidade do servidor. |
+| Saída de ferramenta | `structuredContent` é um objeto. O envelope `value` representa resultados escalares, arrays e null. | `structuredContent` pode conter qualquer valor JSON conforme o schema. A ausência do campo e o valor null têm representações distintas. |
+| Trabalhos | O host pode executar callbacks em workers e observar o token de cancelamento. | O host também pode habilitar Tasks. O cliente negocia a extensão por requisição e pode consultar, atualizar e cancelar o trabalho. |
+
+A API de registro dinâmico é opt-in. Os contratos tipados usam o mesmo callback
+nas duas revisões. Os testes com o SDK Python exercitam tools em ambos os
+transportes. Os testes C++ cobrem o ciclo de Tasks com entrada externa no
+dispatcher e criação e polling em loopback HTTP.
+
+**Limites atuais.** Em stdio, o cliente aguarda três segundos pela descoberta
+antes de iniciar o handshake legacy. O prazo é configurável. Depois do
+handshake, a leitura síncrona depende do processo ou do encerramento do pipe.
+O cliente mantém uma operação de aplicação em voo. Em HTTP moderno, fechar a
+conexão dedicada interrompe uma chamada cooperativa. Templates de
+resources e subscriptions continuam pendentes. O store de Tasks usa memória
+local com TTL e precisa ser separado por domínio de autorização pelo host.
+As verificações locais descritas em VALIDATION cobrem um subconjunto da
+conformance oficial. O clang-format passou nos 73 arquivos C++ e o clang-tidy
+passou nas sete unidades de tradução da biblioteca com os diagnósticos
+configurados tratados como erros.
+
+## Auditoria anterior do objetivo static-first
 
 A última revisão hospedada verificada nesta auditoria é [`f25898a`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48682587641), com nove jobs aprovados. O resultado inclui Windows, macOS, módulos com libstdc++ e libc++ no Linux e compilação das árvores extraídas dos pacotes de fontes.
 
@@ -32,5 +65,4 @@ duas sessões do SDK Python. O consumidor convencional por `find_package`
 também passou. O [job de módulos](../.github/workflows/ci.yml) recompila
 o pacote e seus consumidores em builds separados com libstdc++ e libc++.
 
-Nenhuma versão foi publicada como release durante a auditoria. O objetivo
-permanece aberto enquanto houver lacunas sem evidência suficiente.
+As execuções desta auditoria foram locais. A referência hospedada das nove verificações do baseline está em [VALIDATION](VALIDATION.md).

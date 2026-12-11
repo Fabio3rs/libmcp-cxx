@@ -17,7 +17,7 @@ erro antes de encaminhar a operação. IDs preservam strings e todo o intervalo
 dos inteiros signed e unsigned aceitos pelo parser. Initialize e tools/call
 extraem campos conhecidos para tipos C++. As capabilities do cliente e os
 argumentos da tool são payloads de extensão lidos por referência durante o
-dispatch. A negociação continua anunciando a revisão 2025-11-25. O registro
+dispatch. O handshake legacy anuncia 2025-11-25 e a descoberta moderna anuncia as duas revisões. O registro
 mantém descritores e anotações de tools em C++. A listagem serializa esses
 descritores na fronteira e preserva os schemas JSON, inclusive extensões de
 schemas fornecidos por consumidores. O servidor anuncia a lista completa e
@@ -27,8 +27,7 @@ como tipos C++. Recursos incorporados distinguem texto e blob. As anotações
 e os ícones são tipados, e `_meta` aceita objetos JSON para extensões. O servidor serializa
 o resultado no despacho. A API de compatibilidade `ToolResult::json()` mantém
 o retorno por referência e materializa a projeção sob demanda, o que permite
-falhas de alocação na primeira chamada. `structuredContent` segue aceitando
-objetos JSON para os payloads das tools.
+falhas de alocação na primeira chamada. `structuredContent` aceita objetos na revisão legacy e qualquer valor JSON na moderna.
 
 O envelope de resposta distingue um resultado, um erro JSON-RPC remoto
 com código e mensagem tipados, e um payload inválido. O cliente mantém
@@ -459,9 +458,10 @@ pertence ao domínio da tool.
 ## Saída e erros
 
 Retornos de structs cujo schema é object passam diretamente para
-`structuredContent`. Escalares, vetores e outros schemas são envolvidos em
+`structuredContent`. Em 2025-11-25, escalares, vetores e outros schemas são envolvidos em
 `{"value": ...}`, de modo que outputSchema e structuredContent tenham o mesmo
-objeto raiz. Há também conteúdo de texto com o JSON serializado. Retorno void
+objeto raiz. Em 2026-07-28 esses tipos usam o valor JSON diretamente. Um JSON null
+continua presente como campo structuredContent. Há também conteúdo de texto com o JSON serializado. Retorno void
 vira objeto vazio. Retorno `ToolResult` é o caminho manual e não infere
 outputSchema.
 
@@ -575,11 +575,12 @@ pelas verificações de autorização.
 
 ## Concorrência e limites de operação
 
-O primeiro dispatch congela e publica o registro. O lock de registro coordena
+No modo padrão, o primeiro dispatch congela e publica o registro. O lock de registro coordena
 a publicação com os escritores e protege listagens enquanto ainda há
 inscrições. Depois da publicação, buscas e listagens leem o mapa imutável sem
 adquirir o lock do registro. As entradas permanecem vivas durante toda a vida
-do servidor.
+do servidor. O modo `ToolRegistration::while_serving` permite novas inserções,
+mantém o lock compartilhado durante a busca e libera-o antes da invocação.
 
 `ToolExecution::Serialized` é o padrão e serializa a invocação por tool.
 `.execution(mcp::ToolExecution::Concurrent)` permite sobreposição entre sessões
@@ -589,9 +590,9 @@ serializando requisições dentro de uma mesma sessão. Dispatch recursivo de
 uma tool serializada pode bloquear.
 
 Um host pode passar `std::stop_token` ao dispatch. O callback pode observar o
-pedido em `RequestContext::stop_token` e decidir como encerrar. Os transportes
-stdio e HTTP atuais não convertem notificações de cancelamento em stop tokens.
-O stdio processa uma requisição por vez.
+pedido em `RequestContext::stop_token` e decidir como encerrar. O stdio com workers habilitados associa cada ID a um token
+até a conclusão. A thread de leitura processa cancelamentos enquanto as
+operações estão em execução. O padrão é o despacho sequencial.
 
 As mensagens stdio e corpos HTTP têm limite padrão de 1 MiB e a análise JSON
 limita a profundidade em 64. Chaves repetidas são rejeitadas antes do despacho.
@@ -625,10 +626,29 @@ por cliente precisam de implementação e testes próprios.
 
 ## Cliente MCP
 
-`mcp::Client` implementa o ciclo síncrono MCP 2025-11-25. O transporte
+`mcp::Client` implementa initialize em 2025-11-25 e server/discover em 2026-07-28. O transporte
 fornece operações de envio e recebimento, com uma requisição local em voo.
 O adaptador `stdio_client_transport` recebe streams de um processo gerenciado
 pela aplicação e reaproveita os limites de framing e parsing do servidor.
+Na sondagem stdio, um temporizador escreve um único initialize se o processo
+permanecer silencioso. A thread da chamada continua lendo o mesmo pipe.
+Cada requisição usa um ID distinto, de modo que uma resposta tardia à descoberta
+pode ser descartada antes ou depois da resposta de inicialização.
+
+No HTTP moderno, o cliente lê as anotações `x-mcp-header` do catálogo e
+exclui descritores inválidos da página. A primeira chamada dinâmica consulta
+o catálogo se necessário. O servidor confere os caminhos de propriedades,
+os tipos e os valores dos cabeçalhos antes do despacho. Uma divergência
+retorna HTTP 400 com o código -32020. O cliente entrega esse erro ao chamador.
+Uma nova listagem atualiza os descritores da conexão.
+
+O registro também aceita schemas de saída dinâmicos com raiz escalar ou
+composta. A listagem moderna devolve o schema original. A listagem legacy
+envolve o valor em um objeto. Ponteiros JSON locais do schema acompanham a
+mudança para `properties/value`, respeitando a base introduzida por um
+`$id` aninhado. No despacho legacy, o texto serializado espelha esse mesmo
+envelope. O autor da raw tool continua responsável pela validação do callback
+contra o schema declarado.
 
 `list_tools()` retorna uma página de descritores, com `next_cursor` para a
 próxima chamada e os schemas recebidos preservados como JSON.

@@ -1,9 +1,9 @@
 #pragma once
 
-#include <mcp/api.hpp>
-#include <mcp/server.hpp>
-#include <mcp/client.hpp>
 #include <httplib.h>
+#include <mcp/api.hpp>
+#include <mcp/client.hpp>
+#include <mcp/server.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -19,53 +19,62 @@ namespace mcp {
 // Use this exact header version AND the same cpp-httplib feature/configuration
 // macros in both builds. Linking the exported mcp::http target propagates the
 // selected dependency's include paths and interface compile definitions.
-static_assert(std::string_view(CPPHTTPLIB_VERSION) == "0.65.0",
-              "mcp::http prototype requires cpp-httplib 0.65.0 in SDK and host");
+static_assert(
+    std::string_view(CPPHTTPLIB_VERSION) == "0.65.0",
+    "mcp::http prototype requires cpp-httplib 0.65.0 in SDK and host");
 
 struct HttpOptions {
     // An absent Origin is permitted; a present Origin requires an exact match.
     std::vector<std::string> allowed_origins;
-    std::size_t max_sessions = 128;
-    std::size_t max_body_bytes = 1024 * 1024;
+    static constexpr std::size_t default_max_sessions = 128;
+    std::size_t max_sessions = default_max_sessions;
+    std::size_t max_body_bytes = detail::default_message_bytes;
     // Idle time after the last POST completes. An active call does not expire.
-    std::chrono::seconds session_ttl{1800};
-    // Optional host-provided CSPRNG. IDs must be unique, unguessable visible ASCII.
-    // Defaults use OS random bytes on Windows and Apple platforms, and a
+    static constexpr auto default_session_ttl = std::chrono::minutes(30);
+    std::chrono::seconds session_ttl{default_session_ttl};
+    // Optional host-provided CSPRNG. IDs must be unique, unguessable visible
+    // ASCII. Defaults use OS random bytes on Windows and Apple platforms, and a
     // nondeterministic std::random_device on other hosts.
     std::function<std::string()> session_id_generator;
 };
 
-// Stateful JSON-response subset of MCP Streamable HTTP (2025-11-25).
-// No SSE, OAuth, TLS, reverse-proxy trust, or remote deployment policy is supplied.
-// Register tools before mounting. Each installed handler retains shared ownership
-// of the RPC server and transport state, so destroying this handle is safe.
+// JSON-response Streamable HTTP with legacy sessions and modern stateless POST.
+// No SSE, OAuth, TLS, reverse-proxy trust, or remote deployment policy is
+// supplied. Register tools before mounting. Each installed handler retains
+// shared ownership of the RPC server and transport state, so destroying this
+// handle is safe.
 class MCP_HTTP_API HttpTransport {
-public:
+  public:
     explicit HttpTransport(std::shared_ptr<const Server> server,
                            HttpOptions options = {});
-    void mount(httplib::Server& http, const std::string& path = "/mcp") const;
+    void mount(httplib::Server &http, const std::string &path = "/mcp") const;
 
-private:
+  private:
     struct State;
     std::shared_ptr<State> state_;
 };
 
 struct HttpClientOptions {
     std::string path = "/mcp";
-    std::size_t max_body_bytes = 1024 * 1024;
-    std::size_t max_json_depth = 64;
+    std::size_t max_body_bytes = detail::default_message_bytes;
+    std::size_t max_json_depth = detail::default_json_depth;
 };
 
 // One synchronous MCP session over a caller-owned HTTP client. Supports JSON
 // and finite POST event streams. The HTTP client owns timeouts and TLS policy.
 class MCP_HTTP_API HttpClientTransport {
-public:
-    // The HTTP client must outlive this adapter and any transport obtained from it.
-    explicit HttpClientTransport(httplib::Client& client MCP_LIFETIME_BOUND, HttpClientOptions options = {});
+  public:
+    // The HTTP client must outlive this adapter and any transport obtained from
+    // it.
+    explicit HttpClientTransport(httplib::Client &client MCP_LIFETIME_BOUND,
+                                 HttpClientOptions options = {});
     [[nodiscard]] ClientTransport transport() const;
+    // May be called from a second thread. This interrupts the underlying
+    // httplib client, which should be dedicated to this MCP client.
+    void cancel_in_flight();
     void close();
 
-private:
+  private:
     struct State;
     std::shared_ptr<State> state_;
 };

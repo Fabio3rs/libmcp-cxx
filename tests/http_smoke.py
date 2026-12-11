@@ -57,6 +57,20 @@ def main():
         status, _, body = send(method="GET", path="/health")
         assert status == 200 and body == {"status": "ok"}
 
+        modern = "2026-07-28"
+        meta = {"io.modelcontextprotocol/protocolVersion": modern, "io.modelcontextprotocol/clientCapabilities": {}}
+        modern_call = request("tools/call", name="sum", arguments={"a": 19, "b": 23}, _meta=meta)
+        headers = {"Mcp-Method": "tools/call", "Mcp-Name": "sum"}
+        status, response_headers, body = send(payload=modern_call, headers=headers, protocol_version=modern)
+        assert status == 200 and body["result"]["structuredContent"] == 42
+        assert all(key.lower() != "mcp-session-id" for key in response_headers)
+        for change in ({"Mcp-Method": "tools/list"}, {"Mcp-Name": "other"}, {"MCP-Protocol-Version": "wrong"}):
+            status, _, body = send(payload=modern_call, headers=headers | change, protocol_version=modern)
+            assert status == 400 and body["error"]["code"] == -32020
+        future = request("server/discover", _meta=meta | {"io.modelcontextprotocol/protocolVersion": "2099-01-01"})
+        status, _, body = send(payload=future, headers={"Mcp-Method": "server/discover"}, protocol_version="2099-01-01")
+        assert status == 400 and body["error"]["code"] == -32022
+
         initial = request("initialize", protocolVersion="2025-11-25", capabilities={},
                           clientInfo={"name": "http-smoke", "version": "1"})
         assert send(payload=initial, headers={"Origin": "https://untrusted.example"})[0] == 403

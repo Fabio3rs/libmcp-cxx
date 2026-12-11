@@ -6,15 +6,17 @@
 #include <chrono>
 #include <string_view>
 
-int main(int argc, char** argv) {
+int main(int argc, char **argv) {
     if (argc != 2) {
         std::cerr << "Usage: mcp_http_client_demo PORT\n";
         return 2;
     }
     const std::string_view argument(argv[1]);
     int port = 0;
-    const auto [end, error] = std::from_chars(argument.data(), argument.data() + argument.size(), port);
-    if (error != std::errc{} || end != argument.data() + argument.size() || port <= 0 || port > 65535) {
+    const auto [end, error] = std::from_chars(
+        argument.data(), argument.data() + argument.size(), port);
+    if (error != std::errc{} || end != argument.data() + argument.size() ||
+        port <= 0 || port > 65535) {
         std::cerr << "Invalid TCP port\n";
         return 2;
     }
@@ -30,7 +32,7 @@ int main(int argc, char** argv) {
         transport.close();
         transport.close();
         return 0;
-    } catch (const std::exception& failure) {
+    } catch (const std::exception &failure) {
         std::cerr << failure.what() << '\n';
         return 1;
     }

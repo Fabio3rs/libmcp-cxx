@@ -85,6 +85,8 @@ class McpCppConan(ConanFile):
         core.set_property("pkg_config_name", "mcp-core")
         if self.settings.os in ("Linux", "FreeBSD"):
             core.system_libs = ["pthread"]
+        elif self.settings.os == "Windows":
+            core.system_libs = ["bcrypt"]
 
         stdio = self.cpp_info.components["stdio"]
         stdio.libs = ["mcp_stdio"]
@@ -99,7 +101,7 @@ class McpCppConan(ConanFile):
             http.set_property("cmake_target_name", "mcp::http")
             http.set_property("pkg_config_name", "mcp-http")
             if self.settings.os == "Windows":
-                http.system_libs = ["ws2_32", "bcrypt"]
+                http.system_libs = ["ws2_32"]
                 target = str(self.options.http_windows_target)
                 http.defines.extend([f"_WIN32_WINNT={target}", f"WINVER={target}"])
             if self.options.shared:

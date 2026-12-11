@@ -1,0 +1,2 @@
+# clang-format tokenizes the executable shebang as C++ operators.
+examples/cxx_execute_module_server.cpp

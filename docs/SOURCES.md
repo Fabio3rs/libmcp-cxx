@@ -1,18 +1,35 @@
 # Fontes e rastreabilidade
 
-Data da preparação: 2026-12-09. As referências dos projetos do usuário sustentam
-o desenho discutido; a fonte normativa do protótipo é a revisão MCP explicitamente
-selecionada abaixo. Não se assume que seja a revisão mais recente.
+## Revisões do protocolo
 
-## MCP
+As duas referências são as tags finais do repositório oficial. Os hashes abaixo
+cobrem os bytes de `schema/<revisão>/schema.ts` (definição normativa) e
+`schema/<revisão>/schema.json` (projeção gerada), obtidos pelos commits indicados.
 
-- [Lifecycle — 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle): initialize, negociação e notification initialized.
-- [Transports — 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports): stdio, Streamable HTTP, POST JSON, GET405, cabeçalhos e sessões.
-- [Tools — 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/server/tools): schemas, structuredContent e distinção entre erro de protocolo/execução.
+| Tag | Commit | SHA-256 de schema.ts | SHA-256 de schema.json |
+| --- | --- | --- | --- |
+| [2025-11-25](https://github.com/modelcontextprotocol/modelcontextprotocol/tree/38c84e9f93ad191d9eb26d92b945d17bd0efcaf3/schema/2025-11-25) | `38c84e9f93ad191d9eb26d92b945d17bd0efcaf3` | `0845473b20273dae35df6651b831540be3d5866a42d0ad324e4a06caaa398a07` | `1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a` |
+| [2026-07-28](https://github.com/modelcontextprotocol/modelcontextprotocol/tree/5f5440bb26a62e2cf3440b92da5a667efa03b267/schema/2026-07-28) | `5f5440bb26a62e2cf3440b92da5a667efa03b267` | `742750af0bb8c716e7030c4977c992b55d1adc4407e9e66997db5846baedc2cd` | `ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203` |
 
-O código anuncia apenas tools. A revisão 2025-11-25 é a referência deliberada;
-nenhuma afirmação anterior sobre supostas revisões futuras deve ser usada como
-requisito desta entrega.
+O RC de julho corresponde a `9d700ed62dcf86cb77475c9b81930611a9182f46`.
+As regras de negociação, metadados e transporte usadas aqui pertencem à
+[especificação final](https://modelcontextprotocol.io/specification/2026-07-28)
+e ao seu [changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog).
+
+A extensão Tasks v0.2.3 está fixada em
+`cc9aaac1047a9440b07486e38f37060bbebeef4c`. O arquivo datado tem SHA-256
+`5fc22b9b5ff248703927c69855f751a061c2d6170f4dc3923204452f859f91a5`.
+[Especificação da extensão](https://github.com/modelcontextprotocol/ext-tasks/blob/cc9aaac1047a9440b07486e38f37060bbebeef4c/specification/2026-07-28/tasks.md).
+
+Para interoperabilidade, o SDK Python 2.3.0 testa descoberta antes de inicializar
+e trata erros de conexão separadamente de rejeições JSON-RPC. No C++, a
+classificação da resposta deve seguir o transporte. Em stdio, um erro de versão
+com a lista de revisões identifica um servidor moderno. Em HTTP, o cliente
+também deve inspecionar o corpo do 400 para reconhecer erros de cabeçalho ou
+capability. Uma falha de conexão após enviar uma chamada pode deixar seu
+resultado desconhecido. [SDK Python v2.3.0](https://github.com/modelcontextprotocol/python-sdk/blob/2118f14f8a19bc158d8a1cf90af58d85d187f849/src/mcp/client/_probe.py),
+[versionamento](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
+[cenários oficiais de conformance v0.1.16](https://github.com/modelcontextprotocol/conformance/tree/21a9a2febd7100d7c17ac1021ee7f2ed9f66a1e0).
 
 ## Projetos que motivaram a API
 

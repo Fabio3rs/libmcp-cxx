@@ -1,5 +1,5 @@
-#include <mcp/stdio.hpp>
 #include <mcp/json_text.hpp>
+#include <mcp/stdio.hpp>
 
 #include "sax_reader.hpp"
 
@@ -23,8 +23,8 @@
 #ifdef MCP_BENCH_ALLOCATIONS
 namespace benchmark_allocations {
 void begin() noexcept;
-void end(std::size_t& calls, std::size_t& bytes) noexcept;
-}
+void end(std::size_t &calls, std::size_t &bytes) noexcept;
+} // namespace benchmark_allocations
 #endif
 
 namespace {
@@ -41,17 +41,17 @@ struct Batch {
 
 } // namespace
 
-template<>
-struct mcp::reflect<Item> {
+template <> struct mcp::reflect<Item> {
     inline static const auto fields = std::tuple{
-        mcp::field<&Item::name>("name"), mcp::field<&Item::readings>("readings"),
+        mcp::field<&Item::name>("name"),
+        mcp::field<&Item::readings>("readings"),
     };
 };
 
-template<>
-struct mcp::reflect<Batch> {
+template <> struct mcp::reflect<Batch> {
     inline static const auto fields = std::tuple{
-        mcp::field<&Batch::source>("source"), mcp::field<&Batch::items>("items"),
+        mcp::field<&Batch::source>("source"),
+        mcp::field<&Batch::items>("items"),
     };
 };
 
@@ -60,13 +60,16 @@ namespace {
 using Clock = std::chrono::steady_clock;
 volatile std::uint64_t sink = 0;
 
-template<class Run>
-void measure(std::string_view workload, std::string_view operation, std::size_t bytes,
-             std::size_t iterations, std::size_t samples, Run run) {
+template <class Run>
+void measure(std::string_view workload, std::string_view operation,
+             std::size_t bytes, std::size_t iterations, std::size_t samples,
+             Run run) {
     const auto warmup = std::min<std::size_t>(iterations, 100);
     const auto execute = [&](std::size_t count) {
         std::uint64_t checksum = 0;
-        for (std::size_t i = 0; i < count; ++i) checksum += run(i);
+        for (std::size_t i = 0; i < count; ++i) {
+            checksum += run(i);
+        }
         sink = checksum;
     };
     execute(warmup);
@@ -74,64 +77,87 @@ void measure(std::string_view workload, std::string_view operation, std::size_t 
     std::size_t calls = 0;
     std::size_t allocated_bytes = 0;
     benchmark_allocations::begin();
-    for (std::size_t sample = 0; sample < samples; ++sample) execute(iterations);
+    for (std::size_t sample = 0; sample < samples; ++sample) {
+        execute(iterations);
+    }
     benchmark_allocations::end(calls, allocated_bytes);
     const auto operations = static_cast<double>(samples) * iterations;
-    std::cout << workload << ',' << operation << ',' << bytes << ',' << warmup << ','
-              << iterations << ',' << samples << ',' << calls / operations << ','
-              << allocated_bytes / operations << '\n';
+    std::cout << workload << ',' << operation << ',' << bytes << ',' << warmup
+              << ',' << iterations << ',' << samples << ','
+              << calls / operations << ',' << allocated_bytes / operations
+              << '\n';
 #else
     std::vector<double> elapsed;
     elapsed.reserve(samples);
     for (std::size_t sample = 0; sample < samples; ++sample) {
         const auto start = Clock::now();
         execute(iterations);
-        elapsed.push_back(std::chrono::duration<double, std::nano>(Clock::now() - start).count()
-                          / static_cast<double>(iterations));
+        elapsed.push_back(
+            std::chrono::duration<double, std::nano>(Clock::now() - start)
+                .count() /
+            static_cast<double>(iterations));
     }
     std::ranges::sort(elapsed);
     const auto p95 = samples - samples / 20 - 1;
-    std::cout << workload << ',' << operation << ',' << bytes << ',' << warmup << ','
-              << iterations << ',' << samples << ',' << elapsed[(samples - 1) / 2] << ','
-              << elapsed[p95] << '\n';
+    std::cout << workload << ',' << operation << ',' << bytes << ',' << warmup
+              << ',' << iterations << ',' << samples << ','
+              << elapsed[(samples - 1) / 2] << ',' << elapsed[p95] << '\n';
 #endif
 }
 
 mcp::Json request(std::string_view method, mcp::Json params) {
-    return {{"jsonrpc", "2.0"}, {"method", method}, {"id", 1}, {"params", std::move(params)}};
+    return {{"jsonrpc", "2.0"},
+            {"method", method},
+            {"id", 1},
+            {"params", std::move(params)}};
 }
 
-void ready(const mcp::Server& server, mcp::Session& session) {
-    const auto response = server.dispatch(session, request("initialize", {
-        {"protocolVersion", mcp::protocol_version}, {"capabilities", mcp::Json::object()},
-        {"clientInfo", {{"name", "benchmark"}, {"version", "1"}}},
-    }));
-    if (!response || !response->contains("result")) throw std::runtime_error("initialize failed");
-    (void)server.dispatch(session, {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+void ready(const mcp::Server &server, mcp::Session &session) {
+    const auto response = server.dispatch(
+        session,
+        request("initialize",
+                {
+                    {"protocolVersion", mcp::protocol_version},
+                    {"capabilities", mcp::Json::object()},
+                    {"clientInfo", {{"name", "benchmark"}, {"version", "1"}}},
+                }));
+    if (!response || !response->contains("result")) {
+        throw std::runtime_error("initialize failed");
+    }
+    (void)server.dispatch(
+        session, {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
 }
 
-std::size_t batch_count(const Batch& batch) {
+std::size_t batch_count(const Batch &batch) {
     std::size_t count = batch.source.size();
-    for (const auto& item : batch.items) count += item.name.size() + item.readings.size();
+    for (const auto &item : batch.items) {
+        count += item.name.size() + item.readings.size();
+    }
     return count;
 }
 
-template<class Input>
-void add_echo(mcp::Server& server, std::string name) {
-    server.add_tool<Input>(std::move(name), "Return the supplied value", [](Input value) { return value; });
+template <class Input> void add_echo(mcp::Server &server, std::string name) {
+    server.add_tool<Input>(std::move(name), "Return the supplied value",
+                           [](Input value) { return value; });
 }
 
-template<class Input, class Observe>
-void benchmark(std::string_view label, Input input, std::size_t iterations, std::size_t samples, Observe observe) {
+template <class Input, class Observe>
+void benchmark(std::string_view label, Input input, std::size_t iterations,
+               std::size_t samples, Observe observe) {
     const auto encoded = mcp::encode(input);
-    if (mcp::parse_message(mcp::encode_json_text(input)) != encoded)
-        throw std::runtime_error("text writer fixture did not match the reference encoder");
+    if (mcp::parse_message(mcp::encode_json_text(input)) != encoded) {
+        throw std::runtime_error(
+            "text writer fixture did not match the reference encoder");
+    }
     const auto input_bytes = encoded.dump();
-    if (mcp::encode(benchmark_sax::decode<Input>(input_bytes)) != encoded)
-        throw std::runtime_error("SAX reader fixture did not match the reference decoder");
-    const auto wire = request("tools/call", {{"name", "echo"}, {"arguments", encoded}});
+    if (mcp::encode(benchmark_sax::decode<Input>(input_bytes)) != encoded) {
+        throw std::runtime_error(
+            "SAX reader fixture did not match the reference decoder");
+    }
+    const auto wire =
+        request("tools/call", {{"name", "echo"}, {"arguments", encoded}});
     const auto bytes = wire.dump();
-    const auto add_tool = [](mcp::Server& server) {
+    const auto add_tool = [](mcp::Server &server) {
         add_echo<Input>(server, "echo");
     };
     mcp::Server server{"benchmark", "1"};
@@ -139,14 +165,17 @@ void benchmark(std::string_view label, Input input, std::size_t iterations, std:
     mcp::Session session;
     ready(server, session);
     const auto response = server.dispatch(session, wire);
-    if (!response || response->at("result").at("structuredContent") != encoded)
+    if (!response ||
+        response->at("result").at("structuredContent") != encoded) {
         throw std::runtime_error("benchmark fixture did not round-trip");
+    }
     const auto listing = request("tools/list", mcp::Json::object());
     const auto run = [&](std::string_view name, auto operation) {
         measure(label, name, bytes.size(), iterations, samples, operation);
     };
 
-    run("schema_model", [](auto) { return mcp::schema_model<Input>().root.node.index(); });
+    run("schema_model",
+        [](auto) { return mcp::schema_model<Input>().root.node.index(); });
     run("schema_json", [](auto) { return mcp::schema<Input>().size(); });
     run("register_tool", [&](auto) {
         mcp::Server fresh{"benchmark", "1"};
@@ -156,78 +185,126 @@ void benchmark(std::string_view label, Input input, std::size_t iterations, std:
     run("parse", [&](auto) { return mcp::parse_message(bytes).size(); });
     run("decode", [&](auto) { return observe(mcp::decode<Input>(encoded)); });
     measure(label, "decode_json_dom", input_bytes.size(), iterations, samples,
-            [&](auto) { return observe(mcp::decode<Input>(mcp::parse_message(input_bytes))); });
+            [&](auto) {
+                return observe(
+                    mcp::decode<Input>(mcp::parse_message(input_bytes)));
+            });
     measure(label, "decode_json_sax", input_bytes.size(), iterations, samples,
-            [&](auto) { return observe(benchmark_sax::decode<Input>(input_bytes)); });
+            [&](auto) {
+                return observe(benchmark_sax::decode<Input>(input_bytes));
+            });
     run("encode", [&](auto) { return mcp::encode(input).size(); });
-    run("encode_and_dump", [&](auto) { return mcp::encode(input).dump().size(); });
-    run("encode_json_text", [&](auto) { return mcp::encode_json_text(input).size(); });
+    run("encode_and_dump",
+        [&](auto) { return mcp::encode(input).dump().size(); });
+    run("encode_json_text",
+        [&](auto) { return mcp::encode_json_text(input).size(); });
+    // A structured result needs both the DOM and its text projection. Each
+    // candidate invokes the application codec exactly once.
+    run("result_dom_and_text", [&](auto) {
+        const auto value = mcp::encode(input);
+        return value.size() + value.dump().size();
+    });
+    run("result_text_and_dom", [&](auto) {
+        const auto text = mcp::encode_json_text(input);
+        return mcp::parse_message(text).size() + text.size();
+    });
     run("dispatch_call", [&](auto) {
-        return server.dispatch(session, wire)->at("result").at("structuredContent").size();
+        return server.dispatch(session, wire)
+            ->at("result")
+            .at("structuredContent")
+            .size();
     });
     run("round_trip", [&](auto) {
-        return server.dispatch(session, mcp::parse_message(bytes))->dump().size();
+        return server.dispatch(session, mcp::parse_message(bytes))
+            ->dump()
+            .size();
     });
     run("serialize_result", [&](auto) {
         return mcp::ToolResult::structured(encoded).json().dump().size();
     });
     run("dispatch_list", [&](auto) {
-        return server.dispatch(session, listing)->at("result").at("tools").size();
+        return server.dispatch(session, listing)
+            ->at("result")
+            .at("tools")
+            .size();
     });
 }
 
-struct Number { int value; };
+struct Number {
+    int value;
+};
 
 Batch make_batch(std::size_t count) {
     Batch batch{"sensor-array", {}};
     batch.items.reserve(count);
-    for (std::size_t i = 0; i < count; ++i)
-        batch.items.push_back({"sensor-" + std::to_string(i), {-1, 0, 1, 1000}});
+    for (std::size_t i = 0; i < count; ++i) {
+        batch.items.push_back(
+            {"sensor-" + std::to_string(i), {-1, 0, 1, 1000}});
+    }
     return batch;
 }
 
-std::size_t sample_count(const char* value) {
+std::size_t sample_count(const char *value) {
     const std::string_view text(value);
     std::size_t result = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), result);
-    if (error != std::errc{} || end != text.data() + text.size() || result == 0 || result > 1000)
+    const auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), result);
+    if (error != std::errc{} || end != text.data() + text.size() ||
+        result == 0 || result > 1000) {
         throw std::invalid_argument("samples must be between 1 and 1000");
+    }
     return result;
 }
 
 } // namespace
 
-template<>
-struct mcp::reflect<Number> {
-    inline static const auto fields = std::tuple{mcp::field<&Number::value>("value")};
+template <> struct mcp::reflect<Number> {
+    inline static const auto fields =
+        std::tuple{mcp::field<&Number::value>("value")};
 };
 
 namespace {
 
 void verify_sax_reader() {
     const std::array<std::string_view, 6> inputs{
-        R"({"value":2.0})", R"({"value":2147483648})", R"({"value":true})",
-        R"({"value":0,"v\u0061lue":1})", R"({"value":0} {})", "{\"value\":\"\xff\"}",
+        R"({"value":2.0})",  R"({"value":2147483648})",
+        R"({"value":true})", R"({"value":0,"v\u0061lue":1})",
+        R"({"value":0} {})", "{\"value\":\"\xff\"}",
     };
-    const auto try_decode = [](auto&& decode) -> std::optional<int> {
-        try { return decode().value; }
-        catch (const mcp::ParseError&) { return std::nullopt; }
-        catch (const mcp::ValidationError&) { return std::nullopt; }
+    const auto try_decode = [](auto &&decode) -> std::optional<int> {
+        try {
+            return decode().value;
+        } catch (const mcp::ParseError &) {
+            return std::nullopt;
+        } catch (const mcp::ValidationError &) {
+            return std::nullopt;
+        }
     };
     for (const auto bytes : inputs) {
-        const auto reference = try_decode([&] { return mcp::decode<Number>(mcp::parse_message(bytes)); });
-        const auto direct = try_decode([&] { return benchmark_sax::decode<Number>(bytes); });
-        if (direct != reference) throw std::runtime_error("SAX reader disagreed with the reference decoder");
+        const auto reference = try_decode(
+            [&] { return mcp::decode<Number>(mcp::parse_message(bytes)); });
+        const auto direct =
+            try_decode([&] { return benchmark_sax::decode<Number>(bytes); });
+        if (direct != reference) {
+            throw std::runtime_error(
+                "SAX reader disagreed with the reference decoder");
+        }
     }
     const auto nested = std::string(70, '[') + "0" + std::string(70, ']');
-    const auto rejects_depth = [&](auto&& parse) {
-        try { parse(nested); }
-        catch (const mcp::ParseError&) { return true; }
+    const auto rejects_depth = [&](auto &&parse) {
+        try {
+            parse(nested);
+        } catch (const mcp::ParseError &) {
+            return true;
+        }
         return false;
     };
     if (!rejects_depth([](auto input) { (void)mcp::parse_message(input); }) ||
-        !rejects_depth([](auto input) { (void)benchmark_sax::decode<Number>(input); }))
-        throw std::runtime_error("SAX reader depth limit disagreed with the reference decoder");
+        !rejects_depth(
+            [](auto input) { (void)benchmark_sax::decode<Number>(input); })) {
+        throw std::runtime_error(
+            "SAX reader depth limit disagreed with the reference decoder");
+    }
 }
 
 int serve(std::string_view transport) {
@@ -235,7 +312,9 @@ int serve(std::string_view transport) {
     add_echo<Number>(*server, "echo_number");
     add_echo<Batch>(*server, "echo_batch");
 
-    if (transport == "--stdio") return mcp::run_stdio(*server);
+    if (transport == "--stdio") {
+        return mcp::run_stdio(*server);
+    }
 #ifdef MCP_BENCH_HTTP
     if (transport == "--http") {
         httplib::Server http;
@@ -243,7 +322,9 @@ int serve(std::string_view transport) {
         http.set_keep_alive_max_count(1000000);
         mcp::HttpTransport(server).mount(http);
         const auto port = http.bind_to_any_port("127.0.0.1");
-        if (port <= 0) throw std::runtime_error("could not bind a loopback port");
+        if (port <= 0) {
+            throw std::runtime_error("could not bind a loopback port");
+        }
         std::cerr << "MCP_HTTP_PORT=" << port << '\n' << std::flush;
         return http.listen_after_bind() ? EXIT_SUCCESS : EXIT_FAILURE;
     }
@@ -253,30 +334,38 @@ int serve(std::string_view transport) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char **argv) {
     try {
-        if (argc == 2 && (std::string_view(argv[1]) == "--stdio" || std::string_view(argv[1]) == "--http"))
+        if (argc == 2 && (std::string_view(argv[1]) == "--stdio" ||
+                          std::string_view(argv[1]) == "--http")) {
             return serve(argv[1]);
-        if (argc > 2) throw std::invalid_argument("usage: mcp_server_bench [samples | --stdio | --http]");
+        }
+        if (argc > 2) {
+            throw std::invalid_argument(
+                "usage: mcp_server_bench [samples | --stdio | --http]");
+        }
         const auto samples = argc == 2 ? sample_count(argv[1]) : 25;
         verify_sax_reader();
-        std::cout << "workload,operation,request_bytes,warmup,iterations,samples,"
+        std::cout
+            << "workload,operation,request_bytes,warmup,iterations,samples,"
 #ifdef MCP_BENCH_ALLOCATIONS
-                  << "cpp_allocations_per_op,cpp_allocated_bytes_per_op\n"
+            << "cpp_allocations_per_op,cpp_allocated_bytes_per_op\n"
 #else
-                  << "p50_ns_per_op,p95_ns_per_op\n"
+            << "p50_ns_per_op,p95_ns_per_op\n"
 #endif
-                  << std::fixed << std::setprecision(2);
-        std::move_only_function<unsigned(unsigned)> callback = [](unsigned value) { return value + 1; };
+            << std::fixed << std::setprecision(2);
+        std::move_only_function<unsigned(unsigned)> callback =
+            [](unsigned value) { return value + 1; };
         measure("trivial", "callback", 0, 100000, samples, [&](std::size_t i) {
             return callback(static_cast<unsigned>(i));
         });
-        benchmark("trivial", Number{42}, 4000, samples, [](Number value) { return value.value; });
+        benchmark("trivial", Number{42}, 4000, samples,
+                  [](Number value) { return value.value; });
         benchmark("small", make_batch(1), 2000, samples, batch_count);
         benchmark("medium", make_batch(32), 500, samples, batch_count);
         benchmark("large", make_batch(512), 40, samples, batch_count);
         return EXIT_SUCCESS;
-    } catch (const std::exception& error) {
+    } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;
     }

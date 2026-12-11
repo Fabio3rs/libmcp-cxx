@@ -73,12 +73,16 @@ function(mcp_configure_library target component)
   add_library(mcp::${component} ALIAS ${target})
 endfunction()
 
-add_library(mcp_core ${_mcp_library_type} src/server.cpp src/client.cpp src/schema_compatibility.cpp)
+add_library(mcp_core ${_mcp_library_type} src/server.cpp src/client.cpp src/schema_compatibility.cpp src/tasks.cpp)
 mcp_configure_library(mcp_core core)
 target_link_libraries(mcp_core PUBLIC
   "$<BUILD_INTERFACE:nlohmann_json::nlohmann_json>"
   "$<INSTALL_INTERFACE:mcp_cpp_deps::json>"
   Threads::Threads)
+
+if(WIN32)
+  target_link_libraries(mcp_core PRIVATE bcrypt)
+endif()
 
 add_library(mcp_stdio ${_mcp_library_type} src/stdio.cpp)
 mcp_configure_library(mcp_stdio stdio)
@@ -113,7 +117,7 @@ if(MCP_ENABLE_HTTP)
     endif()
     target_compile_definitions(mcp_http PUBLIC
       "_WIN32_WINNT=${MCP_HTTP_WINDOWS_TARGET}" "WINVER=${MCP_HTTP_WINDOWS_TARGET}")
-    target_link_libraries(mcp_http PUBLIC ws2_32 PRIVATE bcrypt)
+    target_link_libraries(mcp_http PUBLIC ws2_32)
   endif()
 endif()
 

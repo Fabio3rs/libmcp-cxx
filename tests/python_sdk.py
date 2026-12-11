@@ -186,6 +186,19 @@ async def open_session(connection):
             yield session
 
 
+async def modern_tools(connection):
+    async with connection as streams:
+        async with ClientSession(*streams, read_timeout_seconds=5) as session:
+            discovery = await session.discover()
+            assert "2026-07-28" in discovery.supported_versions
+            listing = await session.list_tools()
+            tool = next(item for item in listing.tools if item.name == "sum")
+            assert tool.output_schema["type"] == "integer"
+            result = await call(session, "sum", {"a": 19, "b": 23})
+            assert result.structured_content == 42
+            assert result.content[0].text == "42"
+
+
 async def run_matrix(connection):
     async with open_session(connection) as session:
         await matrix(session)
@@ -299,6 +312,7 @@ def main():
         return
 
     asyncio.run(run_matrix(connect()))
+    asyncio.run(modern_tools(connect()))
 
     operands = st.one_of(
         st.integers(INT32_MIN - 1024, INT32_MIN - 1),

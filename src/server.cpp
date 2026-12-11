@@ -1,11 +1,13 @@
-#include <mcp/server.hpp>
 #include <mcp/protocol.hpp>
+#include <mcp/server.hpp>
 #include <mcp/tool.hpp>
 #include <mcp/types.hpp>
 #include <mcp/validation_error.hpp>
 
 #include "protocol_messages.hpp"
+#include "schema_children.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <exception>
@@ -27,69 +29,134 @@ namespace mcp {
 namespace {
 namespace protocol = detail::protocol;
 
-bool named_object_schema(const Json& schema) {
-    return schema.is_object() && schema.contains("type") && schema["type"] == "object";
+bool named_object_schema(const Json &schema) {
+    return schema.is_object() && schema.contains("type") &&
+           schema.at("type") == "object";
 }
-bool valid_tool_name(std::string_view name) {
-    if (name.empty() || name.size() > 128) return false;
-    for (const unsigned char c : name) {
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) return false;
+// An anonymous schema moves under properties/value in the legacy envelope.
+// Fragment-only JSON pointers in that resource follow it. A nested $id starts
+// a separate schema resource with its own base for reference resolution.
+void rebase_output_references(Json &schema) {
+    if (!schema.is_object() || schema.contains("$id")) {
+        return;
     }
-    return true;
+    for (const auto *keyword : {"$ref", "$dynamicRef", "$recursiveRef"}) {
+        const auto reference = schema.find(keyword);
+        if (reference == schema.end() || !reference->is_string()) {
+            continue;
+        }
+        auto &uri = reference->get_ref<std::string &>();
+        if (uri == "#" || uri.empty()) {
+            uri = "#/properties/value";
+        } else if (uri.starts_with("#/") || uri.starts_with("#%2f") ||
+                   uri.starts_with("#%2F")) {
+            uri.insert(1, "/properties/value");
+        }
+    }
+    detail::visit_subschemas(schema,
+                             [](Json &child, std::optional<std::string_view>) {
+                                 rebase_output_references(child);
+                                 return true;
+                             });
+}
+
+Json legacy_raw_output_schema(Json semantic) {
+    Json envelope{
+        {"type", "object"},
+        {"required", {"value"}},
+        {"additionalProperties", false},
+    };
+    if (semantic.contains("$schema") && !semantic.contains("$id")) {
+        envelope.emplace("$schema", std::move(semantic.at("$schema")));
+        semantic.erase("$schema");
+    }
+    rebase_output_references(semantic);
+    envelope.emplace("properties", Json{{"value", std::move(semantic)}});
+    return envelope;
+}
+
+bool valid_tool_name(std::string_view name) {
+    constexpr std::size_t max_tool_name_bytes = 128;
+    if (name.empty() || name.size() > max_tool_name_bytes) {
+        return false;
+    }
+    return std::ranges::all_of(name, [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+    });
 }
 
 std::vector<Content> single_text_content(std::string text) {
     std::vector<Content> content;
-    content.emplace_back(TextContent{std::move(text)});
+    content.emplace_back(TextContent{.text = std::move(text)});
     return content;
 }
 
+struct TaskCapabilityRequired : std::exception {};
+
 class MessageDomBuilder {
-public:
+  public:
     explicit MessageDomBuilder(std::size_t max_depth) : max_depth_(max_depth) {}
 
     bool null() { return scalar(nullptr); }
     bool boolean(bool value) { return scalar(value); }
     bool number_integer(Json::number_integer_t value) { return scalar(value); }
-    bool number_unsigned(Json::number_unsigned_t value) { return scalar(value); }
-    bool number_float(Json::number_float_t value, const Json::string_t&) { return scalar(value); }
-    bool string(Json::string_t& value) { return scalar(std::move(value)); }
-    bool binary(Json::binary_t& value) { return scalar(std::move(value)); }
+    bool number_unsigned(Json::number_unsigned_t value) {
+        return scalar(value);
+    }
+    bool number_float(Json::number_float_t value,
+                      const Json::string_t & /*unused*/) {
+        return scalar(value);
+    }
+    bool string(Json::string_t &value) { return scalar(std::move(value)); }
+    bool binary(Json::binary_t &value) { return scalar(std::move(value)); }
 
-    bool start_object(std::size_t) { return start(Json::object()); }
-    bool start_array(std::size_t) { return start(Json::array()); }
+    bool start_object(std::size_t /*unused*/) { return start(Json::object()); }
+    bool start_array(std::size_t /*unused*/) { return start(Json::array()); }
     bool end_object() { return end(); }
     bool end_array() { return end(); }
 
-    bool key(Json::string_t& name) {
+    bool key(Json::string_t &name) {
         check_depth();
-        auto& frame = frames_.back();
-        auto [entry, inserted] = frame.container->emplace(std::move(name), nullptr);
-        if (!inserted) throw ParseError("Duplicate JSON object key");
+        auto &frame = frames_.back();
+        auto [entry, inserted] =
+            frame.container->emplace(std::move(name), nullptr);
+        if (!inserted) {
+            throw ParseError("Duplicate JSON object key");
+        }
         frame.member = &entry.value();
         return true;
     }
 
-    bool parse_error(std::size_t, const std::string&, const Json::exception&) const { return false; }
+    [[nodiscard]] bool parse_error(std::size_t /*unused*/,
+                                   const std::string & /*unused*/,
+                                   const Json::exception & /*unused*/) const {
+        return false;
+    }
 
     Json finish() && { return std::move(result_); }
 
-private:
+  private:
     struct Frame {
-        Json* container;
-        Json* member = nullptr;
+        Json *container;
+        Json *member = nullptr;
     };
 
     void check_depth() const {
-        if (frames_.size() > max_depth_) throw ParseError("Maximum JSON nesting depth exceeded");
+        if (frames_.size() > max_depth_) {
+            throw ParseError("Maximum JSON nesting depth exceeded");
+        }
     }
 
-    Json& append(Json value) {
+    Json &append(Json value) {
         check_depth();
-        if (frames_.empty()) return result_ = std::move(value);
-        auto& frame = frames_.back();
-        if (frame.container->is_array()) return frame.container->emplace_back(std::move(value));
+        if (frames_.empty()) {
+            return result_ = std::move(value);
+        }
+        auto &frame = frames_.back();
+        if (frame.container->is_array()) {
+            return frame.container->emplace_back(std::move(value));
+        }
         return *std::exchange(frame.member, nullptr) = std::move(value);
     }
 
@@ -99,9 +166,9 @@ private:
     }
 
     bool start(Json value) {
-        auto& container = append(std::move(value));
+        auto &container = append(std::move(value));
         // A parent receives no more elements until this container is closed.
-        frames_.push_back({&container});
+        frames_.push_back({.container = &container});
         return true;
     }
 
@@ -114,26 +181,42 @@ private:
     std::vector<Frame> frames_;
     std::size_t max_depth_;
 };
-}
+} // namespace
 
 struct ToolResult::State {
     State(std::vector<Content> items, bool error, std::optional<Json> object)
-        : content(std::move(items)), is_error(error), structured(std::move(object)) {}
+        : content(std::move(items)), is_error(error),
+          structured(std::move(object)) {}
 
     const std::vector<Content> content;
     const bool is_error;
     std::optional<Json> structured;
+    std::optional<Json> task;
     std::once_flag wire_once;
     Json wire;
 };
 
-ToolResult::ToolResult(std::vector<Content> content, bool is_error, std::optional<Json> structured)
-    : state_(std::make_shared<State>(std::move(content), is_error, std::move(structured))) {}
+ToolResult::ToolResult(std::vector<Content> content, bool is_error,
+                       std::optional<Json> structured)
+    : state_(std::make_shared<State>(std::move(content), is_error,
+                                     std::move(structured))) {}
 
 ToolResult ToolResult::structured(Json object) {
-    if (!object.is_object()) throw std::invalid_argument("structuredContent must be an object");
-    auto text = object.dump();
-    return ToolResult(single_text_content(std::move(text)), false, std::move(object));
+    return structured(std::move(object), default_protocol_version);
+}
+
+ToolResult ToolResult::structured(Json value, ProtocolVersion version) {
+    if (version == ProtocolVersion::v2025_11_25 && !value.is_object()) {
+        throw std::invalid_argument("structuredContent must be an object");
+    }
+    auto text = value.dump();
+    return {single_text_content(std::move(text)), false, std::move(value)};
+}
+
+ToolResult ToolResult::deferred(Json snapshot) {
+    ToolResult result({}, false, std::nullopt);
+    result.state_->task = std::move(snapshot);
+    return result;
 }
 
 ToolResult ToolResult::text(std::string text) {
@@ -144,11 +227,12 @@ ToolResult ToolResult::error(std::string text) {
     return from_content(single_text_content(std::move(text)), true);
 }
 
-ToolResult ToolResult::from_content(std::vector<Content> content, bool is_error) {
-    return ToolResult(std::move(content), is_error, std::nullopt);
+ToolResult ToolResult::from_content(std::vector<Content> content,
+                                    bool is_error) {
+    return {std::move(content), is_error, std::nullopt};
 }
 
-const std::vector<Content>& ToolResult::content() const noexcept {
+const std::vector<Content> &ToolResult::content() const noexcept {
     static const std::vector<Content> empty;
     return state_ ? state_->content : empty;
 }
@@ -162,17 +246,23 @@ bool ToolResult::has_structured_content() const noexcept {
 }
 
 Json ToolResult::wire_content() const {
-    if (!state_) return nullptr;
+    if (!state_) {
+        return nullptr;
+    }
     auto items = Json::array();
-    for (const auto& item : content()) {
-        items.push_back(std::visit([](const auto& value) { return protocol::write_content(value); }, item));
+    for (const auto &item : content()) {
+        items.push_back(std::visit(
+            [](const auto &value) { return protocol::write_content(value); },
+            item));
     }
     return {{"content", std::move(items)}, {"isError", is_error()}};
 }
 
 Json ToolResult::to_wire() const & {
     auto result = wire_content();
-    if (state_ && state_->structured) result["structuredContent"] = *state_->structured;
+    if (state_ && state_->structured) {
+        result.emplace("structuredContent", *state_->structured);
+    }
     return result;
 }
 
@@ -181,29 +271,39 @@ Json ToolResult::to_wire() && {
     if (state_ && state_->structured) {
         // Only the dispatcher consumes its local result. A copy retained by
         // the callback must keep both its payload and its JSON projection.
-        if (state_.use_count() == 1) result["structuredContent"] = std::move(*state_->structured);
-        else result["structuredContent"] = *state_->structured;
+        if (state_.use_count() == 1) {
+            result.emplace("structuredContent", std::move(*state_->structured));
+        } else {
+            result.emplace("structuredContent", *state_->structured);
+        }
     }
     return result;
 }
 
-const Json& ToolResult::json() const {
+const Json &ToolResult::json() const {
     static const Json empty;
-    if (!state_) return empty;
+    if (!state_) {
+        return empty;
+    }
     std::call_once(state_->wire_once, [this] { state_->wire = to_wire(); });
     return state_->wire;
 }
 
 Json rpc_error(Json id, int code, std::string message) {
-    return {{"jsonrpc", "2.0"}, {"id", std::move(id)},
-            {"error", {{"code", code}, {"message", std::move(message)}}}};
+    return {
+        {"jsonrpc", "2.0"},
+        {"id", std::move(id)},
+        {"error", {{"code", code}, {"message", std::move(message)}}},
+    };
 }
 
 Json parse_message(std::string_view bytes, std::size_t max_depth) {
     try {
         MessageDomBuilder builder(max_depth);
-        if (Json::sax_parse(bytes.begin(), bytes.end(), &builder)) return std::move(builder).finish();
-    } catch (const Json::exception&) {
+        if (Json::sax_parse(bytes.begin(), bytes.end(), &builder)) {
+            return std::move(builder).finish();
+        }
+    } catch (const Json::exception &) {
         throw ParseError("Invalid JSON message");
     }
     throw ParseError("Invalid JSON message");
@@ -215,164 +315,569 @@ struct Server::Impl {
         ToolDefinition::ContextHandler handler;
         const ToolExecution execution;
         std::mutex mutex;
-        Entry(protocol::ToolDescriptor tool, ToolDefinition::ContextHandler fn, ToolExecution policy)
-            : descriptor(std::move(tool)), handler(std::move(fn)), execution(policy) {}
+        Entry(protocol::ToolDescriptor tool, ToolDefinition::ContextHandler fn,
+              ToolExecution policy)
+            : descriptor(std::move(tool)), handler(std::move(fn)),
+              execution(policy) {}
 
-        ToolResult invoke(const RequestContext& context, const Json& arguments) {
-            if (execution == ToolExecution::Concurrent) return handler(context, arguments);
+        ToolResult invoke(const RequestContext &context,
+                          const Json &arguments) {
+            if (execution == ToolExecution::Concurrent) {
+                return handler(context, arguments);
+            }
             // Serialized callbacks cannot recursively call their own tool.
-            std::lock_guard lock(mutex);
+            std::scoped_lock lock(mutex);
             return handler(context, arguments);
         }
     };
+    struct Resource {
+        Json descriptor;
+        ResourceReader read;
+        std::mutex mutex;
+        Resource(Json info, ResourceReader reader)
+            : descriptor(std::move(info)), read(std::move(reader)) {}
+    };
+    std::map<std::string, std::unique_ptr<Resource>, std::less<>> resources;
     std::string name, version;
+    std::shared_ptr<TaskStore> tasks;
+    const ToolRegistration registration;
+    std::atomic<bool> serving = false;
     mutable std::shared_mutex registry_mutex;
     std::map<std::string, std::unique_ptr<Entry>, std::less<>> tools;
+    Entry *find_tool(std::string_view name) const {
+        std::shared_lock lock(registry_mutex, std::defer_lock);
+        if (!sealed.load(std::memory_order_acquire)) {
+            lock.lock();
+        }
+        const auto it = tools.find(name);
+        return it == tools.end() ? nullptr : it->second.get();
+    }
     // Published under registry_mutex after the last possible insertion.
     mutable std::atomic<bool> sealed = false;
-    Impl(std::string n, std::string v) : name(std::move(n)), version(std::move(v)) {}
+    Impl(std::string n, std::string v, ToolRegistration policy)
+        : name(std::move(n)), version(std::move(v)), registration(policy) {}
 };
 
 Server::Server(std::string name, std::string version)
-    : impl_(std::make_unique<Impl>(std::move(name), std::move(version))) {
-    if (impl_->name.empty() || impl_->version.empty())
+    : Server(std::move(name), std::move(version),
+             ToolRegistration::before_serving) {}
+
+Server::Server(std::string name, std::string version,
+               ToolRegistration registration)
+    : impl_(std::make_unique<Impl>(std::move(name), std::move(version),
+                                   registration)) {
+    if (impl_->name.empty() || impl_->version.empty()) {
         throw std::invalid_argument("Server name and version cannot be empty");
+    }
 }
 Server::~Server() = default;
-Server::Server(Server&&) noexcept = default;
-Server& Server::operator=(Server&&) noexcept = default;
+Server::Server(Server &&) noexcept = default;
+Server &Server::operator=(Server &&) noexcept = default;
 
-Server& Server::add_raw_tool(std::string name, std::string description, Json input,
-                              Handler handler, std::optional<Json> output) {
-    return add_tool(ToolDefinition(std::move(name), std::move(input), std::move(handler), std::move(output))
+void Server::enable_tasks(std::shared_ptr<TaskStore> store) {
+    if (!store) {
+        throw std::invalid_argument("A task store is required");
+    }
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->tasks || impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error(
+            "Configure the task store once before serving requests");
+    }
+    impl_->tasks = std::move(store);
+}
+
+Server &Server::add_task_tool(std::string name, std::string description,
+                              Json input_schema, TaskStarter start) {
+    if (!start) {
+        throw std::invalid_argument("Missing task starter");
+    }
+    std::shared_ptr<TaskStore> store;
+    {
+        std::shared_lock lock(impl_->registry_mutex);
+        store = impl_->tasks;
+    }
+    if (!store) {
+        throw std::logic_error(
+            "Configure a task store before registering task tools");
+    }
+    auto handler = [store,
+                    start = std::move(start)](const RequestContext &context,
+                                              const Json &arguments) mutable {
+        if (!context.client_capabilities ||
+            !protocol::supports_tasks(*context.client_capabilities)) {
+            throw TaskCapabilityRequired{};
+        }
+        auto task = store->create();
+        auto seed = store->snapshot(task);
+        try {
+            start(task, context, arguments);
+        } catch (const ToolError &error) {
+            (void)task.complete(ToolResult::error(error.what()));
+        } catch (...) {
+            (void)task.fail(detail::protocol::error_code::internal_error,
+                            "Task starter failed");
+        }
+        return ToolResult::deferred(std::move(seed));
+    };
+    return add_tool(ToolDefinition::contextual(std::move(name),
+                                               std::move(input_schema),
+                                               std::move(handler))
                         .description(std::move(description)));
 }
 
-Server& Server::add_tool(ToolDefinition tool) {
+Server &Server::add_resource(ResourceLink descriptor, ResourceReader read) {
+    if (descriptor.name.empty() || descriptor.uri.empty() || !read) {
+        throw std::invalid_argument("Resource requires a name, URI and reader");
+    }
+    auto info = protocol::write_content(descriptor);
+    info.erase("type");
+    auto resource =
+        std::make_unique<Impl::Resource>(std::move(info), std::move(read));
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load(std::memory_order_relaxed) ||
+        impl_->sealed.load(std::memory_order_relaxed)) {
+        throw std::logic_error("Register resources before serving requests");
+    }
+    if (!impl_->resources
+             .try_emplace(std::move(descriptor.uri), std::move(resource))
+             .second) {
+        throw std::invalid_argument("Duplicate resource URI");
+    }
+    return *this;
+}
+
+Server &Server::add_raw_tool(std::string name, std::string description,
+                             Json input, Handler handler,
+                             std::optional<Json> output) {
+    return add_tool(ToolDefinition(std::move(name), std::move(input),
+                                   std::move(handler), std::move(output))
+                        .description(std::move(description)));
+}
+
+Server &Server::add_tool(ToolDefinition tool) {
     return register_tools(std::span(&tool, 1));
 }
 
-Server& Server::add_tools(ToolGroup group) {
+Server &Server::add_tools(ToolGroup group) {
     return register_tools(group.tools_);
 }
 
-Server& Server::register_tools(std::span<ToolDefinition> tools) {
+Server &Server::register_tools(std::span<ToolDefinition> tools) {
     decltype(impl_->tools) prepared;
-    for (auto& tool : tools) {
-        if (!valid_tool_name(tool.name_)) throw std::invalid_argument("Invalid tool name");
-        if (!tool.handler_) throw std::invalid_argument("Empty tool handler");
-        if (!named_object_schema(tool.input_)) throw std::invalid_argument("inputSchema must describe an object");
-        if (tool.output_ && !named_object_schema(*tool.output_)) {
-            throw std::invalid_argument("outputSchema must describe an object");
+    for (auto &tool : tools) {
+        if (!valid_tool_name(tool.name_)) {
+            throw std::invalid_argument("Invalid tool name");
         }
-        if (prepared.contains(tool.name_)) throw std::invalid_argument("Duplicate tool name: " + tool.name_);
+        if (!tool.handler_) {
+            throw std::invalid_argument("Empty tool handler");
+        }
+        if (!named_object_schema(tool.input_)) {
+            throw std::invalid_argument("inputSchema must describe an object");
+        }
+        if (tool.output_ && !tool.output_->is_object()) {
+            throw std::invalid_argument("outputSchema must be a schema object");
+        }
+        if (tool.legacy_value_envelope_ &&
+            (!tool.output_ || !named_object_schema(*tool.output_) ||
+             !tool.output_->contains("properties") ||
+             !tool.output_->at("properties").contains("value"))) {
+            throw std::invalid_argument(
+                "Expected the legacy value envelope schema");
+        }
+        std::optional<Json> raw_legacy_schema;
+        if (tool.output_ && !named_object_schema(*tool.output_)) {
+            raw_legacy_schema = legacy_raw_output_schema(*tool.output_);
+        }
+        if (prepared.contains(tool.name_)) {
+            throw std::invalid_argument("Duplicate tool name: " + tool.name_);
+        }
 
-        protocol::ToolDescriptor descriptor{tool.name_, std::move(tool.description_), std::move(tool.title_),
-                                            std::move(tool.input_), std::move(tool.output_),
-                                            std::move(tool.annotations_)};
+        protocol::ToolDescriptor descriptor{
+            .name = tool.name_,
+            .description = std::move(tool.description_),
+            .title = std::move(tool.title_),
+            .input_schema = std::move(tool.input_),
+            .output_schema = std::move(tool.output_),
+            .annotations = std::move(tool.annotations_),
+            .legacy_value_envelope = tool.legacy_value_envelope_,
+            .raw_legacy_schema = std::move(raw_legacy_schema),
+        };
         prepared.emplace(std::move(tool.name_),
-                         std::make_unique<Impl::Entry>(std::move(descriptor), std::move(tool.handler_), tool.execution_));
+                         std::make_unique<Impl::Entry>(std::move(descriptor),
+                                                       std::move(tool.handler_),
+                                                       tool.execution_));
     }
 
     std::unique_lock lock(impl_->registry_mutex);
-    if (impl_->sealed.load(std::memory_order_relaxed)) throw std::logic_error("Register tools before serving requests");
-    for (const auto& entry : prepared) {
-        if (impl_->tools.contains(entry.first)) throw std::invalid_argument("Duplicate tool name: " + entry.first);
+    if (impl_->sealed.load(std::memory_order_relaxed)) {
+        throw std::logic_error("Register tools before serving requests");
+    }
+    for (const auto &entry : prepared) {
+        if (impl_->tools.contains(entry.first)) {
+            throw std::invalid_argument("Duplicate tool name: " + entry.first);
+        }
     }
     impl_->tools.merge(prepared);
     return *this;
 }
 
 void Server::seal() const {
-    if (impl_->sealed.load(std::memory_order_acquire)) return;
+    if (impl_->sealed.load(std::memory_order_acquire)) {
+        return;
+    }
     std::unique_lock lock(impl_->registry_mutex);
     impl_->sealed.store(true, std::memory_order_release);
 }
 
-Json Server::list_tools() const {
+void Server::begin_serving() const {
+    if (impl_->registration == ToolRegistration::before_serving) {
+        seal();
+    } else if (!impl_->serving.load(std::memory_order_acquire)) {
+        std::unique_lock lock(impl_->registry_mutex);
+        impl_->serving.store(true, std::memory_order_release);
+    }
+}
+
+const Json *Server::tool_input_schema(std::string_view name) const {
+    const auto *entry = impl_->find_tool(name);
+    return (entry != nullptr) ? &entry->descriptor.input_schema : nullptr;
+}
+
+Json Server::list_tools() const { return list_tools(default_protocol_version); }
+
+Json Server::list_tools(ProtocolVersion version) const {
     protocol::ListToolsResult result;
     {
         std::shared_lock lock(impl_->registry_mutex, std::defer_lock);
-        if (!impl_->sealed.load(std::memory_order_acquire)) lock.lock();
+        if (!impl_->sealed.load(std::memory_order_acquire)) {
+            lock.lock();
+        }
         result.tools.reserve(impl_->tools.size());
-        for (const auto& [name, entry] : impl_->tools) result.tools.emplace_back(entry->descriptor);
+        for (const auto &[name, entry] : impl_->tools) {
+            result.tools.emplace_back(entry->descriptor);
+        }
     }
     // Entries are immutable and registration only inserts new entries.
-    return protocol::write_result(result);
+    return protocol::write_result(result, version);
 }
 
-std::optional<Json> Server::dispatch(Session& session, const Json& request) const {
+std::optional<Json> Server::dispatch(Session &session,
+                                     const Json &request) const {
     return dispatch(session, request, {});
 }
 
-std::optional<Json> Server::dispatch(Session& session, const Json& request, std::stop_token stop_token) const {
-    seal();
+std::optional<Json> Server::dispatch(Session &session, const Json &request,
+                                     std::stop_token stop_token) const {
+    begin_serving();
     const auto message = protocol::read_envelope(request);
-    if (const auto* error = std::get_if<protocol::RpcError>(&message))
-        return rpc_error(error->id ? protocol::write_id(*error->id) : Json(nullptr),
+    if (const auto *error = std::get_if<protocol::RpcError>(&message)) {
+        return rpc_error(error->id ? protocol::write_id(*error->id)
+                                   : Json(nullptr),
                          error->code, std::string(error->message));
-    if (const auto* notification = std::get_if<protocol::Notification>(&message)) {
+    }
+    if (const auto *notification =
+            std::get_if<protocol::Notification>(&message)) {
         if (notification->operation.method == protocol::Method::initialized &&
-            notification->operation.params.is_object() && session.phase == Session::Phase::initialized)
+            notification->operation.params.is_object() &&
+            session.phase == Session::Phase::initialized) {
             session.phase = Session::Phase::ready;
+        }
         return std::nullopt;
     }
-    const auto* call = std::get_if<protocol::Request>(&message);
-    if (!call) return std::nullopt; // The server does not issue requests yet.
+    const auto *call = std::get_if<protocol::Request>(&message);
+    if (call == nullptr) {
+        return std::nullopt; // The server does not issue requests yet.
+    }
 
-    const auto& [method, method_name, params] = call->operation;
-    const auto& id = call->id;
+    const auto &[method, method_name, params] = call->operation;
+    const auto &id = call->id;
     const auto fail = [&id](int code, std::string message) {
         return rpc_error(protocol::write_id(id), code, std::move(message));
     };
-    if (!params.is_object()) return fail(-32602, "params must be an object");
-    if (method == protocol::Method::ping) return protocol::write_success(id, Json::object());
-    if (method == protocol::Method::initialize) {
-        if (session.phase != Session::Phase::fresh) return fail(-32600, "Session already initialized");
+    if (!params.is_object()) {
+        return fail(detail::protocol::error_code::invalid_params,
+                    "params must be an object");
+    }
+    const auto meta = params.find("_meta");
+    const bool modern =
+        method == protocol::Method::discover ||
+        (meta != params.end() && meta->contains(protocol::version_key));
+    const Json *capabilities = nullptr;
+    const Json *client_info = nullptr;
+    if (modern) {
+        if (session.phase != Session::Phase::fresh) {
+            return fail(detail::protocol::error_code::invalid_request,
+                        "Modern request on an initialized legacy session");
+        }
+        if (meta == params.end() || !meta->is_object()) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "Modern requests require _meta");
+        }
+        const auto *requested =
+            protocol::read_string(*meta, protocol::version_key);
+        if (requested == nullptr) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "Missing protocol version");
+        }
+        if (*requested != protocol_version_name(ProtocolVersion::v2026_07_28)) {
+            auto reply = fail(detail::protocol::error_code::unsupported_version,
+                              "Unsupported protocol version");
+            reply.at("error").emplace(
+                "data", Json{
+                            {"requested", *requested},
+                            {"supported", protocol::supported_versions()},
+                        });
+            return reply;
+        }
+        const auto caps = meta->find(protocol::capabilities_key);
+        if (caps == meta->end() || !caps->is_object()) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "clientCapabilities must be an object");
+        }
+        capabilities = &*caps;
+        const auto extensions = caps->find("extensions");
+        if (extensions != caps->end() &&
+            (!extensions->is_object() ||
+             !std::ranges::all_of(*extensions, [](const Json &settings) {
+                 return settings.is_object();
+             }))) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "extensions must map identifiers to settings objects");
+        }
+        if (const auto info = meta->find(protocol::client_info_key);
+            info != meta->end()) {
+            if (!protocol::read_implementation(*info)) {
+                return fail(detail::protocol::error_code::invalid_params,
+                            "Invalid clientInfo");
+            }
+            client_info = &*info;
+        }
+    }
+    const auto success = [&](Json result, std::string_view type = "complete") {
+        if (modern) {
+            if (method == protocol::Method::discover ||
+                method == protocol::Method::list_tools ||
+                method == protocol::Method::list_resources ||
+                method == protocol::Method::read_resource) {
+                result.emplace("ttlMs", 0);
+                result.emplace("cacheScope", "private");
+            }
+            result.get_ref<Json::object_t &>().insert_or_assign("resultType",
+                                                                type);
+            auto &meta_object = *result.emplace("_meta", Json::object()).first;
+            meta_object.get_ref<Json::object_t &>().insert_or_assign(
+                std::string(protocol::server_info_key),
+                protocol::write_implementation(
+                    {.name = impl_->name, .version = impl_->version}));
+        }
+        return protocol::write_success(id, std::move(result));
+    };
+    if (method == protocol::Method::discover) {
+        Json advertised{{"tools", Json::object()}};
+        if (impl_->tasks) {
+            advertised.emplace("extensions",
+                               protocol::task_capabilities().at("extensions"));
+        }
+        if (!impl_->resources.empty()) {
+            advertised.emplace("resources", Json::object());
+        }
+        return success({
+            {"supportedVersions", protocol::supported_versions()},
+            {"capabilities", std::move(advertised)},
+        });
+    }
+    if (!modern && method == protocol::Method::ping) {
+        return protocol::write_success(id, Json::object());
+    }
+    if (!modern && method == protocol::Method::initialize) {
+        if (session.phase != Session::Phase::fresh) {
+            return fail(detail::protocol::error_code::invalid_request,
+                        "Session already initialized");
+        }
         const auto initialize = protocol::read_initialize(params);
-        if (!initialize)
-            return fail(-32602, "initialize requires protocolVersion, capabilities and clientInfo");
-        const auto version = parse_protocol_version(initialize->requested_version).value_or(default_protocol_version);
-        auto reply = protocol::write_success(id, protocol::write_result(protocol::InitializeResult{
-            version, {protocol::ToolsCapability{false}}, {impl_->name, impl_->version}}));
+        if (!initialize) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "initialize requires protocolVersion, "
+                        "capabilities and clientInfo");
+        }
+        const auto version = ProtocolVersion::v2025_11_25;
+        auto reply = protocol::write_success(
+            id, protocol::write_result(protocol::InitializeResult{
+                    .version = version,
+                    .capabilities =
+                        {
+                            .tools = protocol::ToolsCapability{false},
+                            .resources = !impl_->resources.empty(),
+                        },
+                    .server = {.name = impl_->name, .version = impl_->version},
+                }));
         session.version = version;
         session.phase = Session::Phase::initialized;
         return reply;
     }
-    if (session.phase != Session::Phase::ready)
-        return fail(-32002, "Complete initialize and notifications/initialized first");
+    if (!modern && session.phase != Session::Phase::ready) {
+        return fail(detail::protocol::error_code::resource_not_found,
+                    "Complete initialize and notifications/initialized first");
+    }
+    const auto missing_tasks = [&] {
+        if (!modern) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "Tool requires the modern Tasks extension");
+        }
+        auto error = fail(detail::protocol::error_code::missing_capability,
+                          "Missing required client capability");
+        error.at("error").emplace(
+            "data", Json{
+                        {"requiredCapabilities", protocol::task_capabilities()},
+                    });
+        return error;
+    };
+    if (modern && impl_->tasks &&
+        (method == protocol::Method::get_task ||
+         method == protocol::Method::update_task ||
+         method == protocol::Method::cancel_task)) {
+        if (!protocol::supports_tasks(*capabilities)) {
+            return missing_tasks();
+        }
+        const auto *task_id = protocol::read_string(params, "taskId");
+        if (task_id == nullptr) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "Missing taskId");
+        }
+        if (method == protocol::Method::get_task) {
+            if (auto snapshot = impl_->tasks->get(*task_id)) {
+                return success(std::move(*snapshot));
+            }
+        } else if (method == protocol::Method::cancel_task) {
+            if (impl_->tasks->cancel(*task_id)) {
+                return success(Json::object());
+            }
+        } else {
+            const auto responses = params.find("inputResponses");
+            if (responses != params.end() &&
+                impl_->tasks->update(*task_id, *responses)) {
+                return success(Json::object());
+            }
+        }
+        return fail(detail::protocol::error_code::invalid_params,
+                    "Invalid task request or unknown taskId");
+    }
     if (method == protocol::Method::list_tools) {
         const auto listing = protocol::read_list_tools(params);
-        if (!listing || listing->cursor)
-            return fail(-32602, "This prototype does not issue pagination cursors");
-        return protocol::write_success(id, list_tools());
+        if (!listing || listing->cursor) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "This prototype does not issue pagination cursors");
+        }
+        return success(list_tools(modern ? ProtocolVersion::v2026_07_28
+                                         : session.version));
+    }
+    Json app_meta;
+    if (modern && (method == protocol::Method::read_resource ||
+                   method == protocol::Method::call_tool)) {
+        app_meta = protocol::application_metadata(*meta);
+    }
+    const Json *visible_meta = meta == params.end() ? nullptr : &*meta;
+    if (modern) {
+        visible_meta = &app_meta;
+    }
+    const RequestContext context{
+        .id = id,
+        .version = modern ? ProtocolVersion::v2026_07_28 : session.version,
+        .metadata = visible_meta,
+        .stop_token = std::move(stop_token),
+        .client_capabilities = capabilities,
+        .client_info = client_info,
+    };
+    if (method == protocol::Method::list_resources &&
+        !impl_->resources.empty()) {
+        if (params.contains("cursor")) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "Unknown resource cursor");
+        }
+        auto resources = Json::array();
+        for (const auto &entry : impl_->resources) {
+            resources.push_back(entry.second->descriptor);
+        }
+        return success({{"resources", std::move(resources)}});
+    }
+    if (method == protocol::Method::read_resource &&
+        !impl_->resources.empty()) {
+        const auto *uri = protocol::read_string(params, "uri");
+        if ((uri == nullptr) ||
+            !protocol::optional_object_member(params, "_meta")) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "Invalid resource request");
+        }
+        const auto entry = impl_->resources.find(*uri);
+        if (entry == impl_->resources.end()) {
+            auto missing =
+                fail(modern ? detail::protocol::error_code::invalid_params
+                            : detail::protocol::error_code::resource_not_found,
+                     "Resource not found");
+            missing.at("error").emplace("data", Json{{"uri", *uri}});
+            return missing;
+        }
+        try {
+            auto contents = Json::array();
+            std::scoped_lock lock(entry->second->mutex);
+            for (const auto &value : entry->second->read(context)) {
+                contents.push_back(protocol::write_resource_contents(value));
+            }
+            return success({{"contents", std::move(contents)}});
+        } catch (...) {
+            return fail(detail::protocol::error_code::internal_error,
+                        "Resource read failed");
+        }
     }
     if (method == protocol::Method::call_tool) {
         const auto invocation = protocol::read_call_tool(params);
-        if (!invocation)
-            return fail(-32602, "tools/call requires name and optional object arguments and _meta; tasks unsupported");
-        // seal() publishes the registry and prevents further modification.
-        const auto it = impl_->tools.find(invocation->name);
-        if (it == impl_->tools.end()) return fail(-32602, "Unknown tool: " + std::string(invocation->name));
-        auto& entry = *it->second;
+        if (!invocation) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "tools/call requires name and optional object "
+                        "arguments and _meta; tasks unsupported");
+        }
+        auto *entry = impl_->find_tool(invocation->name);
+        if (entry == nullptr) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "Unknown tool: " + std::string(invocation->name));
+        }
         try {
-            auto result = entry.invoke({id, session.version, invocation->metadata, std::move(stop_token)},
-                                       invocation->arguments);
-            if (entry.descriptor.output_schema && !result.is_error() &&
-                !result.has_structured_content())
+            auto result = entry->invoke(context, invocation->arguments);
+            if (result.state_ && result.state_->task) {
+                return success(*result.state_->task, "task");
+            }
+            if (entry->descriptor.output_schema && !result.is_error() &&
+                !result.has_structured_content()) {
                 throw std::runtime_error("Missing structured result");
-            return protocol::write_success(id, std::move(result).to_wire());
-        } catch (const ValidationError& e) {
-            return protocol::write_success(id, ToolResult::error(e.what()).to_wire());
-        } catch (const ToolError& e) {
-            return protocol::write_success(id, ToolResult::error(e.what()).to_wire());
-        } catch (const std::exception&) {
-            return protocol::write_success(id, ToolResult::error("Tool execution failed").to_wire());
+            }
+            if (!modern && entry->descriptor.raw_legacy_schema &&
+                result.state_ && result.state_->structured) {
+                result = ToolResult::structured(
+                    Json{{"value", *result.state_->structured}});
+            }
+            auto wire = std::move(result).to_wire();
+            if (!modern && wire.contains("structuredContent") &&
+                !wire.at("structuredContent").is_object()) {
+                throw std::runtime_error(
+                    "Legacy structuredContent requires an object");
+            }
+            return success(std::move(wire));
+        } catch (const TaskCapabilityRequired &) {
+            return missing_tasks();
+        } catch (const ValidationError &e) {
+            return success(ToolResult::error(e.what()).to_wire());
+        } catch (const ToolError &e) {
+            return success(ToolResult::error(e.what()).to_wire());
+        } catch (const std::exception &) {
+            return success(
+                ToolResult::error("Tool execution failed").to_wire());
         } catch (...) {
-            return protocol::write_success(id, ToolResult::error("Tool execution failed").to_wire());
+            return success(
+                ToolResult::error("Tool execution failed").to_wire());
         }
     }
-    return fail(-32601, "Method not found: " + std::string(method_name));
+    return fail(detail::protocol::error_code::method_not_found,
+                "Method not found: " + std::string(method_name));
 }
 
 } // namespace mcp

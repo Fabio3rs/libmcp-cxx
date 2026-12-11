@@ -8,8 +8,7 @@
 
 enum class ReciprocalError { zero };
 
-template<>
-struct mcp::tool_error_traits<ReciprocalError> {
+template <> struct mcp::tool_error_traits<ReciprocalError> {
     static constexpr std::string_view message(ReciprocalError) {
         return "Zero has no reciprocal";
     }
@@ -17,13 +16,17 @@ struct mcp::tool_error_traits<ReciprocalError> {
 
 #if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
 std::expected<double, ReciprocalError> reciprocal(int value) {
-    if (value == 0) return std::unexpected(ReciprocalError::zero);
+    if (value == 0) {
+        return std::unexpected(ReciprocalError::zero);
+    }
     return 1.0 / value;
 }
 #else
 double reciprocal(int value) {
     if (value == 0) {
-        throw mcp::ToolError(std::string(mcp::tool_error_traits<ReciprocalError>::message(ReciprocalError::zero)));
+        throw mcp::ToolError(
+            std::string(mcp::tool_error_traits<ReciprocalError>::message(
+                ReciprocalError::zero)));
     }
     return 1.0 / value;
 }

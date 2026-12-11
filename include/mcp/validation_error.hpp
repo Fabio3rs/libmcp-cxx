@@ -9,7 +9,7 @@
 namespace mcp {
 
 class MCP_CORE_API ValidationError : public std::runtime_error {
-public:
+  public:
     using std::runtime_error::runtime_error;
 
     ValidationError(std::string path, std::string message)

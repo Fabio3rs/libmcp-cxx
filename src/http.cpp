@@ -2,32 +2,27 @@
 #include <mcp/protocol.hpp>
 #include <mcp/server.hpp>
 
-#include "http_wire.hpp"
+#include "http_parameters.hpp"
 #include "protocol_messages.hpp"
+#include "random_id.hpp"
 
 #include <httplib.h>
 
-#if defined(_WIN32)
-#include <bcrypt.h>
-#elif defined(__APPLE__)
-#include <cstdlib>
-#endif
-
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -41,8 +36,9 @@ using detail::http_wire::trim;
 using detail::http_wire::valid_session_id;
 
 // A media type with q=0 is explicitly unacceptable. This deliberately requires
-// both MIME types named by MCP instead of assuming a browser's */* is sufficient.
-bool accepts(const httplib::Request& request, std::string_view wanted) {
+// both MIME types named by MCP instead of assuming a browser's */* is
+// sufficient.
+bool accepts(const httplib::Request &request, std::string_view wanted) {
     for (std::size_t i = 0; i < request.get_header_value_count("Accept"); ++i) {
         const auto header = lower(request.get_header_value("Accept", "", i));
         std::string_view rest(header);
@@ -61,75 +57,66 @@ bool accepts(const httplib::Request& request, std::string_view wanted) {
                         parameter.remove_prefix(2);
                         double quality = -1;
                         const auto [ptr, ec] = std::from_chars(
-                            parameter.data(), parameter.data() + parameter.size(), quality);
-                        if (ec != std::errc{} || ptr != parameter.data() + parameter.size()
-                            || !(quality > 0 && quality <= 1))
+                            std::to_address(parameter.begin()),
+                            std::to_address(parameter.end()), quality);
+                        if (ec != std::errc{} ||
+                            ptr != std::to_address(parameter.end()) ||
+                            quality <= 0 || quality > 1) {
                             allowed = false;
+                        }
                     }
-                    if (end == std::string_view::npos) break;
+                    if (end == std::string_view::npos) {
+                        break;
+                    }
                     parameters.remove_prefix(end + 1);
                 }
             }
-            if (media == wanted && allowed) return true;
-            if (comma == std::string_view::npos) break;
+            if (media == wanted && allowed) {
+                return true;
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
             rest.remove_prefix(comma + 1);
         }
     }
     return false;
 }
 
-void fail(httplib::Response& response, int status, std::string message) {
+void fail(httplib::Response &response, int status, std::string message) {
     response.status = status;
     // Some failures happen before ContentReader drains the request body. Do not
     // let unread bytes become a second request on a persistent connection.
     response.set_header("Connection", "close");
-    response.set_content(Json{{"error", std::move(message)}}.dump(), "application/json");
+    response.set_content(Json{{"error", std::move(message)}}.dump(),
+                         "application/json");
 }
 
-void rpc_reply_body(httplib::Response& response, std::string body) {
-    response.status = 200;
+void rpc_reply_body(httplib::Response &response, std::string body) {
+    response.status = httplib::StatusCode::OK_200;
     response.set_content(std::move(body), "application/json");
 }
 
-void rpc_reply(httplib::Response& response, const std::optional<Json>& reply) {
-    if (reply) rpc_reply_body(response, detail::protocol::serialize_response(*reply).text);
-    else response.status = 202;
-}
-
-std::string default_session_id() {
-    std::array<std::uint32_t, 8> words{};
-#if defined(_WIN32)
-    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(words.data()), static_cast<ULONG>(sizeof(words)),
-                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
-        throw std::runtime_error("BCryptGenRandom failed");
+void rpc_reply(httplib::Response &response, const std::optional<Json> &reply) {
+    if (reply) {
+        rpc_reply_body(response,
+                       detail::protocol::serialize_response(*reply).text);
+    } else {
+        response.status = httplib::StatusCode::Accepted_202;
     }
-#elif defined(__APPLE__)
-    arc4random_buf(words.data(), sizeof(words));
-#else
-    std::random_device source;
-    // Fail closed on deterministic standard-library implementations.
-    if (source.entropy() == 0)
-        throw std::runtime_error("no nondeterministic session ID source; provide session_id_generator");
-    std::uniform_int_distribution<std::uint32_t> distribution;
-    for (auto& word : words) word = distribution(source);
-#endif
-    constexpr char hex[] = "0123456789abcdef";
-    std::string id;
-    id.reserve(64);
-    for (auto word : words) {
-        for (int shift = 28; shift >= 0; shift -= 4)
-            id.push_back(hex[(word >> shift) & 0xf]);
-    }
-    return id;
 }
 
 std::string route_pattern(std::string_view path) {
-    if (path.empty() || path.front() != '/' || path.find_first_of("?#\r\n") != std::string_view::npos)
-        throw std::invalid_argument("MCP HTTP path must be an absolute URL path");
+    if (path.empty() || path.front() != '/' ||
+        path.find_first_of("?#\r\n") != std::string_view::npos) {
+        throw std::invalid_argument(
+            "MCP HTTP path must be an absolute URL path");
+    }
     std::string result;
     for (const char c : path) {
-        if (std::string_view(R"(\.^$|()[]{}*+?)").find(c) != std::string_view::npos)
+        if (std::string_view(R"(\.^$|()[]{}*+?)").contains(c)) {
             result += '\\';
+        }
         result += c;
     }
     return result;
@@ -150,24 +137,33 @@ struct HttpTransport::State {
     std::mutex sessions_mutex;
     std::unordered_map<std::string, std::shared_ptr<Connection>> sessions;
 
-    bool common_headers(const httplib::Request& request, httplib::Response& response) const {
-        // Reject ambiguous security-sensitive headers, not merely the first value.
-        for (const auto* name : {"Origin", "Mcp-Session-Id", "MCP-Protocol-Version"}) {
+    bool common_headers(const httplib::Request &request,
+                        httplib::Response &response) const {
+        // Reject ambiguous security-sensitive headers, not merely the first
+        // value.
+        for (const auto *name : {"Origin", "Mcp-Session-Id"}) {
             if (request.get_header_value_count(name) > 1) {
-                fail(response, 400, "duplicate security-sensitive header");
+                fail(response, httplib::StatusCode::BadRequest_400,
+                     "duplicate security-sensitive header");
                 return false;
             }
         }
         if (request.has_header("Origin")) {
             const auto origin = request.get_header_value("Origin");
-            if (std::ranges::find(options.allowed_origins, origin) == options.allowed_origins.end()) {
-                fail(response, 403, "Origin is not allowed");
+            if (std::ranges::find(options.allowed_origins, origin) ==
+                options.allowed_origins.end()) {
+                fail(response, httplib::StatusCode::Forbidden_403,
+                     "Origin is not allowed");
                 return false;
             }
         }
-        if (request.has_header("MCP-Protocol-Version")
-            && !parse_protocol_version(request.get_header_value("MCP-Protocol-Version"))) {
-            fail(response, 400, "unsupported MCP-Protocol-Version");
+        if (request.method != "POST" &&
+            request.has_header("MCP-Protocol-Version") &&
+            (request.get_header_value_count("MCP-Protocol-Version") != 1 ||
+             request.get_header_value("MCP-Protocol-Version") !=
+                 protocol_version)) {
+            fail(response, httplib::StatusCode::BadRequest_400,
+                 "unsupported MCP-Protocol-Version");
             return false;
         }
         return true;
@@ -175,10 +171,13 @@ struct HttpTransport::State {
 
     void collect_expired_locked() {
         const auto now = Clock::now();
-        std::erase_if(sessions, [&](auto& pair) {
+        std::erase_if(sessions, [&](auto &pair) {
             std::unique_lock lock(pair.second->mutex, std::try_to_lock);
-            if (!lock.owns_lock()) return false;
-            if (pair.second->closed || now - pair.second->last_used > options.session_ttl) {
+            if (!lock.owns_lock()) {
+                return false;
+            }
+            if (pair.second->closed ||
+                now - pair.second->last_used > options.session_ttl) {
                 pair.second->closed = true;
                 return true;
             }
@@ -186,32 +185,38 @@ struct HttpTransport::State {
         });
     }
 
-    std::shared_ptr<Connection> lookup(const httplib::Request& request, httplib::Response& response) {
+    std::shared_ptr<Connection> lookup(const httplib::Request &request,
+                                       httplib::Response &response) {
         const auto id = request.get_header_value("Mcp-Session-Id");
         if (id.empty()) {
-            fail(response, 400, "Mcp-Session-Id is required after initialize");
+            fail(response, httplib::StatusCode::BadRequest_400,
+                 "Mcp-Session-Id is required after initialize");
             return {};
         }
-        std::lock_guard lock(sessions_mutex);
+        std::scoped_lock lock(sessions_mutex);
         collect_expired_locked();
         const auto found = sessions.find(id);
         if (found == sessions.end()) {
-            fail(response, 404, "MCP session does not exist or has expired");
+            fail(response, httplib::StatusCode::NotFound_404,
+                 "MCP session does not exist or has expired");
             return {};
         }
         // The negotiated version is fixed before the connection enters the map.
         if (request.has_header("MCP-Protocol-Version") &&
-            request.get_header_value("MCP-Protocol-Version") != protocol_version_name(found->second->rpc.version)) {
-            fail(response, 400, "MCP-Protocol-Version does not match the session");
+            request.get_header_value("MCP-Protocol-Version") !=
+                protocol_version_name(found->second->rpc.version)) {
+            fail(response, httplib::StatusCode::BadRequest_400,
+                 "MCP-Protocol-Version does not match the session");
             return {};
         }
         return found->second;
     }
 
-    void initialize(const Json& input, httplib::Response& response) {
+    void initialize(const Json &input, httplib::Response &response) {
         auto connection = std::make_shared<Connection>();
         const auto reply = server->dispatch(connection->rpc, input);
-        if (!reply || !reply->contains("result") || connection->rpc.phase != Session::Phase::initialized) {
+        if (!reply || !reply->contains("result") ||
+            connection->rpc.phase != Session::Phase::initialized) {
             rpc_reply(response, reply);
             return;
         }
@@ -222,45 +227,205 @@ struct HttpTransport::State {
         }
         std::string id;
         try {
-            std::lock_guard lock(sessions_mutex);
+            std::scoped_lock lock(sessions_mutex);
             collect_expired_locked();
             if (sessions.size() >= options.max_sessions) {
-                fail(response, 503, "MCP session limit reached");
+                fail(response, httplib::StatusCode::ServiceUnavailable_503,
+                     "MCP session limit reached");
                 return;
             }
-            // A broken injected generator cannot spin forever or overwrite a session.
-            for (int attempt = 0; attempt < 8; ++attempt) {
+            // A broken injected generator cannot spin forever or overwrite a
+            // session.
+            constexpr int max_id_attempts = 8;
+            for (int attempt = 0; attempt < max_id_attempts; ++attempt) {
                 id = options.session_id_generator();
-                if (!valid_session_id(id))
-                    throw std::runtime_error("session generator returned an invalid ID");
-                if (sessions.emplace(id, connection).second) break;
+                if (!valid_session_id(id)) {
+                    throw std::runtime_error(
+                        "session generator returned an invalid ID");
+                }
+                if (sessions.emplace(id, connection).second) {
+                    break;
+                }
                 id.clear();
             }
-            if (id.empty()) throw std::runtime_error("session ID collision limit reached");
-        } catch (const std::exception&) {
-            fail(response, 500, "could not allocate MCP session");
+            if (id.empty()) {
+                throw std::runtime_error("session ID collision limit reached");
+            }
+        } catch (const std::exception &) {
+            fail(response, httplib::StatusCode::InternalServerError_500,
+                 "could not allocate MCP session");
             return;
         }
         rpc_reply_body(response, std::move(encoded.text));
         response.set_header("Mcp-Session-Id", id);
     }
 
-    void post(const httplib::Request& request, httplib::Response& response,
-              const httplib::ContentReader& reader) {
-        if (!common_headers(request, response)) return;
-        if (!accepts(request, "application/json") || !accepts(request, "text/event-stream")) {
-            fail(response, 406, "Accept must include application/json and text/event-stream");
+    bool matches_parameters(const httplib::Request &request, const Json &schema,
+                            const Json &fields) const {
+        const auto headers = detail::http_wire::parameter_headers(schema);
+        if (!headers) {
+            return false;
+        }
+        const auto arguments = fields.find("arguments");
+        const auto &args = arguments == fields.end()
+                               ? detail::protocol::empty_object()
+                               : *arguments;
+        try {
+            for (const auto &header : *headers) {
+                const auto value =
+                    detail::http_wire::parameter_value(header, args);
+                if (request.get_header_value_count(header.name) !=
+                    (value ? 1U : 0U)) {
+                    return false;
+                }
+                if (value &&
+                    !detail::http_wire::matches_value(
+                        request.get_header_value(header.name), *value)) {
+                    return false;
+                }
+            }
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+        return true;
+    }
+
+    bool serve_modern(const httplib::Request &request,
+                      httplib::Response &response, const Json &input) {
+        namespace protocol = detail::protocol;
+        const auto version = request.get_header_value("MCP-Protocol-Version");
+        const auto params = input.find("params");
+        const auto &fields =
+            params != input.end() ? *params : protocol::empty_object();
+        const auto meta = fields.find("_meta");
+        const auto *body_version =
+            meta == fields.end()
+                ? nullptr
+                : protocol::read_string(*meta, protocol::version_key);
+        const auto *method = protocol::read_string(input, "method");
+        if ((body_version == nullptr) && !request.has_header("Mcp-Method") &&
+            ((method == nullptr) || *method != "server/discover") &&
+            (version.empty() || version == protocol_version)) {
+            if (request.get_header_value_count("MCP-Protocol-Version") > 1) {
+                fail(response, httplib::StatusCode::BadRequest_400,
+                     "Duplicate MCP protocol version");
+                return true;
+            }
+            return false;
+        }
+
+        const auto field = (method != nullptr)
+                               ? detail::http_wire::name_field(*method)
+                               : std::string_view{};
+        const auto *name = protocol::read_string(fields, field);
+        const auto header_name = request.get_header_value("Mcp-Name");
+        const bool call =
+            (method != nullptr) && *method == "tools/call" && (name != nullptr);
+        const auto *schema = call ? server->tool_input_schema(*name) : nullptr;
+        if ((body_version == nullptr) ||
+            request.get_header_value_count("MCP-Protocol-Version") != 1 ||
+            version != *body_version || (method == nullptr) ||
+            request.get_header_value_count("Mcp-Method") != 1 ||
+            request.get_header_value("Mcp-Method") != *method ||
+            request.has_header("Mcp-Session-Id") ||
+            (!field.empty() &&
+             ((name == nullptr) ||
+              request.get_header_value_count("Mcp-Name") != 1 ||
+              !detail::http_wire::matches_value(header_name, *name))) ||
+            ((schema != nullptr) &&
+             !matches_parameters(request, *schema, fields))) {
+            const auto id = input.find("id");
+            rpc_reply(response,
+                      rpc_error(id != input.end() && protocol::read_id(*id)
+                                    ? *id
+                                    : Json(nullptr),
+                                detail::protocol::error_code::header_mismatch,
+                                "Missing or inconsistent MCP request headers"));
+            response.status = httplib::StatusCode::BadRequest_400;
+            return true;
+        }
+        // A dynamically registered tool could appear between lookup and
+        // dispatch. Only invoke handlers whose immutable descriptor was checked
+        // above.
+        if (call && (schema == nullptr) &&
+            version == protocol_version_name(ProtocolVersion::v2026_07_28)) {
+            const auto id = input.find("id");
+            rpc_reply(response,
+                      rpc_error(id != input.end() && protocol::read_id(*id)
+                                    ? *id
+                                    : Json(nullptr),
+                                detail::protocol::error_code::invalid_params,
+                                "Unknown tool"));
+            response.status = httplib::StatusCode::BadRequest_400;
+            return true;
+        }
+        Session stateless;
+        std::optional<Json> reply;
+        if (*method == "tools/call" || *method == "resources/read") {
+            std::stop_source cancelled;
+            std::jthread monitor([&](const std::stop_token &done) {
+                std::mutex mutex;
+                std::unique_lock lock(mutex);
+                std::condition_variable_any changed;
+                while (!done.stop_requested()) {
+                    if (request.is_connection_closed()) {
+                        cancelled.request_stop();
+                        return;
+                    }
+                    constexpr auto disconnect_poll_interval =
+                        std::chrono::milliseconds(25);
+                    changed.wait_for(lock, done, disconnect_poll_interval,
+                                     [] { return false; });
+                }
+            });
+            reply = server->dispatch(stateless, input, cancelled.get_token());
+            if (cancelled.stop_requested()) {
+                return true;
+            }
+        } else {
+            reply = server->dispatch(stateless, input);
+        }
+        rpc_reply(response, reply);
+        if (reply && reply->contains("error")) {
+            const auto code = reply->at("error").at("code");
+            if (code == detail::protocol::error_code::method_not_found) {
+                response.status = httplib::StatusCode::NotFound_404;
+            } else if (code ==
+                           detail::protocol::error_code::unsupported_version ||
+                       code ==
+                           detail::protocol::error_code::missing_capability ||
+                       code == detail::protocol::error_code::invalid_request ||
+                       code == detail::protocol::error_code::invalid_params) {
+                response.status = httplib::StatusCode::BadRequest_400;
+            }
+        }
+        return true;
+    }
+
+    void post(const httplib::Request &request, httplib::Response &response,
+              const httplib::ContentReader &reader) {
+        if (!common_headers(request, response)) {
             return;
         }
-        const auto content_type = lower(request.get_header_value("Content-Type"));
-        if (request.get_header_value_count("Content-Type") != 1
-            || trim(std::string_view(content_type).substr(0, content_type.find(';'))) != "application/json") {
-            fail(response, 415, "Content-Type must be application/json");
+        if (!accepts(request, "application/json") ||
+            !accepts(request, "text/event-stream")) {
+            fail(response, httplib::StatusCode::NotAcceptable_406,
+                 "Accept must include application/json and text/event-stream");
+            return;
+        }
+        const auto content_type =
+            lower(request.get_header_value("Content-Type"));
+        if (request.get_header_value_count("Content-Type") != 1 ||
+            trim(std::string_view(content_type)
+                     .substr(0, content_type.find(';'))) !=
+                "application/json") {
+            fail(response, httplib::StatusCode::UnsupportedMediaType_415,
+                 "Content-Type must be application/json");
             return;
         }
         std::string body;
         bool oversized = false;
-        const bool received = reader([&](const char* data, std::size_t size) {
+        const bool received = reader([&](const char *data, std::size_t size) {
             if (size > options.max_body_bytes - body.size()) {
                 oversized = true;
                 return false;
@@ -269,28 +434,42 @@ struct HttpTransport::State {
             return true;
         });
         if (!received) {
-            fail(response, oversized ? 413 : 400, oversized ? "MCP body too large" : "incomplete HTTP body");
+            fail(response,
+                 oversized ? httplib::StatusCode::PayloadTooLarge_413
+                           : httplib::StatusCode::BadRequest_400,
+                 oversized ? "MCP body too large" : "incomplete HTTP body");
             return;
         }
         Json input;
         try {
-            input = parse_message(body, 64);
-        } catch (const std::exception&) {
-            response.status = 400;
-            response.set_content(rpc_error(nullptr, -32700, "Parse error").dump(), "application/json");
+            input = parse_message(body);
+        } catch (const std::exception &) {
+            response.status = httplib::StatusCode::BadRequest_400;
+            response.set_content(
+                rpc_error(nullptr, detail::protocol::error_code::parse_error,
+                          "Parse error")
+                    .dump(),
+                "application/json");
             return;
         }
-        const bool init = input.is_object() && input.contains("method")
-            && input["method"].is_string() && input["method"] == "initialize";
+        if (serve_modern(request, response, input)) {
+            return;
+        }
+        const bool init = input.is_object() && input.contains("method") &&
+                          input.at("method").is_string() &&
+                          input.at("method") == "initialize";
         if (init && !request.has_header("Mcp-Session-Id")) {
             initialize(input, response);
             return;
         }
         auto connection = lookup(request, response);
-        if (!connection) return;
-        std::lock_guard lock(connection->mutex);
+        if (!connection) {
+            return;
+        }
+        std::scoped_lock lock(connection->mutex);
         if (connection->closed) {
-            fail(response, 404, "MCP session has ended");
+            fail(response, httplib::StatusCode::NotFound_404,
+                 "MCP session has ended");
             return;
         }
         // Missing version header can be inferred from this negotiated session.
@@ -298,52 +477,76 @@ struct HttpTransport::State {
         connection->last_used = Clock::now();
     }
 
-    void remove(const httplib::Request& request, httplib::Response& response) {
-        if (!common_headers(request, response)) return;
+    void remove(const httplib::Request &request, httplib::Response &response) {
+        if (!common_headers(request, response)) {
+            return;
+        }
         auto connection = lookup(request, response);
-        if (!connection) return;
+        if (!connection) {
+            return;
+        }
         {
-            std::lock_guard lock(connection->mutex);
+            std::scoped_lock lock(connection->mutex);
             connection->closed = true;
         }
         {
-            std::lock_guard lock(sessions_mutex);
+            std::scoped_lock lock(sessions_mutex);
             sessions.erase(request.get_header_value("Mcp-Session-Id"));
         }
-        response.status = 204;
+        response.status = httplib::StatusCode::NoContent_204;
     }
 };
 
-HttpTransport::HttpTransport(std::shared_ptr<const Server> server, HttpOptions options)
+HttpTransport::HttpTransport(std::shared_ptr<const Server> server,
+                             HttpOptions options)
     : state_(std::make_shared<State>()) {
-    if (!server) throw std::invalid_argument("HTTP transport requires a server");
-    if (options.max_sessions == 0 || options.max_body_bytes == 0 || options.session_ttl.count() <= 0)
+    if (!server) {
+        throw std::invalid_argument("HTTP transport requires a server");
+    }
+    if (options.max_sessions == 0 || options.max_body_bytes == 0 ||
+        options.session_ttl.count() <= 0) {
         throw std::invalid_argument("HTTP limits must be positive");
-    if (!options.session_id_generator) options.session_id_generator = default_session_id;
+    }
+    if (!options.session_id_generator) {
+        options.session_id_generator = detail::random_id;
+    }
     state_->server = std::move(server);
     state_->options = std::move(options);
 }
 
-void HttpTransport::mount(httplib::Server& http, const std::string& path) const {
+void HttpTransport::mount(httplib::Server &http,
+                          const std::string &path) const {
     const auto route = route_pattern(path);
-    http.Post(route, [state = state_](const httplib::Request& request,
-                                     httplib::Response& response,
-                                     const httplib::ContentReader& reader) {
+    http.Post(route, [state = state_](const httplib::Request &request,
+                                      httplib::Response &response,
+                                      const httplib::ContentReader &reader) {
         state->post(request, response, reader);
     });
-    http.Get(route, [state = state_](const httplib::Request& request, httplib::Response& response) {
-        if (!state->common_headers(request, response)) return;
+    http.Get(route, [state = state_](const httplib::Request &request,
+                                     httplib::Response &response) {
+        if (!state->common_headers(request, response)) {
+            return;
+        }
         auto connection = state->lookup(request, response);
-        if (!connection) return;
-        response.status = 405; // An independent server-to-client SSE stream is optional.
+        if (!connection) {
+            return;
+        }
+        response.status =
+            httplib::StatusCode::MethodNotAllowed_405; // An independent
+                                                       // server-to-client SSE
+                                                       // stream is optional.
         response.set_header("Allow", "POST, DELETE");
     });
-    http.Delete(route, [state = state_](const httplib::Request& request, httplib::Response& response) {
+    http.Delete(route, [state = state_](const httplib::Request &request,
+                                        httplib::Response &response) {
         state->remove(request, response);
     });
-    const auto unsupported = [state = state_](const httplib::Request& request, httplib::Response& response) {
-        if (!state->common_headers(request, response)) return;
-        response.status = 405;
+    const auto unsupported = [state = state_](const httplib::Request &request,
+                                              httplib::Response &response) {
+        if (!state->common_headers(request, response)) {
+            return;
+        }
+        response.status = httplib::StatusCode::MethodNotAllowed_405;
         response.set_header("Allow", "POST, DELETE");
     };
     http.Options(route, unsupported);

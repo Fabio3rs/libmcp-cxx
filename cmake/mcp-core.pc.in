@@ -8,5 +8,5 @@ Description: C++23 typed tools and MCP JSON-RPC prototype core
 Version: @PROJECT_VERSION@
 Requires: @MCP_PC_JSON_REQUIRES@
 Libs: -L${libdir} -lmcp_core
-Libs.private: @MCP_PC_THREAD_LIBS@
+Libs.private: @MCP_PC_THREAD_LIBS@ @MCP_PC_CORE_PRIVATE_SYSTEM_LIBS@
 Cflags: -I${includedir}@MCP_PC_VENDOR_CFLAGS@ @MCP_PC_CORE_DEFINES@

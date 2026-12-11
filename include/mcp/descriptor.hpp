@@ -13,52 +13,46 @@
 
 namespace mcp {
 
-template<class T>
-struct optional_traits : std::false_type {
+template <class T> struct optional_traits : std::false_type {
     using value_type = T;
 };
 
-template<class T>
-struct optional_traits<std::optional<T>> : std::true_type {
+template <class T> struct optional_traits<std::optional<T>> : std::true_type {
     using value_type = T;
 };
 
-template<class T>
-inline constexpr bool is_optional_v = optional_traits<std::remove_cvref_t<T>>::value;
+template <class T>
+inline constexpr bool is_optional_v =
+    optional_traits<std::remove_cvref_t<T>>::value;
 
 namespace detail {
 
-template<class T>
-struct descriptor_value : optional_traits<T> {};
+template <class T> struct descriptor_value : optional_traits<T> {};
 
-template<class T>
-struct descriptor_value<presence<T>> {
+template <class T> struct descriptor_value<presence<T>> {
     using value_type = T;
 };
 
-template<class T>
-using constraint_value_t = typename descriptor_value<std::remove_cvref_t<T>>::value_type;
+template <class T>
+using constraint_value_t = descriptor_value<std::remove_cvref_t<T>>::value_type;
 
-template<class T>
-concept NumericConstraint = (std::integral<T> && !std::same_as<T, bool>) || std::floating_point<T>;
+template <class T>
+concept NumericConstraint =
+    (std::integral<T> && !std::same_as<T, bool>) || std::floating_point<T>;
 
-template<class T>
-struct descriptor_constraints {};
+template <class T> struct descriptor_constraints {};
 
-template<NumericConstraint T>
-struct descriptor_constraints<T> {
+template <NumericConstraint T> struct descriptor_constraints<T> {
     std::optional<T> lower;
     std::optional<T> upper;
 };
 
-template<>
-struct descriptor_constraints<std::string> {
+template <> struct descriptor_constraints<std::string> {
     std::optional<std::size_t> lower;
     std::optional<std::size_t> upper;
 };
 
-template<class T, class Derived>
-struct descriptor_metadata {
+template <class T, class Derived> struct descriptor_metadata {
     using value_type = T;
     using constraint_type = constraint_value_t<T>;
 
@@ -72,9 +66,11 @@ struct descriptor_metadata {
     descriptor_metadata() = default;
 
     descriptor_metadata(std::string name, std::string description,
-                        std::optional<T> default_value = {}, bool allow_omission = is_presence_v<T>)
+                        std::optional<T> default_value = {},
+                        bool allow_omission = is_presence_v<T>)
         : name(std::move(name)), description(std::move(description)),
-          default_value_storage(std::move(default_value)), allow_omission(allow_omission) {}
+          default_value_storage(std::move(default_value)),
+          allow_omission(allow_omission) {}
 
     [[nodiscard]] bool required() const noexcept {
         return !allow_omission && !default_value_storage.has_value();
@@ -93,48 +89,58 @@ struct descriptor_metadata {
     }
 
     // An optional value is nullable. Omission is a separate policy.
-    [[nodiscard]] Derived omittable() const requires (is_optional_v<T> || is_presence_v<T>) {
+    [[nodiscard]] Derived omittable() const
+        requires(is_optional_v<T> || is_presence_v<T>)
+    {
         auto copy = derived();
         copy.allow_omission = true;
         return copy;
     }
 
-    [[nodiscard]] Derived require_presence() const requires is_presence_v<T> {
+    [[nodiscard]] Derived require_presence() const
+        requires is_presence_v<T>
+    {
         auto copy = derived();
         copy.allow_omission = false;
         return copy;
     }
 
     [[nodiscard]] Derived minimum(constraint_type value) const
-        requires NumericConstraint<constraint_type> {
+        requires NumericConstraint<constraint_type>
+    {
         auto copy = derived();
         copy.constraints.lower = value;
         return copy;
     }
 
     [[nodiscard]] Derived maximum(constraint_type value) const
-        requires NumericConstraint<constraint_type> {
+        requires NumericConstraint<constraint_type>
+    {
         auto copy = derived();
         copy.constraints.upper = value;
         return copy;
     }
 
     [[nodiscard]] Derived min_length(std::size_t value) const
-        requires std::same_as<constraint_type, std::string> {
+        requires std::same_as<constraint_type, std::string>
+    {
         auto copy = derived();
         copy.constraints.lower = value;
         return copy;
     }
 
     [[nodiscard]] Derived max_length(std::size_t value) const
-        requires std::same_as<constraint_type, std::string> {
+        requires std::same_as<constraint_type, std::string>
+    {
         auto copy = derived();
         copy.constraints.upper = value;
         return copy;
     }
 
-private:
-    const Derived& derived() const noexcept { return static_cast<const Derived&>(*this); }
+  private:
+    const Derived &derived() const noexcept {
+        return static_cast<const Derived &>(*this);
+    }
 };
 
 } // namespace detail

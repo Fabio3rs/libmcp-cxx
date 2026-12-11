@@ -1,6 +1,7 @@
 """Connect the stdio C++ client to the C++ server and the official Python SDK."""
 
 import asyncio
+import json
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
@@ -41,7 +42,7 @@ def python_server(mode="stdio"):
             uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
 
-def verify(client, command, *client_args):
+def verify(client, command, *client_args, expected_exit=0):
     with ExitStack() as pipes:
         server_read_fd, client_write_fd = os.pipe()
         server_input = pipes.enter_context(os.fdopen(server_read_fd, "rb"))
@@ -55,7 +56,7 @@ def verify(client, command, *client_args):
                     try:
                         for stream in (server_input, client_output, client_input, server_output):
                             stream.close()
-                        if peer.wait(timeout=15) != 0:
+                        if peer.wait(timeout=15) != expected_exit:
                             raise RuntimeError("C++ client rejected the server exchange")
                     finally:
                         if peer.poll() is None:
@@ -65,6 +66,45 @@ def verify(client, command, *client_args):
             finally:
                 if server.poll() is None:
                     server.kill()
+
+
+def quiet_legacy_server(late):
+    def request(method):
+        message = json.loads(sys.stdin.readline())
+        assert message["method"] == method, message
+        return message
+
+    def result(message, value):
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": value}), flush=True)
+
+    probe = request("server/discover")
+    if late == "modern-error":
+        print(json.dumps({"jsonrpc": "2.0", "id": probe["id"],
+                          "error": {"code": -32022, "message": "Unsupported protocol version"}}), flush=True)
+        assert sys.stdin.readline() == ""
+        return
+    init = request("initialize")
+    assert init["id"] != probe["id"]
+    assert "_meta" not in init["params"]
+    rejection = {"jsonrpc": "2.0", "id": probe["id"], "error": {"code": -32601, "message": "Unknown method"}}
+    if late == "init-error":
+        print(json.dumps({**rejection, "id": init["id"]}), flush=True)
+        assert sys.stdin.readline() == ""
+        return
+    print(json.dumps({"jsonrpc": "2.0", "id": "probe-ping", "method": "ping", "params": {}}), flush=True)
+    assert json.loads(sys.stdin.readline()) == {"jsonrpc": "2.0", "id": "probe-ping", "result": {}}
+    if late == "before":
+        print(json.dumps(rejection), flush=True)
+    result(init, {"protocolVersion": "2025-11-25", "serverInfo": {"name": "legacy", "version": "1"},
+                  "capabilities": {"tools": {}}})
+    request("notifications/initialized")
+    listing = request("tools/list")
+    if late == "after":
+        print(json.dumps(rejection), flush=True)
+    result(listing, {"tools": [{"name": "sum", "inputSchema": {"type": "object"}}]})
+    call = request("tools/call")
+    result(call, {"structuredContent": {"value": 42}, "content": []})
+    assert sys.stdin.readline() == ""
 
 
 async def verify_http(client, command):
@@ -121,11 +161,18 @@ async def verify_all_http(client, server):
 if __name__ == "__main__":
     if sys.argv[1] == "--server":
         python_server(*sys.argv[2:])
+    elif sys.argv[1] == "--quiet-legacy":
+        quiet_legacy_server(sys.argv[2])
     elif sys.argv[1] == "--http":
         client, cpp_server = [str(Path(arg).resolve()) for arg in sys.argv[2:]]
         asyncio.run(verify_all_http(client, cpp_server))
     else:
         client, cpp_server = [str(Path(arg).resolve()) for arg in sys.argv[1:]]
+        verify(client, [cpp_server], "--auto")
+        for timing in ("silent", "before", "after"):
+            verify(client, [sys.executable, __file__, "--quiet-legacy", timing], "--auto")
+        for failure in ("modern-error", "init-error"):
+            verify(client, [sys.executable, __file__, "--quiet-legacy", failure], "--auto", expected_exit=1)
         verify(client, [cpp_server])
         verify(client, [sys.executable, __file__, "--server"])
         verify(client, [cpp_server], "--dynamic")

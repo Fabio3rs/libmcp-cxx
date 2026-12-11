@@ -4,6 +4,15 @@ Este protótipo usa CMake 3.24 ou superior e C++23. O nome provisório do pacote
 `mcp_cpp`, versão `0.1.0`; os nomes públicos dos alvos são `mcp::core`,
 `mcp::stdio` e, quando habilitado, `mcp::http`.
 
+Os tipos de Tasks são exportados pelos headers e por `import mcp;`. O store
+mantém os dados em memória e só é criado quando a aplicação o configura.
+A geração de IDs usa BCrypt no Windows e a fonte de aleatoriedade do sistema
+nas plataformas POSIX suportadas. O adaptador de workers stdio pertence a `mcp::stdio`. O core inclui
+a interface e a implementação do store em uma unidade de tradução separada.
+Essa escolha mantém a configuração atual de Conan, pkg-config e CMake. A ABI
+experimental mudou com as opções stdio e o contexto de requisição. Recompile
+os consumidores e os módulos junto com esta revisão.
+
 ## Compilar com CMake
 
 O CMake procura nlohmann/json 3.12.0 e cpp-httplib 0.65.0 no ambiente.

@@ -23,7 +23,9 @@ struct NumberSchema {
     bool integer = false;
     std::optional<long double> minimum_nonzero_magnitude{};
 };
-struct StringSchema { std::vector<std::string> names; };
+struct StringSchema {
+    std::vector<std::string> names;
+};
 
 struct ArraySchema {
     SchemaPtr items;
@@ -56,15 +58,23 @@ struct TaggedAlternativeSchema {
     SchemaPtr value;
 };
 
-struct TaggedVariantSchema { std::vector<TaggedAlternativeSchema> alternatives; };
-struct ReferenceSchema { std::string definition; };
+struct TaggedVariantSchema {
+    std::vector<TaggedAlternativeSchema> alternatives;
+};
+struct ReferenceSchema {
+    std::string definition;
+};
 
 // Escape hatch for a JSON Schema supplied by an existing custom codec.
-struct LegacyJsonSchema { std::string text; };
+struct LegacyJsonSchema {
+    std::string text;
+};
 
 struct Schema {
-    using Node = std::variant<BooleanSchema, NullSchema, NumberSchema, StringSchema, ArraySchema,
-                              ObjectSchema, ChoiceSchema, TaggedVariantSchema, ReferenceSchema, LegacyJsonSchema>;
+    using Node =
+        std::variant<BooleanSchema, NullSchema, NumberSchema, StringSchema,
+                     ArraySchema, ObjectSchema, ChoiceSchema,
+                     TaggedVariantSchema, ReferenceSchema, LegacyJsonSchema>;
 
     explicit Schema(Node node) : node(std::move(node)) {}
 
