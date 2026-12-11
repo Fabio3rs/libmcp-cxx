@@ -30,10 +30,12 @@ def main():
         assert port, "Server failed: " + "\n".join(stderr_lines)
         session = None
 
-        def send(method="POST", payload=None, headers=None, raw=None, use_session=True, path=mcp_path):
+        def send(method="POST", payload=None, headers=None, raw=None, use_session=True, path=mcp_path,
+                 protocol_version="2025-11-25"):
             sent_headers = {"Accept": "application/json, text/event-stream",
-                            "Content-Type": "application/json",
-                            "MCP-Protocol-Version": "2025-11-25"}
+                            "Content-Type": "application/json"}
+            if protocol_version is not None:
+                sent_headers["MCP-Protocol-Version"] = protocol_version
             if session and use_session:
                 sent_headers["Mcp-Session-Id"] = session
             if headers:
@@ -65,14 +67,18 @@ def main():
         assert send(raw="{")[0] == 400
         assert send(raw=json.dumps(initial)[:-1] + ',"id":99}')[0] == 400
 
-        status, response_headers, body = send(payload=initial)
+        future_initial = request("initialize", protocolVersion="2099-01-01", capabilities={},
+                                 clientInfo={"name": "http-smoke", "version": "1"})
+        status, response_headers, body = send(payload=future_initial, protocol_version=None)
         assert status == 200, (status, body)
         assert body["result"]["protocolVersion"] == "2025-11-25"
         session = next(value for key, value in response_headers.items() if key.lower() == "mcp-session-id")
         assert len(session) == 64
 
         # Session lifecycle and typed result over the actual adapter.
-        status, _, body = send(payload={"jsonrpc": "2.0", "method": "notifications/initialized"})
+        initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        assert send(payload=initialized, protocol_version="2099-01-01")[0] == 400
+        status, _, body = send(payload=initialized)
         assert (status, body) == (202, None)
         status, _, body = send(payload=request("tools/list", 2))
         assert status == 200 and any(tool["name"] == "sum" for tool in body["result"]["tools"])

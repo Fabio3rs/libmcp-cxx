@@ -415,6 +415,16 @@ malformado após um resultado válido. No último caso, a fila fica vazia e
 o transporte entrega o resultado do POST seguinte. A suíte passou com
 GCC 14.2 em Release e com Clang 23.1.2, módulos, ASan e UBSan.
 
+### Negociação da revisão MCP por HTTP
+
+O smoke test de loopback envia `initialize` com uma revisão desconhecida
+no corpo e sem cabeçalho de versão. O servidor negocia 2025-11-25 e
+abre a sessão. A notificação de inicialização com o cabeçalho da revisão
+desconhecida recebe HTTP 400. Com a revisão negociada, a mesma sessão
+aceita a notificação e as chamadas de tools. Os dois endpoints testados,
+padrão e customizado, passaram com GCC 14.2 em Release e com Clang 23.1.2,
+módulos, ASan e UBSan.
+
 ### Underflow em variantes sem tag
 
 O caso `untagged_variant<float, double>` com `1e-50` selecionava `double`
