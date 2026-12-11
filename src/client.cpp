@@ -55,8 +55,15 @@ Client::Client(ClientTransport transport) : transport_(std::move(transport)) {
 
 void Client::send(const Json &message) {
     try {
-        transport_.send(message, version_);
+        if (call_control_) {
+            transport_.send_controlled(message, version_, *call_control_);
+        } else {
+            transport_.send(message, version_);
+        }
     } catch (const CallError &) {
+        if (call_control_ && transport_.receive_controlled) {
+            failed_ = true;
+        }
         throw;
     } catch (const std::exception &error) {
         failed_ = true;
@@ -65,23 +72,32 @@ void Client::send(const Json &message) {
 }
 
 std::uint64_t Client::request_id() {
-    if (failed_) {
+    if (failed_ || async_->stop.stop_requested()) {
         throw std::logic_error("MCP client transport is no longer usable");
     }
-    if (next_id_ == std::numeric_limits<std::uint64_t>::max()) {
-        throw std::overflow_error("MCP request ID space exhausted");
-    }
-    return next_id_++;
+    auto id = next_id_->load(std::memory_order_relaxed);
+    do {
+        if (id == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("MCP request ID space exhausted");
+        }
+    } while (!next_id_->compare_exchange_weak(id, id + 1,
+                                              std::memory_order_relaxed));
+    return id;
 }
 
 Json Client::receive_response(const std::stop_token &legacy_handshake) {
     for (;;) {
         std::optional<Json> message;
         try {
-            message = transport_.receive();
+            message = call_control_ && transport_.receive_controlled
+                          ? transport_.receive_controlled(*call_control_)
+                          : transport_.receive();
             if (!message) {
                 throw std::runtime_error("MCP server closed the transport");
             }
+        } catch (const CallError &) {
+            failed_ = true;
+            throw;
         } catch (const std::exception &error) {
             failed_ = true;
             throw CallError(CallError::Kind::transport, error.what());
@@ -151,7 +167,31 @@ Json Client::exchange(std::string_view method, Json params, bool tasks) {
         }
     }
     send(protocol::write_request(id, method, std::move(params)));
-    auto result = decode_response(receive_response(), id);
+    auto message = [&] {
+        try {
+            return receive_response();
+        } catch (const CallError &error) {
+            if (call_control_ && transport_.receive_controlled &&
+                (error.kind() == CallError::Kind::cancelled ||
+                 error.kind() == CallError::Kind::timeout)) {
+                try {
+                    const ClientTransport::CallControl cancellation{
+                        std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(20),
+                        {}};
+                    auto notification =
+                        protocol::write_notification("notifications/cancelled");
+                    notification["params"] = {{"requestId", id}};
+                    transport_.send_controlled(notification, version_,
+                                               cancellation);
+                } catch (...) {
+                    // The stream was already retired by receive_response.
+                }
+            }
+            throw;
+        }
+    }();
+    auto result = decode_response(message, id);
     if (version_ == ProtocolVersion::v2026_07_28 &&
         (!result.contains("resultType") ||
          (result.at("resultType") != "complete" &&
@@ -511,6 +551,137 @@ ToolCompatibility Client::compare_contract(const RemoteTool &tool,
 
 Json Client::call_dynamic(std::string_view name, Json arguments) {
     return call_tool(name, std::move(arguments), false);
+}
+
+Json Client::call_dynamic(std::string_view name, Json arguments,
+                          const CallOptions &options) {
+    if (!options.timeout && !options.stop_token.stop_possible()) {
+        return call_dynamic(name, std::move(arguments));
+    }
+    if (options.stop_token.stop_requested()) {
+        throw CallError(CallError::Kind::cancelled, "MCP call cancelled");
+    }
+    ClientTransport::CallControl control{.deadline = {},
+                                         .stop_token = options.stop_token};
+    if (options.timeout) {
+        const auto now = std::chrono::steady_clock::now();
+        if (options.timeout->count() <= 0 ||
+            *options.timeout >=
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::time_point::max() - now)) {
+            throw std::invalid_argument(
+                "MCP call timeout must be positive and representable");
+        }
+        control.deadline = now + *options.timeout;
+    }
+    if (!transport_.send_controlled) {
+        throw CallError(CallError::Kind::binding,
+                        "MCP transport does not support controlled calls");
+    }
+    struct RestoreControl {
+        const ClientTransport::CallControl *&slot;
+        const ClientTransport::CallControl *previous;
+        ~RestoreControl() { slot = previous; }
+    };
+    const RestoreControl restore{call_control_,
+                                 std::exchange(call_control_, &control)};
+    return call_dynamic(name, std::move(arguments));
+}
+
+void Client::AsyncState::release() {
+    {
+        std::scoped_lock lock(mutex);
+        --active;
+    }
+    changed.notify_all();
+}
+
+bool Client::close(std::chrono::milliseconds timeout) {
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    if (timeout.count() <= 0 ||
+        timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(
+                       Clock::time_point::max() - now)) {
+        throw std::invalid_argument(
+            "MCP close timeout must be positive and representable");
+    }
+    if (transport_closed_) {
+        return true;
+    }
+    const auto deadline = now + timeout;
+    async_->stop.request_stop();
+    {
+        std::unique_lock lock(async_->mutex);
+        if (!async_->changed.wait_until(lock, deadline,
+                                        [&] { return async_->active == 0; })) {
+            return false;
+        }
+    }
+    if (transport_.close_exchange) {
+        try {
+            transport_.close_exchange({deadline, {}});
+        } catch (const CallError &error) {
+            if (error.kind() == CallError::Kind::timeout) {
+                return false;
+            }
+            throw;
+        }
+    }
+    transport_closed_ = true;
+    return true;
+}
+
+std::future<Json> Client::call_async(std::string name, Json arguments,
+                                     CallOptions options) {
+    (void)require_tools();
+    if (failed_ || async_->stop.stop_requested()) {
+        throw std::logic_error("MCP client transport is no longer usable");
+    }
+    if (!transport_.fork_exchange || transport_.max_async_requests == 0) {
+        throw CallError(CallError::Kind::binding,
+                        "MCP transport does not support parallel exchanges");
+    }
+    {
+        std::scoped_lock lock(async_->mutex);
+        if (async_->active >= transport_.max_async_requests) {
+            throw CallError(CallError::Kind::binding,
+                            "Concurrent MCP call limit reached");
+        }
+    }
+    auto call = std::make_unique<Client>(transport_.fork_exchange());
+    call->next_id_ = next_id_;
+    call->version_ = version_;
+    call->tools_ = tools_;
+    call->request_metadata_ = request_metadata_;
+    {
+        std::scoped_lock lock(async_->mutex);
+        ++async_->active;
+    }
+    try {
+        return std::async(std::launch::async, [call = std::move(call),
+                                               state = async_,
+                                               name = std::move(name),
+                                               arguments = std::move(arguments),
+                                               options]() mutable {
+            struct ReleaseSlot {
+                AsyncState &state;
+                ~ReleaseSlot() { state.release(); }
+            };
+            const ReleaseSlot release{*state};
+            auto client = std::move(call);
+            std::stop_source stop;
+            const auto request_stop = [&stop] { stop.request_stop(); };
+            const std::stop_callback caller_cancel(options.stop_token,
+                                                   request_stop);
+            const std::stop_callback shutdown(state->stop.get_token(),
+                                              request_stop);
+            options.stop_token = stop.get_token();
+            return client->call_dynamic(name, std::move(arguments), options);
+        });
+    } catch (...) {
+        async_->release();
+        throw;
+    }
 }
 
 Json Client::call_with_tasks(std::string_view name, Json arguments) {

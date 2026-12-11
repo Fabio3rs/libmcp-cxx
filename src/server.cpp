@@ -312,11 +312,16 @@ struct Server::Impl {
         const protocol::ToolDescriptor descriptor;
         ToolDefinition::ContextHandler handler;
         const ToolExecution execution;
+        const std::vector<std::string> required_scopes;
         std::mutex mutex;
         Entry(protocol::ToolDescriptor tool, ToolDefinition::ContextHandler fn,
-              ToolExecution policy)
+              ToolExecution policy, std::vector<std::string> scopes)
             : descriptor(std::move(tool)), handler(std::move(fn)),
-              execution(policy) {}
+              execution(policy), required_scopes(std::move(scopes)) {}
+
+        bool permits(const AuthContext *auth) const {
+            return detail::permits_scopes(auth, required_scopes);
+        }
 
         ToolResult invoke(const RequestContext &context,
                           const Json &arguments) {
@@ -332,6 +337,7 @@ struct Server::Impl {
         Json descriptor;
         std::map<std::string, bool, std::less<>> required_arguments;
         PromptHandler render;
+        std::vector<std::string> required_scopes;
         std::mutex mutex;
 
         [[nodiscard]] bool accepts(const Json &arguments) const {
@@ -350,6 +356,7 @@ struct Server::Impl {
     struct Resource {
         Json descriptor;
         ResourceReader read;
+        std::vector<std::string> required_scopes;
         std::mutex mutex;
         Resource(Json info, ResourceReader reader)
             : descriptor(std::move(info)), read(std::move(reader)) {}
@@ -404,7 +411,10 @@ void Server::enable_tasks(std::shared_ptr<TaskStore> store) {
 }
 
 Server &Server::add_task_tool(std::string name, std::string description,
-                              Json input_schema, TaskStarter start) {
+                              Json input_schema, TaskStarter start,
+                              std::vector<std::string> required_scopes,
+                              ToolDefinition::ContextHandler fallback,
+                              std::optional<std::chrono::milliseconds> ttl) {
     if (!start) {
         throw std::invalid_argument("Missing task starter");
     }
@@ -417,38 +427,46 @@ Server &Server::add_task_tool(std::string name, std::string description,
         throw std::logic_error(
             "Configure a task store before registering task tools");
     }
-    auto handler = [store,
-                    start = std::move(start)](const RequestContext &context,
-                                              const Json &arguments) mutable {
-        if (!context.client_capabilities ||
-            !protocol::supports_tasks(*context.client_capabilities)) {
-            throw TaskCapabilityRequired{};
-        }
-        auto task = store->create();
-        auto seed = store->snapshot(task);
-        try {
-            start(task, context, arguments);
-        } catch (const ToolError &error) {
-            (void)task.complete(ToolResult::error(error.what()));
-        } catch (...) {
-            (void)task.fail(detail::protocol::error_code::internal_error,
-                            "Task starter failed");
-        }
-        return ToolResult::deferred(std::move(seed));
-    };
-    return add_tool(ToolDefinition::contextual(std::move(name),
-                                               std::move(input_schema),
-                                               std::move(handler))
-                        .description(std::move(description)));
+    auto handler =
+        [store, ttl, scopes = required_scopes, start = std::move(start),
+         fallback = std::move(fallback)](const RequestContext &context,
+                                         const Json &arguments) mutable {
+            if (!context.client_capabilities ||
+                !protocol::supports_tasks(*context.client_capabilities)) {
+                if (fallback) {
+                    return fallback(context, arguments);
+                }
+                throw TaskCapabilityRequired{};
+            }
+            auto task = store->create(context.auth, scopes, ttl);
+            auto seed = store->snapshot(task);
+            try {
+                start(task, context, arguments);
+            } catch (const ToolError &error) {
+                (void)task.complete(ToolResult::error(error.what()));
+            } catch (...) {
+                (void)task.fail(detail::protocol::error_code::internal_error,
+                                "Task starter failed");
+            }
+            return ToolResult::deferred(std::move(seed));
+        };
+    auto tool = ToolDefinition::contextual(
+        std::move(name), std::move(input_schema), std::move(handler));
+    for (auto &scope : required_scopes) {
+        tool.require_scope(std::move(scope));
+    }
+    return add_tool(std::move(tool).description(std::move(description)));
 }
 
 Server &Server::add_raw_prompt(PromptDescriptor descriptor,
-                               PromptHandler render) {
+                               PromptHandler render,
+                               std::vector<std::string> required_scopes) {
     if (descriptor.name.empty() || !render) {
         throw std::invalid_argument("Prompt requires a name and handler");
     }
     auto prompt = std::make_unique<Impl::Prompt>();
     prompt->render = std::move(render);
+    prompt->required_scopes = std::move(required_scopes);
     auto &info = prompt->descriptor;
     info = {{"name", descriptor.name}};
     if (descriptor.title) {
@@ -495,7 +513,8 @@ Server &Server::add_raw_prompt(PromptDescriptor descriptor,
     return *this;
 }
 
-Server &Server::add_resource(ResourceLink descriptor, ResourceReader read) {
+Server &Server::add_resource(ResourceLink descriptor, ResourceReader read,
+                             std::vector<std::string> required_scopes) {
     if (descriptor.name.empty() || descriptor.uri.empty() || !read) {
         throw std::invalid_argument("Resource requires a name, URI and reader");
     }
@@ -503,6 +522,7 @@ Server &Server::add_resource(ResourceLink descriptor, ResourceReader read) {
     info.erase("type");
     auto resource =
         std::make_unique<Impl::Resource>(std::move(info), std::move(read));
+    resource->required_scopes = std::move(required_scopes);
     std::unique_lock lock(impl_->registry_mutex);
     if (impl_->serving.load(std::memory_order_relaxed) ||
         impl_->sealed.load(std::memory_order_relaxed)) {
@@ -573,9 +593,10 @@ Server &Server::register_tools(std::span<ToolDefinition> tools) {
             .raw_legacy_schema = std::move(raw_legacy_schema),
         };
         prepared.emplace(std::move(tool.name_),
-                         std::make_unique<Impl::Entry>(std::move(descriptor),
-                                                       std::move(tool.handler_),
-                                                       tool.execution_));
+                         std::make_unique<Impl::Entry>(
+                             std::move(descriptor), std::move(tool.handler_),
+                             tool.execution_,
+                             std::move(tool.required_scopes_)));
     }
 
     std::unique_lock lock(impl_->registry_mutex);
@@ -609,13 +630,24 @@ void Server::begin_serving() const {
 }
 
 const Json *Server::tool_input_schema(std::string_view name) const {
+    return tool_input_schema(name, nullptr);
+}
+
+const Json *Server::tool_input_schema(std::string_view name,
+                                      const AuthContext *auth) const {
     const auto *entry = impl_->find_tool(name);
-    return (entry != nullptr) ? &entry->descriptor.input_schema : nullptr;
+    return (entry && entry->permits(auth)) ? &entry->descriptor.input_schema
+                                           : nullptr;
 }
 
 Json Server::list_tools() const { return list_tools(default_protocol_version); }
 
 Json Server::list_tools(ProtocolVersion version) const {
+    return list_tools(version, nullptr);
+}
+
+Json Server::list_tools(ProtocolVersion version,
+                        const AuthContext *auth) const {
     protocol::ListToolsResult result;
     {
         std::shared_lock lock(impl_->registry_mutex, std::defer_lock);
@@ -624,7 +656,9 @@ Json Server::list_tools(ProtocolVersion version) const {
         }
         result.tools.reserve(impl_->tools.size());
         for (const auto &[name, entry] : impl_->tools) {
-            result.tools.emplace_back(entry->descriptor);
+            if (entry->permits(auth)) {
+                result.tools.emplace_back(entry->descriptor);
+            }
         }
     }
     // Entries are immutable and registration only inserts new entries.
@@ -638,6 +672,12 @@ std::optional<Json> Server::dispatch(Session &session,
 
 std::optional<Json> Server::dispatch(Session &session, const Json &request,
                                      std::stop_token stop_token) const {
+    return dispatch(session, request, std::move(stop_token), nullptr);
+}
+
+std::optional<Json> Server::dispatch(Session &session, const Json &request,
+                                     std::stop_token stop_token,
+                                     const AuthContext *auth) const {
     begin_serving();
     const auto message = protocol::read_envelope(request);
     if (const auto *error = std::get_if<protocol::RpcError>(&message)) {
@@ -820,17 +860,17 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                         "Missing taskId");
         }
         if (method == protocol::Method::get_task) {
-            if (auto snapshot = impl_->tasks->get(*task_id)) {
+            if (auto snapshot = impl_->tasks->get(*task_id, auth)) {
                 return success(std::move(*snapshot));
             }
         } else if (method == protocol::Method::cancel_task) {
-            if (impl_->tasks->cancel(*task_id)) {
+            if (impl_->tasks->cancel(*task_id, auth)) {
                 return success(Json::object());
             }
         } else {
             const auto responses = params.find("inputResponses");
             if (responses != params.end() &&
-                impl_->tasks->update(*task_id, *responses)) {
+                impl_->tasks->update(*task_id, *responses, auth)) {
                 return success(Json::object());
             }
         }
@@ -843,8 +883,8 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
             return fail(detail::protocol::error_code::invalid_params,
                         "This prototype does not issue pagination cursors");
         }
-        return success(list_tools(modern ? ProtocolVersion::v2026_07_28
-                                         : session.version));
+        return success(list_tools(
+            modern ? ProtocolVersion::v2026_07_28 : session.version, auth));
     }
     Json app_meta;
     if (modern && (method == protocol::Method::read_resource ||
@@ -863,6 +903,7 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         .stop_token = std::move(stop_token),
         .client_capabilities = capabilities,
         .client_info = client_info,
+        .auth = auth,
     };
     if (method == protocol::Method::list_prompts && !impl_->prompts.empty()) {
         if (params.contains("cursor") ||
@@ -872,7 +913,9 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         }
         auto prompts = Json::array();
         for (const auto &entry : impl_->prompts) {
-            prompts.push_back(entry.second->descriptor);
+            if (detail::permits_scopes(auth, entry.second->required_scopes)) {
+                prompts.push_back(entry.second->descriptor);
+            }
         }
         return success({{"prompts", std::move(prompts)}});
     }
@@ -891,7 +934,8 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                 "This prompt does not accept multi-round-trip requests");
         }
         const auto entry = impl_->prompts.find(*name);
-        if (entry == impl_->prompts.end()) {
+        if (entry == impl_->prompts.end() ||
+            !detail::permits_scopes(auth, entry->second->required_scopes)) {
             return fail(protocol::error_code::invalid_params,
                         "Unknown prompt: " + *name);
         }
@@ -940,7 +984,9 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         }
         auto resources = Json::array();
         for (const auto &entry : impl_->resources) {
-            resources.push_back(entry.second->descriptor);
+            if (detail::permits_scopes(auth, entry.second->required_scopes)) {
+                resources.push_back(entry.second->descriptor);
+            }
         }
         return success({{"resources", std::move(resources)}});
     }
@@ -953,7 +999,8 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                         "Invalid resource request");
         }
         const auto entry = impl_->resources.find(*uri);
-        if (entry == impl_->resources.end()) {
+        if (entry == impl_->resources.end() ||
+            !detail::permits_scopes(auth, entry->second->required_scopes)) {
             auto missing =
                 fail(modern ? detail::protocol::error_code::invalid_params
                             : detail::protocol::error_code::resource_not_found,
@@ -981,7 +1028,7 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                         "arguments and _meta; tasks unsupported");
         }
         auto *entry = impl_->find_tool(invocation->name);
-        if (entry == nullptr) {
+        if (entry == nullptr || !entry->permits(auth)) {
             return fail(detail::protocol::error_code::invalid_params,
                         "Unknown tool: " + std::string(invocation->name));
         }

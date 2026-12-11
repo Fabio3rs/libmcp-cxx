@@ -1,0 +1,46 @@
+name: MCP conformance
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea3d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: tests/conformance/package-lock.json
+      - name: Build conformance fixtures
+        run: |
+          cmake -S . -B build/conformance -G Ninja \
+            -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release \
+            -DMCP_ENABLE_HTTP=ON -DMCP_BUILD_CONFORMANCE_FIXTURE=ON \
+            -DMCP_BUILD_EXAMPLES=OFF -DMCP_BUILD_TESTS=OFF -DMCP_INSTALL=OFF
+          cmake --build build/conformance --target mcp_conformance_fixture
+      - name: Install pinned conformance runner
+        run: |
+          mkdir -p build/conformance-npm
+          cp tests/conformance/package.json tests/conformance/package-lock.json build/conformance-npm/
+          npm ci --prefix build/conformance-npm
+      - name: Check baseline
+        run: |
+          python3 tests/conformance/run.py \
+            build/conformance-npm/node_modules/.bin/conformance \
+            build/conformance/mcp_conformance_fixture build/conformance-results
+      - name: Upload conformance reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mcp-conformance-results
+          path: build/conformance-results/

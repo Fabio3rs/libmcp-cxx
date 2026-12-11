@@ -171,6 +171,28 @@ int main(int argc, char **argv) {
                                  context.stop_token.stop_requested());
                              return 0;
                          });
+        std::promise<void> parallel_started;
+        server->add_tool("await_parallel", "", mcp::arguments(),
+                         [&](const mcp::RequestContext &context) {
+                             parallel_started.set_value();
+                             std::condition_variable_any changed;
+                             std::mutex mutex;
+                             std::unique_lock lock(mutex);
+                             changed.wait_for(lock, context.stop_token, 4s,
+                                              [] { return false; });
+                             return 0;
+                         });
+        std::promise<void> shutdown_started;
+        server->add_tool("await_shutdown", "", mcp::arguments(),
+                         [&](const mcp::RequestContext &context) {
+                             shutdown_started.set_value();
+                             std::condition_variable_any changed;
+                             std::mutex mutex;
+                             std::unique_lock lock(mutex);
+                             changed.wait_for(lock, context.stop_token, 4s,
+                                              [] { return false; });
+                             return 0;
+                         });
         server->add_resource(
             {.uri = "memory://résumé", .name = "document"},
             [](const mcp::RequestContext &) {
@@ -184,18 +206,65 @@ int main(int argc, char **argv) {
                const mcp::Json &) {
                 (void)job.complete(mcp::ToolResult::text("finished"));
             });
+        server->prompt("restricted", "Restricted prompt", mcp::args(),
+                       [] { return mcp::PromptResult{}; }, {"catalog:read"});
+        server->add_resource(
+            {.uri = "memory://restricted", .name = "Restricted resource"},
+            [](const mcp::RequestContext &) {
+                return std::vector<mcp::ResourceContents>{};
+            },
+            {"catalog:read"});
         httplib::Server http;
-        mcp::HttpTransport transport(server, {.session_ttl = 1s});
+        mcp::HttpTransport transport(
+            server,
+            {.access = mcp::HttpOptions::Access::InsecureLocalDevelopment,
+             .session_ttl = 1s});
         transport.mount(http);
         std::atomic_bool generated_session = false;
         auto invalid_server =
             std::make_shared<mcp::Server>(std::string(1, char(0xff)), "1");
         mcp::HttpTransport invalid_transport(
-            invalid_server, {.session_id_generator = [&] {
-                generated_session = true;
-                return std::string("invalid-server-session");
-            }});
+            invalid_server,
+            {.access = mcp::HttpOptions::Access::InsecureLocalDevelopment,
+             .session_id_generator = [&] {
+                 generated_session = true;
+                 return std::string("invalid-server-session");
+             }});
         invalid_transport.mount(http, "/invalid");
+        mcp::HttpOptions protected_options;
+        protected_options.authenticate = [](const httplib::Request &request)
+            -> std::optional<mcp::AuthContext> {
+            const auto token = request.get_header_value("Authorization");
+            if (token == "Bearer expired") {
+                return mcp::AuthContext{
+                    .subject = "expired",
+                    .issuer = "fixture",
+                    .scopes = {},
+                    .expires_at = std::chrono::system_clock::now() - 1s};
+            }
+            if (token == "Bearer alice" || token == "Bearer bob") {
+                return mcp::AuthContext{
+                    .subject = token.substr(7),
+                    .issuer = "fixture",
+                    .scopes = token == "Bearer alice"
+                                  ? std::vector<std::string>{"catalog:read"}
+                                  : std::vector<std::string>{}};
+            }
+            return std::nullopt;
+        };
+        auto proxy_options = protected_options;
+        proxy_options.access = mcp::HttpOptions::Access::Remote;
+        proxy_options.tls = mcp::HttpOptions::TlsDeployment::trusted_proxy;
+        proxy_options.allowed_hosts = {"mcp.example.test"};
+        proxy_options.trusted_proxy_peers = {"127.0.0.1"};
+        mcp::HttpTransport proxy_transport(server, proxy_options);
+        proxy_transport.mount(http, "/proxy");
+        proxy_options.trusted_proxy_peers = {"::1"};
+        mcp::HttpTransport untrusted_proxy_transport(server, proxy_options);
+        untrusted_proxy_transport.mount(http, "/untrusted-proxy");
+        mcp::HttpTransport protected_transport(server,
+                                               std::move(protected_options));
+        protected_transport.mount(http, "/protected");
         const auto port = http.bind_to_any_port("127.0.0.1");
         if (port <= 0) {
             throw std::runtime_error("Could not bind the HTTP test listener");
@@ -208,6 +277,94 @@ int main(int argc, char **argv) {
         httplib::Client connection("127.0.0.1", port);
         connection.set_connection_timeout(3s);
         connection.set_read_timeout(5s);
+        const auto denied = connection.Get("/protected");
+        const auto bad_origin = connection.Get(
+            "/protected",
+            httplib::Headers{{"Authorization", "Bearer alice"},
+                             {"Origin", "https://invalid.example"}});
+        const auto bad_host = connection.Get(
+            "/protected", httplib::Headers{{"Authorization", "Bearer alice"},
+                                           {"Host", "invalid.example"}});
+        if (!denied || denied->status != 401 || !bad_origin ||
+            bad_origin->status != 403 || !bad_host || bad_host->status != 403) {
+            throw std::runtime_error("HTTP authentication policy failed");
+        }
+        const auto expired_credential = connection.Get(
+            "/protected",
+            httplib::Headers{{"Authorization", "Bearer expired"}});
+        const auto invalid = connection.Get(
+            "/protected",
+            httplib::Headers{{"Authorization", "Bearer invalid"}});
+        const httplib::Headers proxy_headers{{"Authorization", "Bearer alice"},
+                                             {"Host", "mcp.example.test"}};
+        const auto via_proxy = connection.Options("/proxy", proxy_headers);
+        const auto untrusted =
+            connection.Options("/untrusted-proxy", proxy_headers);
+        auto forwarded_headers = proxy_headers;
+        forwarded_headers.emplace("X-Forwarded-For", "127.0.0.1");
+        const auto rewritten = connection.Options("/proxy", forwarded_headers);
+        if (!expired_credential || expired_credential->status != 401 ||
+            !invalid || invalid->status != 401 || !via_proxy ||
+            via_proxy->status != 405 || !untrusted ||
+            untrusted->status != 403 || !rewritten ||
+            rewritten->status != 403) {
+            throw std::runtime_error("HTTP credential or proxy policy failed");
+        }
+
+        const auto catalog = [&](std::string token, std::string method) {
+            httplib::Headers headers{
+                {"Authorization", "Bearer " + token},
+                {"Accept", "application/json, text/event-stream"},
+                {"MCP-Protocol-Version", "2026-07-28"},
+                {"Mcp-Method", method}};
+            const auto reply = connection.Post(
+                "/protected", headers,
+                mcp::Json{{"jsonrpc", "2.0"},
+                          {"id", 1},
+                          {"method", method},
+                          {"params",
+                           {{"_meta",
+                             {{"io.modelcontextprotocol/protocolVersion",
+                               "2026-07-28"},
+                              {"io.modelcontextprotocol/clientInfo",
+                               {{"name", "test"}, {"version", "1"}}},
+                              {"io.modelcontextprotocol/clientCapabilities",
+                               mcp::Json::object()}}}}}}
+                    .dump(),
+                "application/json");
+            if (!reply || reply->status != 200) {
+                throw std::runtime_error("Authenticated catalog failed");
+            }
+            return mcp::Json::parse(reply->body).at("result");
+        };
+        if (catalog("alice", "prompts/list").at("prompts").size() != 1 ||
+            !catalog("bob", "prompts/list").at("prompts").empty() ||
+            catalog("alice", "resources/list").at("resources").size() !=
+                catalog("bob", "resources/list").at("resources").size() + 1) {
+            throw std::runtime_error(
+                "Scoped catalogs exposed restricted entries");
+        }
+        const auto opened = connection.Post(
+            "/protected",
+            httplib::Headers{{"Authorization", "Bearer alice"},
+                             {"Accept", "application/json, text/event-stream"}},
+            R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})",
+            "application/json");
+        if (!opened || opened->status != 200 ||
+            !opened->has_header("Mcp-Session-Id")) {
+            throw std::runtime_error("Authenticated initialize failed");
+        }
+        const auto session = opened->get_header_value("Mcp-Session-Id");
+        const auto cross_identity = connection.Delete(
+            "/protected", httplib::Headers{{"Authorization", "Bearer bob"},
+                                           {"Mcp-Session-Id", session}});
+        const auto owner = connection.Delete(
+            "/protected", httplib::Headers{{"Authorization", "Bearer alice"},
+                                           {"Mcp-Session-Id", session}});
+        if (!cross_identity || cross_identity->status != 404 || !owner ||
+            owner->status != 204) {
+            throw std::runtime_error("HTTP session identity isolation failed");
+        }
         mcp::HttpClientTransport modern_remote(connection);
         mcp::Client modern(modern_remote.transport());
         const auto discovery = modern.connect_auto("http-client", "1");
@@ -295,6 +452,87 @@ int main(int argc, char **argv) {
             "completed") {
             throw std::runtime_error("Modern HTTP task polling failed");
         }
+        const auto controlled_call = [&](const mcp::CallOptions &options,
+                                         mcp::CallError::Kind expected) {
+            try {
+                (void)modern.call_dynamic("slow", mcp::Json::object(), options);
+            } catch (const mcp::CallError &error) {
+                if (error.kind() == expected) {
+                    return;
+                }
+                throw;
+            }
+            throw std::runtime_error("Controlled call unexpectedly completed");
+        };
+        const auto before_timeout = std::chrono::steady_clock::now();
+        controlled_call({.timeout = 50ms}, mcp::CallError::Kind::timeout);
+        if (std::chrono::steady_clock::now() - before_timeout >= 900ms) {
+            throw std::runtime_error(
+                "Call deadline did not interrupt the HTTP response");
+        }
+
+        std::stop_source stop;
+        std::jthread canceller([&] {
+            std::this_thread::sleep_for(40ms);
+            stop.request_stop();
+        });
+        controlled_call({.stop_token = stop.get_token()},
+                        mcp::CallError::Kind::cancelled);
+        if (!modern.call_dynamic("routed", args, {.timeout = 1s}).is_object()) {
+            throw std::runtime_error("Unexpected result after cancellation");
+        }
+        mcp::HttpClientTransport parallel_transport(
+            [port] {
+                return std::make_unique<httplib::Client>("127.0.0.1", port);
+            },
+            {.max_async_requests = 2});
+        mcp::Client parallel(parallel_transport.transport());
+        (void)parallel.connect_auto("parallel", "1");
+        (void)parallel.list_tools();
+        std::stop_source stop_one;
+        auto slow = parallel.call_async("await_parallel", mcp::Json::object(),
+                                        {.stop_token = stop_one.get_token()});
+        if (parallel_started.get_future().wait_for(3s) !=
+            std::future_status::ready) {
+            throw std::runtime_error(
+                "Parallel request did not reach the server");
+        }
+        auto fast = parallel.call_async("routed", args, {.timeout = 500ms});
+        (void)fast.get();
+        if (slow.wait_for(0s) != std::future_status::timeout) {
+            throw std::runtime_error(
+                "Fast request did not finish before the pending request");
+        }
+        stop_one.request_stop();
+        try {
+            (void)slow.get();
+            throw std::runtime_error("Parallel cancellation was ignored");
+        } catch (const mcp::CallError &error) {
+            if (error.kind() != mcp::CallError::Kind::cancelled) {
+                throw;
+            }
+        }
+        auto during_close = parallel.call_async("await_shutdown");
+        if (shutdown_started.get_future().wait_for(3s) !=
+                std::future_status::ready ||
+            !parallel.close(2s) || !parallel.close(2s)) {
+            throw std::runtime_error(
+                "Parallel HTTP client did not close cleanly");
+        }
+        try {
+            (void)during_close.get();
+            throw std::runtime_error(
+                "Shutdown did not cancel the pending call");
+        } catch (const mcp::CallError &error) {
+            if (error.kind() != mcp::CallError::Kind::cancelled) {
+                throw;
+            }
+        }
+        try {
+            (void)parallel.call_async("routed", args);
+            throw std::runtime_error("Closed client admitted another call");
+        } catch (const std::logic_error &) {
+        }
         auto active = std::async(std::launch::async, [&] {
             try {
                 (void)modern.call_dynamic("await_disconnect");
@@ -359,7 +597,9 @@ int main(int argc, char **argv) {
             throw std::runtime_error(
                 "Session did not expire after the idle timeout");
         }
-        remote.close();
+        if (!client.close(2s)) {
+            throw std::runtime_error("Legacy client did not close");
+        }
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

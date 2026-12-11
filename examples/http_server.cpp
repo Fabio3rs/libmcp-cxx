@@ -37,8 +37,6 @@ int main(int argc, char **argv) {
                                httplib::Response &response) {
             response.set_content(R"({"status":"ok"})", "application/json");
         });
-        mcp::HttpTransport transport(rpc);
-        transport.mount(http, argc == 3 ? std::string{argv[2]} : "/mcp");
         if (port == 0) {
             port = http.bind_to_any_port("127.0.0.1");
             if (port <= 0) {
@@ -49,6 +47,12 @@ int main(int argc, char **argv) {
             std::cerr << "Could not bind requested loopback port\n";
             return 1;
         }
+        const auto authority = ":" + std::to_string(port);
+        mcp::HttpTransport transport(
+            rpc, {.access = mcp::HttpOptions::Access::InsecureLocalDevelopment,
+                  .allowed_origins = {"http://127.0.0.1" + authority,
+                                      "http://localhost" + authority}});
+        transport.mount(http, argc == 3 ? std::string{argv[2]} : "/mcp");
         std::cerr << "MCP_HTTP_PORT=" << port << '\n' << std::flush;
         return http.listen_after_bind() ? 0 : 1;
     } catch (const std::exception &error) {

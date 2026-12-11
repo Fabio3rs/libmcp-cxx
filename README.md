@@ -180,15 +180,77 @@ the server on port 8080. To mount MCP in an existing HTTP server:
 auto core = std::make_shared<mcp::Server>("embedded", "0.1.0");
 demo::register_tools(*core); // example tools
 httplib::Server http;
-mcp::HttpTransport transport{core};
+mcp::HttpTransport transport{
+    core, {.access = mcp::HttpOptions::Access::InsecureLocalDevelopment}};
 transport.mount(http, "/mcp");
 http.listen("127.0.0.1", 8080);
 ```
+
+O exemplo usa o modo de desenvolvimento, restrito a peers de loopback. Para
+migrar uma aplicação HTTP, forneça um callback `HttpOptions::authenticate`
+que valide a credencial e retorne `AuthContext` com emissor e sujeito, ou
+`std::nullopt` em caso de rejeição. O modo padrão, `LocalOnly`, exige esse
+callback e limita o acesso a loopback. O modo `Remote` exige autenticação,
+`allowed_hosts` e uma declaração de TLS direto ou de terminação TLS por proxy
+com `trusted_proxy_peers` explícitos. O consumidor continua responsável pelo
+listener e pela implantação TLS. Para Bearer estático com rotação, inclua
+`<mcp/http_bearer.hpp>`, vincule `OpenSSL::Crypto` e atribua ao callback o
+resultado de `mcp::auth::bearer_token(token, identity)`. As cópias do provider
+compartilham a credencial atualizada por `rotate`. Use `.require_scope()`
+no registro de tools. Prompts, resources e Task tools aceitam uma lista de
+scopes no registro. O callback `HttpOptions::authorize` permite aplicar
+políticas adicionais por requisição. Provedores que retornam
+`AuthContext::expires_at` delegam ao transporte a checagem da expiração. Mantenha a reescrita de peer do cpp-httplib
+desabilitada e configure o proxy para preservar o Host autorizado e remover
+`Forwarded` e `X-Forwarded-For` antes de encaminhar ao endpoint MCP.
+
 
 The handlers share ownership of the MCP server and transport state.
 The host controls the listener and can register additional routes.
 Run `./build/local/mcp_http_server 8080 /integrations/mcp` to try a custom
 mount alongside the example's `/health` route.
+
+### Chamadas HTTP simultâneas
+
+Crie `HttpClientTransport` com uma factory de conexões e invoque
+`Client::call_async` após conectar. Cada chamada usa uma conexão própria,
+com IDs únicos no cliente lógico, e aceita `CallOptions`. A factory deve
+sempre usar o mesmo endpoint e a mesma política de credenciais e TLS.
+`HttpClientOptions::max_async_requests` limita as chamadas assíncronas
+em voo. Use um único coordenador para iniciar chamadas e fechar o cliente.
+`Client::close(timeout)` interrompe chamadas em voo, aguarda suas conexões
+e encerra a sessão legada. Se o prazo expirar, a operação retorna `false`
+e pode ser repetida. O prazo de uma chamada individual começa quando ela
+entra em execução.
+
+### mTLS opcional do libmcp-cxx
+
+O mTLS autentica clientes no transporte HTTPS usando certificados X.509.
+É uma opção de implantação do SDK para ambientes que exigem identidade por
+certificado, como serviços internos com CA privada. A autorização HTTP da
+especificação MCP descreve OAuth. O suporte aqui usa a camada TLS do host e
+mantém as mensagens MCP das duas revisões. Outros clientes podem usar o
+endpoint se o transporte HTTP deles estiver configurado para apresentar
+certificado de cliente. O SDK Python oficial, por exemplo, admite mTLS por
+meio de um cliente HTTP personalizado.
+[Autorização MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) ·
+[Transportes do SDK Python](https://github.com/modelcontextprotocol/python-sdk/blob/main/docs/client/transports.md)
+
+Configure com `-DMCP_ENABLE_HTTP=ON -DMCP_ENABLE_HTTP_MTLS=ON` e vincule
+`mcp::http`. Com OpenSSL 3, `<mcp/http_mtls.hpp>` fornece
+`make_mtls_server` e `make_mtls_client`. Cada factory recebe caminhos para o
+certificado, a chave privada e a CA usada para verificar o peer. Passe a URL
+HTTPS ao cliente e monte o transporte no listener criado pelo host.
+
+Configure `HttpOptions::tls` como `TlsDeployment::direct` e use
+`mcp::auth::mtls(mapper)` como callback de autenticação. O mapper só deve
+retornar identidade para SANs autorizados e atribui os scopes da aplicação.
+Use um identificador estável para manter a identidade quando o certificado
+for rotacionado. O build stdio-only continua sem OpenSSL.
+
+O teste `http_mtls` usa o executável `openssl` para gerar em diretório
+temporário uma CA e certificados válidos por 3653 dias, além de credenciais
+inválidas para os cenários negativos. As chaves são descartadas ao fim do teste.
 
 ## Use as a library
 
@@ -497,16 +559,30 @@ message carries a `Content` block. Clients discover the templates through
   tools to be added during dispatch. The default freezes registration at the
   first dispatch. Explicit `seal()` freezes either kind of registry.
 - Set `StdioOptions::max_concurrent_requests` to a positive bound to process
-  tool calls, resource reads and prompt rendering on workers. A `notifications/cancelled`
+  tool calls, resource reads and prompt rendering on reusable workers. A `notifications/cancelled`
   message requests the matching worker's stop token and suppresses its reply.
 - For a modern HTTP tool call, resource read or prompt request, the server monitors the
   connection and signals the callback on disconnect. Another thread may call
   `HttpClientTransport::cancel_in_flight()` on a dedicated HTTP client.
+  For a synchronous HTTP tool call, pass `mcp::CallOptions` to
+  `Client::call_dynamic`. The deadline also covers any tool-schema lookup.
+  `CallError::Kind::timeout` and `CallError::Kind::cancelled` distinguish
+  the two outcomes. The adapter interrupts the HTTP socket. OS operations
+  such as name resolution can still delay its return. A raw stdio stream
+  does not provide interruptible reads. On POSIX use
+  `stdio_client_transport(read_fd, write_fd)` with distinct nonblocking
+  descriptors for interruptible tool calls. After timeout or cancellation
+  during a read, the client attempts a cancellation notification and retires
+  that stream. The application owns the descriptors and can reconnect with a
+  new transport.
 - Enable modern Tasks with a `TaskStore` scoped to the caller's authorization
   domain. A task tool receives a copyable `TaskHandle`. An external callback
   can complete it, report a protocol failure, or request input. The client can
   poll, provide input, and cancel. Task state is held in process until expiry.
   The default store accepts 256 tasks and retains each for ten minutes.
+  Set a per-tool lifetime in `add_task_tool` or a per-task lifetime in
+  `TaskStore::create`. Expiration removes the record and requests cooperative
+  stop on unfinished work. The application owns any changes made by that work.
 
 ```cpp
 server.enable_tasks(std::make_shared<mcp::TaskStore>());
@@ -520,8 +596,13 @@ Here `catalog.on_refreshed` is an application-provided event source. The
 starter must copy any arguments it needs after returning. The caller can
 pass client capabilities such as elicitation through
 `Client::set_request_capabilities`. Use `call_with_tasks` when prepared to
-handle both a complete result and a task handle. See the
+handle both a complete result and a task handle. Supply a synchronous
+fallback to `add_task_tool` to support callers without the extension, including
+legacy peers. See the
 [support matrix and transport limits](docs/STATUS.md).
+
+- O [baseline de conformidade oficial](tests/conformance/README.md) cobre as
+  duas revisões, nos papéis de cliente e servidor.
 
 - The module and cxx_execute examples have been verified with Clang.
   See the [validation report](docs/VALIDATION.md) for toolchain details.

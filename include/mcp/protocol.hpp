@@ -2,11 +2,16 @@
 
 #include <mcp/types.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace mcp {
 
@@ -42,6 +47,24 @@ using RequestId = std::variant<std::int64_t, std::uint64_t, std::string_view>;
 
 // The ID's string and metadata borrow from the request. Copy their contents
 // if they are needed after the callback returns.
+struct AuthContext {
+    std::string subject;
+    std::string issuer;
+    std::vector<std::string> scopes;
+    Json claims = Json::object();
+    std::optional<std::chrono::system_clock::time_point> expires_at;
+};
+
+namespace detail {
+inline bool permits_scopes(const AuthContext *auth,
+                           std::span<const std::string> required) {
+    return std::ranges::all_of(required, [auth](const auto &scope) {
+        return auth &&
+               std::ranges::find(auth->scopes, scope) != auth->scopes.end();
+    });
+}
+} // namespace detail
+
 struct RequestContext {
     RequestId id;
     ProtocolVersion version;
@@ -49,6 +72,7 @@ struct RequestContext {
     std::stop_token stop_token{};
     const Json *client_capabilities = nullptr;
     const Json *client_info = nullptr;
+    const AuthContext *auth = nullptr;
 };
 
 } // namespace mcp

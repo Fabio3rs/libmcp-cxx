@@ -79,7 +79,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "0") {
         httplib::Server http;
         http.set_tcp_nodelay(true);
-        mcp::HttpTransport transport(server);
+        mcp::HttpTransport transport(
+            server,
+            {.access = mcp::HttpOptions::Access::InsecureLocalDevelopment});
         transport.mount(http);
         const auto port = http.bind_to_any_port("127.0.0.1");
         if (port <= 0) {

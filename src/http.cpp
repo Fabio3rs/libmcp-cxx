@@ -35,6 +35,44 @@ using detail::http_wire::lower;
 using detail::http_wire::trim;
 using detail::http_wire::valid_session_id;
 
+bool valid_host(std::string_view authority) {
+    const auto separator =
+        authority.starts_with("[") ? authority.find(']') : authority.find(':');
+    const bool ipv6 = authority.starts_with("[");
+    if (ipv6 && separator == std::string_view::npos) {
+        return false;
+    }
+    const auto hostname = authority.substr(0, separator);
+    if (ipv6) {
+        const auto address = std::string(hostname.substr(1));
+        if (address.find(':') == std::string::npos ||
+            !httplib::detail::is_ip_address(address)) {
+            return false;
+        }
+    } else if (hostname.empty() ||
+               hostname.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJ"
+                                          "KLMNOPQRSTUVWXYZ0123456789-.") !=
+                   std::string_view::npos) {
+        return false;
+    }
+    if (separator == std::string_view::npos) {
+        return true;
+    }
+    auto port = authority.substr(separator + (ipv6 ? 1 : 0));
+    if (ipv6 && port.empty()) {
+        return true;
+    }
+    if (!port.starts_with(":")) {
+        return false;
+    }
+    port.remove_prefix(1);
+    unsigned value{};
+    const auto [end, error] =
+        std::from_chars(port.data(), port.data() + port.size(), value);
+    return error == std::errc{} && end == port.data() + port.size() &&
+           value > 0 && value <= 65535;
+}
+
 // A media type with q=0 is explicitly unacceptable. This deliberately requires
 // both MIME types named by MCP instead of assuming a browser's */* is
 // sufficient.
@@ -128,6 +166,7 @@ struct HttpTransport::State {
     struct Connection {
         std::mutex mutex;
         Session rpc;
+        AuthContext identity;
         Clock::time_point last_used = Clock::now();
         bool closed = false;
     };
@@ -141,12 +180,39 @@ struct HttpTransport::State {
                         httplib::Response &response) const {
         // Reject ambiguous security-sensitive headers, not merely the first
         // value.
-        for (const auto *name : {"Origin", "Mcp-Session-Id"}) {
+        for (const auto *name :
+             {"Host", "Origin", "Authorization", "Mcp-Session-Id"}) {
             if (request.get_header_value_count(name) > 1) {
                 fail(response, httplib::StatusCode::BadRequest_400,
                      "duplicate security-sensitive header");
                 return false;
             }
+        }
+        const auto peer = httplib::detail::canonical_ip(request.remote_addr);
+        const bool loopback =
+            peer == "::1" ||
+            (peer.starts_with("127.") && httplib::detail::is_ip_address(peer));
+        const auto host = lower(request.get_header_value("Host"));
+        const auto port = ":" + std::to_string(request.local_port);
+        const bool local_host = host == "localhost" || host == "127.0.0.1" ||
+                                host == "[::1]" || host == "localhost" + port ||
+                                host == "127.0.0.1" + port ||
+                                host == "[::1]" + port;
+        const bool allowed_host =
+            options.allowed_hosts.empty()
+                ? local_host
+                : std::ranges::find(options.allowed_hosts, host) !=
+                      options.allowed_hosts.end();
+        if (!allowed_host || request.has_header("Forwarded") ||
+            request.has_header("X-Forwarded-For") ||
+            (options.access != HttpOptions::Access::Remote && !loopback) ||
+            !httplib::detail::is_ip_address(peer) ||
+            (options.tls == HttpOptions::TlsDeployment::trusted_proxy &&
+             std::ranges::find(options.trusted_proxy_peers, peer) ==
+                 options.trusted_proxy_peers.end())) {
+            fail(response, httplib::StatusCode::Forbidden_403,
+                 "HTTP deployment policy denied the request");
+            return false;
         }
         if (request.has_header("Origin")) {
             const auto origin = request.get_header_value("Origin");
@@ -169,6 +235,31 @@ struct HttpTransport::State {
         return true;
     }
 
+    std::optional<AuthContext> authenticate(const httplib::Request &request,
+                                            httplib::Response &response) const {
+        if (!common_headers(request, response)) {
+            return std::nullopt;
+        }
+        if (options.access == HttpOptions::Access::InsecureLocalDevelopment) {
+            return AuthContext{};
+        }
+        try {
+            auto identity = options.authenticate(request);
+            if (identity && !identity->issuer.empty() &&
+                !identity->subject.empty() &&
+                (!identity->expires_at ||
+                 *identity->expires_at > std::chrono::system_clock::now())) {
+                return identity;
+            }
+        } catch (...) {
+            // Provider failures fail closed without disclosing credentials.
+        }
+        response.set_header("WWW-Authenticate", "Bearer");
+        fail(response, httplib::StatusCode::Unauthorized_401,
+             "Authentication required");
+        return std::nullopt;
+    }
+
     void collect_expired_locked() {
         const auto now = Clock::now();
         std::erase_if(sessions, [&](auto &pair) {
@@ -186,7 +277,8 @@ struct HttpTransport::State {
     }
 
     std::shared_ptr<Connection> lookup(const httplib::Request &request,
-                                       httplib::Response &response) {
+                                       httplib::Response &response,
+                                       const AuthContext &identity) {
         const auto id = request.get_header_value("Mcp-Session-Id");
         if (id.empty()) {
             fail(response, httplib::StatusCode::BadRequest_400,
@@ -196,7 +288,9 @@ struct HttpTransport::State {
         std::scoped_lock lock(sessions_mutex);
         collect_expired_locked();
         const auto found = sessions.find(id);
-        if (found == sessions.end()) {
+        if (found == sessions.end() ||
+            found->second->identity.issuer != identity.issuer ||
+            found->second->identity.subject != identity.subject) {
             fail(response, httplib::StatusCode::NotFound_404,
                  "MCP session does not exist or has expired");
             return {};
@@ -212,9 +306,12 @@ struct HttpTransport::State {
         return found->second;
     }
 
-    void initialize(const Json &input, httplib::Response &response) {
+    void initialize(const Json &input, httplib::Response &response,
+                    const AuthContext &identity) {
         auto connection = std::make_shared<Connection>();
-        const auto reply = server->dispatch(connection->rpc, input);
+        connection->identity = identity;
+        const auto reply =
+            server->dispatch(connection->rpc, input, {}, &identity);
         if (!reply || !reply->contains("result") ||
             connection->rpc.phase != Session::Phase::initialized) {
             rpc_reply(response, reply);
@@ -291,7 +388,8 @@ struct HttpTransport::State {
     }
 
     bool serve_modern(const httplib::Request &request,
-                      httplib::Response &response, const Json &input) {
+                      httplib::Response &response, const Json &input,
+                      const AuthContext &identity) {
         namespace protocol = detail::protocol;
         const auto version = request.get_header_value("MCP-Protocol-Version");
         const auto params = input.find("params");
@@ -303,7 +401,12 @@ struct HttpTransport::State {
                 ? nullptr
                 : protocol::read_string(*meta, protocol::version_key);
         const auto *method = protocol::read_string(input, "method");
-        if ((body_version == nullptr) && !request.has_header("Mcp-Method") &&
+        const auto method_count = request.get_header_value_count("Mcp-Method");
+        const bool compatible_legacy_method =
+            method_count == 0 ||
+            (method_count == 1 && version == protocol_version && method &&
+             request.get_header_value("Mcp-Method") == *method);
+        if ((body_version == nullptr) && compatible_legacy_method &&
             ((method == nullptr) || *method != "server/discover") &&
             (version.empty() || version == protocol_version)) {
             if (request.get_header_value_count("MCP-Protocol-Version") > 1) {
@@ -321,7 +424,8 @@ struct HttpTransport::State {
         const auto header_name = request.get_header_value("Mcp-Name");
         const bool call =
             (method != nullptr) && *method == "tools/call" && (name != nullptr);
-        const auto *schema = call ? server->tool_input_schema(*name) : nullptr;
+        const auto *schema =
+            call ? server->tool_input_schema(*name, &identity) : nullptr;
         if ((body_version == nullptr) ||
             request.get_header_value_count("MCP-Protocol-Version") != 1 ||
             version != *body_version || (method == nullptr) ||
@@ -379,12 +483,13 @@ struct HttpTransport::State {
                                      [] { return false; });
                 }
             });
-            reply = server->dispatch(stateless, input, cancelled.get_token());
+            reply = server->dispatch(stateless, input, cancelled.get_token(),
+                                     &identity);
             if (cancelled.stop_requested()) {
                 return true;
             }
         } else {
-            reply = server->dispatch(stateless, input);
+            reply = server->dispatch(stateless, input, {}, &identity);
         }
         rpc_reply(response, reply);
         if (reply && reply->contains("error")) {
@@ -405,7 +510,8 @@ struct HttpTransport::State {
 
     void post(const httplib::Request &request, httplib::Response &response,
               const httplib::ContentReader &reader) {
-        if (!common_headers(request, response)) {
+        auto identity = authenticate(request, response);
+        if (!identity) {
             return;
         }
         if (!accepts(request, "application/json") ||
@@ -453,17 +559,30 @@ struct HttpTransport::State {
                 "application/json");
             return;
         }
-        if (serve_modern(request, response, input)) {
+        if (options.authorize) {
+            try {
+                if (!options.authorize(*identity, input)) {
+                    fail(response, httplib::StatusCode::Forbidden_403,
+                         "Operation forbidden");
+                    return;
+                }
+            } catch (...) {
+                fail(response, httplib::StatusCode::InternalServerError_500,
+                     "Authorization provider failed");
+                return;
+            }
+        }
+        if (serve_modern(request, response, input, *identity)) {
             return;
         }
         const bool init = input.is_object() && input.contains("method") &&
                           input.at("method").is_string() &&
                           input.at("method") == "initialize";
         if (init && !request.has_header("Mcp-Session-Id")) {
-            initialize(input, response);
+            initialize(input, response, *identity);
             return;
         }
-        auto connection = lookup(request, response);
+        auto connection = lookup(request, response, *identity);
         if (!connection) {
             return;
         }
@@ -474,15 +593,17 @@ struct HttpTransport::State {
             return;
         }
         // Missing version header can be inferred from this negotiated session.
-        rpc_reply(response, server->dispatch(connection->rpc, input));
+        rpc_reply(response,
+                  server->dispatch(connection->rpc, input, {}, &*identity));
         connection->last_used = Clock::now();
     }
 
     void remove(const httplib::Request &request, httplib::Response &response) {
-        if (!common_headers(request, response)) {
+        auto identity = authenticate(request, response);
+        if (!identity) {
             return;
         }
-        auto connection = lookup(request, response);
+        auto connection = lookup(request, response, *identity);
         if (!connection) {
             return;
         }
@@ -508,6 +629,29 @@ HttpTransport::HttpTransport(std::shared_ptr<const Server> server,
         options.session_ttl.count() <= 0) {
         throw std::invalid_argument("HTTP limits must be positive");
     }
+    using Access = HttpOptions::Access;
+    using Tls = HttpOptions::TlsDeployment;
+    if ((options.access != Access::InsecureLocalDevelopment &&
+         !options.authenticate) ||
+        (options.access == Access::Remote &&
+         (options.allowed_hosts.empty() || options.tls == Tls::none)) ||
+        (options.tls == Tls::trusted_proxy &&
+         (options.access != Access::Remote ||
+          options.trusted_proxy_peers.empty()))) {
+        throw std::invalid_argument("Incomplete MCP HTTP deployment policy");
+    }
+    for (auto &host : options.allowed_hosts) {
+        if (!valid_host(host)) {
+            throw std::invalid_argument("Invalid permitted HTTP Host");
+        }
+        host = lower(host);
+    }
+    for (auto &peer : options.trusted_proxy_peers) {
+        if (!httplib::detail::is_ip_address(peer)) {
+            throw std::invalid_argument("Invalid trusted proxy IP address");
+        }
+        peer = httplib::detail::canonical_ip(peer);
+    }
     if (!options.session_id_generator) {
         options.session_id_generator = detail::random_id;
     }
@@ -525,10 +669,11 @@ void HttpTransport::mount(httplib::Server &http,
     });
     http.Get(route, [state = state_](const httplib::Request &request,
                                      httplib::Response &response) {
-        if (!state->common_headers(request, response)) {
+        auto identity = state->authenticate(request, response);
+        if (!identity) {
             return;
         }
-        auto connection = state->lookup(request, response);
+        auto connection = state->lookup(request, response, *identity);
         if (!connection) {
             return;
         }
@@ -544,7 +689,8 @@ void HttpTransport::mount(httplib::Server &http,
     });
     const auto unsupported = [state = state_](const httplib::Request &request,
                                               httplib::Response &response) {
-        if (!state->common_headers(request, response)) {
+        auto identity = state->authenticate(request, response);
+        if (!identity) {
             return;
         }
         response.status = httplib::StatusCode::MethodNotAllowed_405;

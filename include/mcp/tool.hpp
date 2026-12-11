@@ -199,6 +199,18 @@ class ToolDefinition {
         return std::move(*this);
     }
 
+    ToolDefinition &require_scope(std::string scope) & {
+        if (scope.empty()) {
+            throw std::invalid_argument("Required scope must not be empty");
+        }
+        required_scopes_.push_back(std::move(scope));
+        return *this;
+    }
+    ToolDefinition require_scope(std::string scope) && {
+        require_scope(std::move(scope));
+        return std::move(*this);
+    }
+
     // Concurrent callbacks must synchronize their own state.
     ToolDefinition &execution(ToolExecution policy) & noexcept {
         execution_ = policy;
@@ -235,6 +247,7 @@ class ToolDefinition {
     ToolAnnotations annotations_;
     bool legacy_value_envelope_ = false;
     ContextHandler handler_;
+    std::vector<std::string> required_scopes_;
     ToolExecution execution_ = ToolExecution::Serialized;
 };
 

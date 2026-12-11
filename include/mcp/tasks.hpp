@@ -40,11 +40,16 @@ class MCP_CORE_API TaskStore {
     TaskStore(const TaskStore &) = delete;
     TaskStore &operator=(const TaskStore &) = delete;
 
-    [[nodiscard]] TaskHandle create();
+    [[nodiscard]] TaskHandle
+    create(const AuthContext *auth = nullptr,
+           std::vector<std::string> required_scopes = {},
+           std::optional<std::chrono::milliseconds> ttl = std::nullopt);
     [[nodiscard]] Json snapshot(const TaskHandle &handle) const;
-    [[nodiscard]] std::optional<Json> get(const std::string &id) const;
-    bool cancel(const std::string &id);
-    bool update(const std::string &id, const Json &responses);
+    [[nodiscard]] std::optional<Json>
+    get(const std::string &id, const AuthContext *auth = nullptr) const;
+    bool cancel(const std::string &id, const AuthContext *auth = nullptr);
+    bool update(const std::string &id, const Json &responses,
+                const AuthContext *auth = nullptr);
 
   private:
     struct Impl;

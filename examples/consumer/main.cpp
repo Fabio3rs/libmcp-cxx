@@ -47,7 +47,9 @@ int main() {
 #ifdef MCP_CONSUMER_HTTP
     auto http_server =
         std::make_shared<mcp::Server>("installed-http-consumer", "0.1.0");
-    mcp::HttpTransport transport{http_server};
+    mcp::HttpTransport transport(
+        http_server,
+        {.access = mcp::HttpOptions::Access::InsecureLocalDevelopment});
     httplib::Server http;
     transport.mount(http);
 #endif

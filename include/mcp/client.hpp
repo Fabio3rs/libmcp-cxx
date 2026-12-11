@@ -5,9 +5,14 @@
 #include <mcp/protocol.hpp>
 #include <mcp/tool.hpp>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -17,9 +22,18 @@
 
 namespace mcp {
 
+struct CallOptions {
+    std::optional<std::chrono::milliseconds> timeout;
+    std::stop_token stop_token{};
+};
+
 // Synchronous message transport. Implementations own framing and timeouts.
 // receive returns nullopt at EOF. The version is absent before negotiation.
 struct ClientTransport {
+    struct CallControl {
+        std::optional<std::chrono::steady_clock::time_point> deadline;
+        std::stop_token stop_token;
+    };
     enum class Kind : unsigned char { message_stream, streamable_http };
     detail::move_only_function<void(const Json &,
                                     std::optional<ProtocolVersion>)>
@@ -32,6 +46,17 @@ struct ClientTransport {
     // Transports that mirror schema annotations can request a tool lookup
     // before its first invocation. list_tools populates their descriptor cache.
     detail::move_only_function<bool(std::string_view)> needs_tool_schema{};
+    // Interruptible I/O. For transports with synchronous exchange submission,
+    // send_controlled includes receiving the reply. Stream transports supply
+    // both hooks; interruption retires the stream to avoid stale responses.
+    detail::move_only_function<void(
+        const Json &, std::optional<ProtocolVersion>, const CallControl &)>
+        send_controlled{};
+    detail::move_only_function<std::optional<Json>(const CallControl &)>
+        receive_controlled{};
+    std::function<ClientTransport()> fork_exchange{};
+    detail::move_only_function<void(const CallControl &)> close_exchange{};
+    std::size_t max_async_requests = 0;
 };
 
 class MCP_CORE_API CallError : public std::runtime_error {
@@ -44,6 +69,8 @@ class MCP_CORE_API CallError : public std::runtime_error {
         invalid_result,
         binding,
         legacy_endpoint,
+        cancelled,
+        timeout,
     };
     CallError(Kind kind, std::string message,
               std::optional<std::int64_t> code = {}, Json data = nullptr);
@@ -142,6 +169,12 @@ class MCP_CORE_API Client {
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;
 
+    // Stop parallel calls, await their cleanup and close the transport.
+    // Returns false on deadline expiration. The client stops accepting calls
+    // immediately; close may be retried to finish draining.
+    [[nodiscard]] bool
+    close(std::chrono::milliseconds timeout = std::chrono::seconds(5));
+
     // One in-flight request per client. Initialize before discovering or
     // calling tools.
     [[nodiscard]] Json initialize(std::string name, std::string version);
@@ -165,6 +198,14 @@ class MCP_CORE_API Client {
     void cancel_task(std::string_view id);
     [[nodiscard]] Json call_dynamic(std::string_view name,
                                     Json arguments = Json::object());
+    [[nodiscard]] Json call_dynamic(std::string_view name, Json arguments,
+                                    const CallOptions &options);
+
+    // Start one call on an independent exchange. This client still has a
+    // single coordinating caller. Keep futures until their calls finish.
+    [[nodiscard]] std::future<Json> call_async(std::string name,
+                                               Json arguments = Json::object(),
+                                               CallOptions options = {});
 
     template <ToolContract Contract>
         requires(!std::is_void_v<typename Contract::Input> &&
@@ -271,7 +312,18 @@ class MCP_CORE_API Client {
         available,
     };
     ClientTransport transport_;
-    std::uint64_t next_id_ = 1;
+    const ClientTransport::CallControl *call_control_ = nullptr;
+    std::shared_ptr<std::atomic_uint64_t> next_id_ =
+        std::make_shared<std::atomic_uint64_t>(1);
+    struct AsyncState {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::stop_source stop;
+        std::size_t active = 0;
+        void release();
+    };
+    std::shared_ptr<AsyncState> async_ = std::make_shared<AsyncState>();
+    bool transport_closed_ = false;
     std::optional<std::uint64_t> abandoned_probe_;
     std::optional<ProtocolVersion> version_;
     ToolsState tools_ = ToolsState::not_initialized;

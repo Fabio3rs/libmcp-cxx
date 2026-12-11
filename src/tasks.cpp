@@ -15,6 +15,7 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -25,6 +26,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
+#include <utility>
 
 namespace mcp {
 namespace {
@@ -113,6 +116,9 @@ struct TaskHandle::State {
         }
     }
 
+    std::vector<std::string> required_scopes;
+    std::string issuer;
+    std::string subject;
     mutable std::mutex mutex;
     Clock::time_point expires;
     std::stop_source stop;
@@ -186,10 +192,72 @@ struct TaskStore::Impl {
     Impl(std::size_t capacity, std::chrono::milliseconds ttl)
         : capacity(capacity), ttl(ttl) {}
 
-    std::optional<TaskHandle> lookup(const std::string &id) {
+    std::condition_variable_any changed;
+    std::jthread expiry_worker;
+    bool closing = false;
+
+    std::optional<TaskHandle> extract_expired(Clock::time_point now) {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->second.state_->expires <= now) {
+                return std::move(entries.extract(it).mapped());
+            }
+        }
+        return std::nullopt;
+    }
+
+    static void stop_expired(const TaskHandle &task) {
+        auto &state = *task.state_;
+        {
+            std::scoped_lock lock(state.mutex);
+            const auto &status = state.wire.at("status");
+            if (status != "working" && status != "input_required") {
+                return;
+            }
+        }
+        state.stop.request_stop();
+    }
+
+    void expire(std::stop_token stop) {
+        std::unique_lock lock(mutex);
+        while (!stop.stop_requested()) {
+            if (auto task = extract_expired(Clock::now())) {
+                lock.unlock();
+                stop_expired(*task);
+                lock.lock();
+                continue;
+            }
+            if (entries.empty()) {
+                changed.wait(lock, stop, [this] { return !entries.empty(); });
+                continue;
+            }
+            auto deadline = Clock::time_point::max();
+            for (const auto &entry : entries) {
+                deadline = std::min(deadline, entry.second.state_->expires);
+            }
+            // A new entry can have an earlier deadline than all current
+            // entries.
+            changed.wait_until(lock, stop, deadline, [&] {
+                return std::ranges::any_of(
+                    entries, [deadline](const auto &entry) {
+                        return entry.second.state_->expires < deadline;
+                    });
+            });
+        }
+    }
+
+    std::optional<TaskHandle> lookup(const std::string &id,
+                                     const AuthContext *auth) {
         std::scoped_lock lock(mutex);
         const auto it = entries.find(id);
         if (it == entries.end() || Clock::now() >= it->second.state_->expires) {
+            return std::nullopt;
+        }
+        const auto &state = *it->second.state_;
+        if (state.issuer !=
+                (auth ? std::string_view(auth->issuer) : std::string_view{}) ||
+            state.subject !=
+                (auth ? std::string_view(auth->subject) : std::string_view{}) ||
+            !detail::permits_scopes(auth, state.required_scopes)) {
             return std::nullopt;
         }
         return it->second;
@@ -204,28 +272,57 @@ TaskStore::TaskStore(std::size_t capacity, std::chrono::milliseconds ttl)
         throw std::invalid_argument(
             "Task capacity and TTL must be positive and representable");
     }
+    impl_->expiry_worker = std::jthread(
+        [state = impl_.get()](std::stop_token stop) { state->expire(stop); });
 }
 
 TaskStore::~TaskStore() {
-    for (auto &entry : impl_->entries) {
+    {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->closing = true;
+    }
+    impl_->expiry_worker.request_stop();
+    impl_->expiry_worker.join();
+    const auto remaining = std::exchange(impl_->entries, {});
+    for (const auto &entry : remaining) {
         entry.second.state_->stop.request_stop();
     }
 }
 
-TaskHandle TaskStore::create() {
-    std::scoped_lock lock(impl_->mutex);
-    const auto now = Clock::now();
-    std::erase_if(impl_->entries, [&](const auto &entry) {
-        return entry.second.state_->expires <= now;
-    });
+TaskHandle TaskStore::create(const AuthContext *auth,
+                             std::vector<std::string> required_scopes,
+                             std::optional<std::chrono::milliseconds> ttl) {
+    const auto lifetime = ttl.value_or(impl_->ttl);
+    if (lifetime.count() <= 0 ||
+        lifetime >= std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::time_point::max() - Clock::now())) {
+        throw std::invalid_argument(
+            "Task TTL must be positive and representable");
+    }
+    std::unique_lock lock(impl_->mutex);
+    while (auto expired = impl_->extract_expired(Clock::now())) {
+        lock.unlock();
+        Impl::stop_expired(*expired);
+        lock.lock();
+    }
+    if (impl_->closing) {
+        throw std::runtime_error("Task store is shutting down");
+    }
     if (impl_->entries.size() >= impl_->capacity) {
         throw std::runtime_error("Task store is full");
     }
     auto id = detail::random_id();
-    TaskHandle handle(std::make_shared<TaskHandle::State>(id, impl_->ttl));
+    TaskHandle handle(std::make_shared<TaskHandle::State>(id, lifetime));
+    handle.state_->required_scopes = std::move(required_scopes);
+    if (auth) {
+        handle.state_->issuer = auth->issuer;
+        handle.state_->subject = auth->subject;
+    }
     if (!impl_->entries.emplace(std::move(id), handle).second) {
         throw std::runtime_error("Task identifier collision");
     }
+    lock.unlock();
+    impl_->changed.notify_one();
     return handle;
 }
 
@@ -234,15 +331,16 @@ Json TaskStore::snapshot(const TaskHandle &handle) const {
     return handle.state_->wire;
 }
 
-std::optional<Json> TaskStore::get(const std::string &id) const {
-    if (auto handle = impl_->lookup(id)) {
+std::optional<Json> TaskStore::get(const std::string &id,
+                                   const AuthContext *auth) const {
+    if (auto handle = impl_->lookup(id, auth)) {
         return snapshot(*handle);
     }
     return std::nullopt;
 }
 
-bool TaskStore::cancel(const std::string &id) {
-    auto handle = impl_->lookup(id);
+bool TaskStore::cancel(const std::string &id, const AuthContext *auth) {
+    auto handle = impl_->lookup(id, auth);
     if (!handle) {
         return false;
     }
@@ -258,7 +356,8 @@ bool TaskStore::cancel(const std::string &id) {
     return true;
 }
 
-bool TaskStore::update(const std::string &id, const Json &responses) {
+bool TaskStore::update(const std::string &id, const Json &responses,
+                       const AuthContext *auth) {
     if (!responses.is_object()) {
         return false;
     }
@@ -267,7 +366,7 @@ bool TaskStore::update(const std::string &id, const Json &responses) {
             return false;
         }
     }
-    auto handle = impl_->lookup(id);
+    auto handle = impl_->lookup(id, auth);
     if (!handle) {
         return false;
     }

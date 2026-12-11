@@ -107,14 +107,14 @@ def quiet_legacy_server(late):
     assert sys.stdin.readline() == ""
 
 
-async def verify_http(client, command):
+async def verify_http(client, command, *client_args):
     server = await asyncio.create_subprocess_exec(*command, stderr=asyncio.subprocess.PIPE)
     try:
         line = await asyncio.wait_for(server.stderr.readline(), timeout=15)
         if not line.startswith(b"MCP_HTTP_PORT="):
             raise RuntimeError(f"HTTP server did not publish its port: {line!r}")
         port = str(int(line.split(b"=", 1)[1]))
-        await asyncio.to_thread(subprocess.run, [client, port], check=True, timeout=15)
+        await asyncio.to_thread(subprocess.run, [client, port, *client_args], check=True, timeout=15)
     finally:
         if server.returncode is None:
             server.terminate()
@@ -155,6 +155,8 @@ async def verify_all_http(client, server):
     await verify_http(client, [server, "0"])
     for mode in ("json", "sse"):
         await verify_http(client, [sys.executable, __file__, "--server", mode])
+    await verify_http(client, [server, "0"], "--async")
+    await verify_http(client, [sys.executable, __file__, "--server", "json"], "--async")
     await asyncio.to_thread(verify_http_cap, client)
 
 

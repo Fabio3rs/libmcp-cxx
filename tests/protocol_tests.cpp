@@ -3,15 +3,23 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <mcp/server.hpp>
 #include <mcp/stdio.hpp>
 #include <mutex>
+#include <semaphore>
 #include <sstream>
+#include <system_error>
 #include <thread>
 #include <tuple>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace {
 struct ExplicitCallbackInput {
@@ -1568,6 +1576,41 @@ void test_protocol_revisions() {
 }
 
 void test_tasks() {
+    {
+        using namespace std::chrono_literals;
+        mcp::TaskStore store(2, 30s);
+        const auto later = store.create();
+        const auto early = store.create(nullptr, {}, 25ms);
+        const auto id = store.snapshot(early).at("taskId").get<std::string>();
+        std::promise<void> expired;
+        auto completion = expired.get_future();
+        const std::stop_callback notify(early.stop_token(),
+                                        [&] { expired.set_value(); });
+        check(completion.wait_for(3s) == std::future_status::ready &&
+                  !later.stop_token().stop_requested() && !store.get(id) &&
+                  !early.complete(mcp::ToolResult::text("late")),
+              "task TTL expires independently of other store operations");
+        (void)store.create();
+    }
+
+    {
+        mcp::TaskStore store;
+        mcp::AuthContext owner{
+            .subject = "alice", .issuer = "fixture", .scopes = {"tasks:write"}};
+        const auto task = store.create(&owner, {"tasks:write"});
+        const auto id = store.snapshot(task).at("taskId").get<std::string>();
+        auto reduced = owner;
+        reduced.scopes.clear();
+        auto other = owner;
+        other.subject = "bob";
+        check(
+            !store.get(id, &other) && !store.get(id, &reduced) &&
+                !store.update(id, mcp::Json::object(), &reduced) &&
+                !store.cancel(id, &reduced) && store.get(id, &owner) &&
+                store.cancel(id, &owner),
+            "task access requires the owner and the original operation scopes");
+    }
+
     mcp::Server server{"jobs", "1"};
     server.enable_tasks(
         std::make_shared<mcp::TaskStore>(4, std::chrono::minutes(2)));
@@ -1575,6 +1618,16 @@ void test_tasks() {
     server.add_task_tool("wait", "", mcp::arguments().schema(),
                          [&](mcp::TaskHandle task, const mcp::RequestContext &,
                              const mcp::Json &) { event = std::move(task); });
+    server.add_task_tool(
+        "optional_task", "", mcp::arguments().schema(),
+        [&](mcp::TaskHandle task, const mcp::RequestContext &,
+            const mcp::Json &) {
+            (void)task.complete(mcp::ToolResult::text("deferred"));
+        },
+        {},
+        [](const mcp::RequestContext &, const mcp::Json &) {
+            return mcp::ToolResult::text("immediate");
+        });
     server.add_tool("inline", "", mcp::arguments(), [] { return 2; });
     mcp::Session session;
     std::optional<mcp::Json> reply;
@@ -1590,6 +1643,11 @@ void test_tasks() {
         check(error.code() == -32021 && !event,
               "missing capability checked before invoking starter");
     }
+    check(
+        client.call_dynamic("optional_task").at("content").at(0).at("text") ==
+                "immediate" &&
+            client.call_with_tasks("optional_task").at("resultType") == "task",
+        "task tool selects its fallback when the extension was not negotiated");
     check(client.call_with_tasks("inline").at("structuredContent") == 2,
           "inline tool under tasks capability");
     client.set_request_capabilities(
@@ -1632,6 +1690,216 @@ void test_tasks() {
         check(false, "nonexistent task accepted");
     } catch (const mcp::CallError &error) {
         check(error.code() == -32602, "unknown task identifier");
+    }
+
+    mcp::Session legacy_session;
+    mcp::Client legacy({[&](const mcp::Json &msg, auto) {
+                            reply = server.dispatch(legacy_session, msg);
+                        },
+                        [&] { return std::exchange(reply, std::nullopt); }});
+    (void)legacy.initialize("legacy-tasks", "1");
+    check(legacy.call_dynamic("optional_task").at("content").at(0).at("text") ==
+              "immediate",
+          "legacy client receives the synchronous task fallback");
+}
+
+#ifndef _WIN32
+void test_controlled_stdio_pipe() {
+    using namespace std::chrono_literals;
+
+    struct Pipe {
+        int ends[2]{-1, -1};
+        Pipe() {
+            if (::pipe(ends) != 0) {
+                throw std::runtime_error("Could not create test pipe");
+            }
+            for (const auto fd : ends) {
+                if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+                    ::close(ends[0]);
+                    ::close(ends[1]);
+                    throw std::runtime_error("Could not set nonblocking mode");
+                }
+            }
+        }
+        ~Pipe() {
+            ::close(ends[0]);
+            ::close(ends[1]);
+        }
+        Pipe(const Pipe &) = delete;
+        Pipe &operator=(const Pipe &) = delete;
+    };
+
+    {
+        Pipe requests;
+        Pipe replies;
+        auto stream =
+            mcp::stdio_client_transport(replies.ends[0], requests.ends[1]);
+        ::close(requests.ends[0]);
+        requests.ends[0] = -1;
+        bool broken_pipe = false;
+        try {
+            stream.send(mcp::Json::object(), std::nullopt);
+        } catch (const std::system_error &error) {
+            broken_pipe = error.code() == std::errc::broken_pipe;
+        }
+        check(broken_pipe,
+              "Closed MCP pipe returned an error without raising SIGPIPE");
+    }
+
+    for (const bool timeout : {true, false}) {
+        Pipe requests;
+        Pipe replies;
+        std::stop_source stop;
+        auto peer = std::async(std::launch::async, [&] {
+            auto stream =
+                mcp::stdio_client_transport(requests.ends[0], replies.ends[1]);
+            mcp::Server server{"pipe", "1"};
+            server.add_tool("silent", "", mcp::arguments(), [] { return 1; });
+            mcp::Session session;
+            const mcp::ClientTransport::CallControl guard{
+                std::chrono::steady_clock::now() + 4s, {}};
+            const auto discovery = stream.receive_controlled(guard);
+            stream.send_controlled(*server.dispatch(session, *discovery),
+                                   mcp::ProtocolVersion::v2026_07_28, guard);
+            const auto call = stream.receive_controlled(guard);
+            if (!timeout) {
+                stop.request_stop();
+            }
+            const auto cancellation = stream.receive_controlled(guard);
+            return call && cancellation &&
+                   cancellation->at("method") == "notifications/cancelled" &&
+                   cancellation->at("params").at("requestId") == call->at("id");
+        });
+        mcp::Client client(
+            mcp::stdio_client_transport(replies.ends[0], requests.ends[1]));
+        (void)client.connect_auto("pipe-test", "1");
+        const mcp::CallOptions options{
+            .timeout = timeout ? std::optional<std::chrono::milliseconds>{50ms}
+                               : std::nullopt,
+            .stop_token = timeout ? std::stop_token{} : stop.get_token()};
+        bool interrupted = false;
+        try {
+            (void)client.call_dynamic("silent", mcp::Json::object(), options);
+        } catch (const mcp::CallError &error) {
+            interrupted =
+                error.kind() == (timeout ? mcp::CallError::Kind::timeout
+                                         : mcp::CallError::Kind::cancelled);
+        }
+        check(interrupted && peer.get(),
+              "Stdio pipe interruption reached the peer");
+        try {
+            (void)client.call_dynamic("silent");
+            check(false, "Interrupted stdio stream was reused");
+        } catch (const std::logic_error &) {
+        }
+    }
+}
+#endif
+
+void test_client_close_deadline() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"close-test", "1"};
+    server.add_tool("wait", "", mcp::arguments(), [] { return 1; });
+    mcp::Session session;
+    std::optional<mcp::Json> reply;
+    std::binary_semaphore started{0};
+    std::binary_semaphore finish{0};
+    mcp::Client client({
+        .send = [&](const mcp::Json &message,
+                    auto) { reply = server.dispatch(session, message); },
+        .receive = [&] { return std::exchange(reply, std::nullopt); },
+        .fork_exchange =
+            [&] {
+                return mcp::ClientTransport{
+                    .send = [](const mcp::Json &, auto) {},
+                    .receive = [] { return std::optional<mcp::Json>{}; },
+                    .send_controlled =
+                        [&](const mcp::Json &, auto,
+                            const mcp::ClientTransport::CallControl &control) {
+                            started.release();
+                            (void)finish.try_acquire_for(3s);
+                            if (control.stop_token.stop_requested()) {
+                                throw mcp::CallError(
+                                    mcp::CallError::Kind::cancelled,
+                                    "fixture cancelled");
+                            }
+                        },
+                };
+            },
+        .max_async_requests = 1,
+    });
+    (void)client.initialize("test", "1");
+    auto call = client.call_async("wait");
+    check(started.try_acquire_for(2s), "Slow exchange entered the transport");
+    const auto drained = client.close(10ms);
+    finish.release();
+    check(!drained && client.close(2s), "Close times out and can be retried");
+    try {
+        (void)call.get();
+        check(false, "Close failed to deliver a stop request");
+    } catch (const mcp::CallError &error) {
+        check(error.kind() == mcp::CallError::Kind::cancelled,
+              "Drained call reports cancellation");
+    }
+}
+
+void test_stdio_worker_reuse() {
+    using namespace std::chrono_literals;
+    std::binary_semaphore replies{0};
+    class Output : public std::stringbuf {
+      public:
+        explicit Output(std::binary_semaphore &ready) : ready_(ready) {}
+        int sync() override {
+            ready_.release();
+            return 0;
+        }
+
+      private:
+        std::binary_semaphore &ready_;
+    } output_buffer(replies);
+
+    class Input : public std::streambuf {
+      public:
+        Input(std::binary_semaphore &ready, std::string frame)
+            : ready_(ready), frame_(std::move(frame)) {}
+        int_type underflow() override {
+            if (sent_ != 0 && !ready_.try_acquire_for(3s)) {
+                return traits_type::eof();
+            }
+            if (sent_ == 4) {
+                return traits_type::eof();
+            }
+            ++sent_;
+            setg(frame_.data(), frame_.data(), frame_.data() + frame_.size());
+            return traits_type::to_int_type(*gptr());
+        }
+
+      private:
+        std::binary_semaphore &ready_;
+        std::string frame_;
+        unsigned sent_ = 0;
+    } input_buffer(
+        replies,
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"count","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}})"
+        "\n");
+
+    mcp::Server server{"pool", "1"};
+    server.add_tool("count", "", mcp::arguments(), [] {
+        thread_local int count = 0;
+        return ++count;
+    });
+    std::istream input(&input_buffer);
+    std::ostream output(&output_buffer);
+    check(mcp::run_stdio(server, input, output,
+                         {.max_concurrent_requests = 1}) == 0,
+          "stdio pool ran to completion");
+    std::istringstream responses(output_buffer.str());
+    std::string line;
+    for (int count = 1; count <= 4; ++count) {
+        check(static_cast<bool>(std::getline(responses, line)) &&
+                  mcp::Json::parse(line).at("result").at("structuredContent") ==
+                      count,
+              "stdio reused the worker for successive calls with the same ID");
     }
 }
 
@@ -1738,6 +2006,11 @@ int main() {
     try {
         test_tasks();
         test_stdio_cancel();
+        test_stdio_worker_reuse();
+        test_client_close_deadline();
+#ifndef _WIN32
+        test_controlled_stdio_pipe();
+#endif
         test_probe_fallback();
         test_protocol_revisions();
         test_request_context();

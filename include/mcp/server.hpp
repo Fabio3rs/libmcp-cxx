@@ -69,17 +69,23 @@ class MCP_CORE_API Server {
     void enable_tasks(std::shared_ptr<TaskStore> store);
     using TaskStarter = detail::move_only_function<void(
         TaskHandle, const RequestContext &, const Json &)>;
-    Server &add_task_tool(std::string name, std::string description,
-                          Json input_schema, TaskStarter start);
+    Server &
+    add_task_tool(std::string name, std::string description, Json input_schema,
+                  TaskStarter start,
+                  std::vector<std::string> required_scopes = {},
+                  ToolDefinition::ContextHandler fallback = {},
+                  std::optional<std::chrono::milliseconds> ttl = std::nullopt);
 
     using PromptHandler = detail::move_only_function<PromptResult(
         const RequestContext &, const Json &)>;
-    Server &add_raw_prompt(PromptDescriptor descriptor, PromptHandler render);
+    Server &add_raw_prompt(PromptDescriptor descriptor, PromptHandler render,
+                           std::vector<std::string> required_scopes = {});
 
     template <std::size_t N, class F>
         requires detail::PromptCallback<F, N>
     Server &prompt(std::string name, std::string description,
-                   argument_names<N> names, F &&callback) {
+                   argument_names<N> names, F &&callback,
+                   std::vector<std::string> required_scopes = {}) {
         if constexpr (detail::nullable_prompt_callback<
                           std::remove_cvref_t<F>>) {
             if (!callback) {
@@ -93,13 +99,15 @@ class MCP_CORE_API Server {
         auto handler = detail::bind_prompt(descriptor, std::move(names),
                                            std::forward<F>(callback),
                                            std::make_index_sequence<N>{});
-        return add_raw_prompt(std::move(descriptor), std::move(handler));
+        return add_raw_prompt(std::move(descriptor), std::move(handler),
+                              std::move(required_scopes));
     }
 
     using ResourceReader =
         detail::move_only_function<std::vector<ResourceContents>(
             const RequestContext &)>;
-    Server &add_resource(ResourceLink descriptor, ResourceReader read);
+    Server &add_resource(ResourceLink descriptor, ResourceReader read,
+                         std::vector<std::string> required_scopes = {});
 
     Server &add_tool(ToolDefinition tool);
     Server &add_tools(ToolGroup group);
@@ -185,13 +193,21 @@ class MCP_CORE_API Server {
     // Registered descriptors are immutable for the lifetime of the registry.
     [[nodiscard]] const Json *
     tool_input_schema(std::string_view name) const MCP_LIFETIME_BOUND;
+    [[nodiscard]] const Json *
+    tool_input_schema(std::string_view name,
+                      const AuthContext *auth) const MCP_LIFETIME_BOUND;
     [[nodiscard]] Json list_tools() const;
     [[nodiscard]] Json list_tools(ProtocolVersion version) const;
     std::optional<Json> dispatch(Session &session, const Json &request) const;
     std::optional<Json> dispatch(Session &session, const Json &request,
                                  std::stop_token stop_token) const;
+    std::optional<Json> dispatch(Session &session, const Json &request,
+                                 std::stop_token stop_token,
+                                 const AuthContext *auth) const;
 
   private:
+    [[nodiscard]] Json list_tools(ProtocolVersion version,
+                                  const AuthContext *auth) const;
     Server &register_tools(std::span<ToolDefinition> tools);
 
     struct Impl;

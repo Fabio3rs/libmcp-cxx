@@ -7,8 +7,9 @@
 #include <string_view>
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        std::cerr << "Usage: mcp_http_client_demo PORT\n";
+    const bool async = argc == 3 && std::string_view(argv[2]) == "--async";
+    if (argc != 2 && !async) {
+        std::cerr << "Usage: mcp_http_client_demo PORT [--async]\n";
         return 2;
     }
     const std::string_view argument(argv[1]);
@@ -22,6 +23,34 @@ int main(int argc, char **argv) {
     }
     try {
         using namespace std::chrono_literals;
+        if (async) {
+            mcp::HttpClientTransport transport([port] {
+                auto connection =
+                    std::make_unique<httplib::Client>("127.0.0.1", port);
+                connection->set_connection_timeout(5s);
+                connection->set_read_timeout(5s);
+                return connection;
+            });
+            mcp::Client client(transport.transport());
+            (void)client.connect_auto("parallel-demo", "1");
+            auto first = client.call_async("sum", {{"a", 20}, {"b", 22}},
+                                           {.timeout = 5s});
+            auto second =
+                client.call_async("sum", {{"a", 7}, {"b", 8}}, {.timeout = 5s});
+            const auto value = [](std::future<mcp::Json> &call) {
+                const auto content = call.get().at("structuredContent");
+                return (content.is_object() ? content.at("value") : content)
+                    .get<int>();
+            };
+            if (value(second) != 15 || value(first) != 42) {
+                throw std::runtime_error(
+                    "Asynchronous MCP results did not match");
+            }
+            if (!client.close()) {
+                throw std::runtime_error("MCP HTTP shutdown timed out");
+            }
+            return 0;
+        }
         httplib::Client http("127.0.0.1", port);
         http.set_connection_timeout(5s);
         http.set_read_timeout(5s);

@@ -24,6 +24,16 @@ static_assert(
     "mcp::http prototype requires cpp-httplib 0.65.0 in SDK and host");
 
 struct HttpOptions {
+    enum class Access { LocalOnly, Remote, InsecureLocalDevelopment };
+    enum class TlsDeployment { none, direct, trusted_proxy };
+    Access access = Access::LocalOnly;
+    TlsDeployment tls = TlsDeployment::none;
+    std::vector<std::string> allowed_hosts;
+    std::vector<std::string> trusted_proxy_peers;
+    // The host must leave cpp-httplib forwarded peer rewriting disabled.
+    std::function<std::optional<AuthContext>(const httplib::Request &)>
+        authenticate;
+    std::function<bool(const AuthContext &, const Json &)> authorize;
     // An absent Origin is permitted; a present Origin requires an exact match.
     std::vector<std::string> allowed_origins;
     static constexpr std::size_t default_max_sessions = 128;
@@ -58,6 +68,7 @@ struct HttpClientOptions {
     std::string path = "/mcp";
     std::size_t max_body_bytes = detail::default_message_bytes;
     std::size_t max_json_depth = detail::default_json_depth;
+    std::size_t max_async_requests = 4;
 };
 
 // One synchronous MCP session over a caller-owned HTTP client. Supports JSON
@@ -67,6 +78,11 @@ class MCP_HTTP_API HttpClientTransport {
     // The HTTP client must outlive this adapter and any transport obtained from
     // it.
     explicit HttpClientTransport(httplib::Client &client MCP_LIFETIME_BOUND,
+                                 HttpClientOptions options = {});
+    // Each factory invocation must return a fresh connection to the same
+    // endpoint with the same TLS and credential policy.
+    using ClientFactory = std::function<std::unique_ptr<httplib::Client>()>;
+    explicit HttpClientTransport(ClientFactory factory,
                                  HttpClientOptions options = {});
     [[nodiscard]] ClientTransport transport() const;
     // May be called from a second thread. This interrupts the underlying

@@ -9,15 +9,18 @@
 #include "protocol_messages.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 
@@ -99,6 +102,8 @@ struct HttpClientTransport::State {
     // The host owns the HTTP connection and its configuration.
     // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members)
     httplib::Client &client;
+    std::unique_ptr<httplib::Client> owned_client;
+    ClientFactory factory;
     HttpClientOptions options;
     std::optional<ProtocolVersion> version;
     std::string session;
@@ -141,8 +146,10 @@ struct HttpClientTransport::State {
         });
     }
 
-    httplib::Response exchange(std::string method, std::string payload,
-                               const detail::protocol::Request *rpc = nullptr) {
+    httplib::Response
+    exchange(std::string method, std::string payload,
+             const detail::protocol::Request *rpc = nullptr,
+             const ClientTransport::CallControl *control = nullptr) {
         if (payload.size() > options.max_body_bytes) {
             throw std::runtime_error(
                 "MCP HTTP request exceeds configured byte limit");
@@ -222,7 +229,8 @@ struct HttpClientTransport::State {
             return true;
         };
         httplib::Error error{};
-        if (!client.send(request, response, error)) {
+        const bool sent = send_http(request, response, error, control);
+        if (!sent) {
             if (oversized) {
                 throw std::runtime_error(
                     "MCP HTTP response exceeds configured byte limit");
@@ -234,7 +242,60 @@ struct HttpClientTransport::State {
         return response;
     }
 
-    void send(const Json &value, std::optional<ProtocolVersion> negotiated) {
+    bool send_http(httplib::Request &request, httplib::Response &response,
+                   httplib::Error &error,
+                   const ClientTransport::CallControl *control) {
+        if (!control) {
+            return client.send(request, response, error);
+        }
+        const auto check = [&] {
+            if (control->stop_token.stop_requested()) {
+                throw CallError(CallError::Kind::cancelled,
+                                "MCP call cancelled");
+            }
+            if (control->deadline &&
+                std::chrono::steady_clock::now() >= *control->deadline) {
+                throw CallError(CallError::Kind::timeout,
+                                "MCP call deadline exceeded");
+            }
+        };
+        check();
+        std::mutex mutex;
+        std::condition_variable_any changed;
+        bool cancellation_requested = false;
+        const std::stop_callback notify(control->stop_token, [&] {
+            {
+                std::scoped_lock lock(mutex);
+                cancellation_requested = true;
+            }
+            changed.notify_all();
+        });
+        std::jthread interrupt([&](std::stop_token done) {
+            std::unique_lock lock(mutex);
+            const auto cancelled = [&] { return cancellation_requested; };
+            if (control->deadline) {
+                changed.wait_until(lock, done, *control->deadline, cancelled);
+            } else {
+                changed.wait(lock, done, cancelled);
+            }
+            while (!done.stop_requested()) {
+                lock.unlock();
+                client.stop();
+                lock.lock();
+                // stop() may run just before cpp-httplib opens its socket.
+                changed.wait_for(lock, done, std::chrono::milliseconds(2),
+                                 [] { return false; });
+            }
+        });
+        const auto sent = client.send(request, response, error);
+        interrupt.request_stop();
+        interrupt.join();
+        check();
+        return sent;
+    }
+
+    void send(const Json &value, std::optional<ProtocolVersion> negotiated,
+              const ClientTransport::CallControl *control = nullptr) {
         if (closed) {
             throw std::logic_error("MCP HTTP transport is closed");
         }
@@ -256,7 +317,7 @@ struct HttpClientTransport::State {
             pending.clear();
         }
         version = negotiated;
-        const auto response = exchange("POST", value.dump(), request);
+        const auto response = exchange("POST", value.dump(), request, control);
         if ((request != nullptr) && version == ProtocolVersion::v2026_07_28 &&
             response.status >= httplib::StatusCode::BadRequest_400 &&
             response.status < httplib::StatusCode::InternalServerError_500) {
@@ -350,12 +411,12 @@ struct HttpClientTransport::State {
         return value;
     }
 
-    void close() {
+    void close(const ClientTransport::CallControl *control = nullptr) {
         if (closed) {
             return;
         }
         if (!session.empty()) {
-            const auto response = exchange("DELETE", {});
+            const auto response = exchange("DELETE", {}, nullptr, control);
             if ((response.status < httplib::StatusCode::OK_200 ||
                  response.status >= httplib::StatusCode::MultipleChoices_300) &&
                 response.status != httplib::StatusCode::NotFound_404 &&
@@ -381,8 +442,21 @@ HttpClientTransport::HttpClientTransport(httplib::Client &client,
     state_ = std::make_shared<State>(client, std::move(options));
 }
 
+HttpClientTransport::HttpClientTransport(ClientFactory factory,
+                                         HttpClientOptions options) {
+    auto client = factory ? factory() : nullptr;
+    if (!client || !client->is_valid() || options.max_async_requests == 0) {
+        throw std::invalid_argument(
+            "Invalid MCP HTTP connection factory or async limit");
+    }
+    HttpClientTransport adapter(*client, std::move(options));
+    state_ = std::move(adapter.state_);
+    state_->owned_client = std::move(client);
+    state_->factory = std::move(factory);
+}
+
 ClientTransport HttpClientTransport::transport() const {
-    return {
+    ClientTransport result{
         .send =
             [state = state_](const Json &message,
                              std::optional<ProtocolVersion> version) {
@@ -395,7 +469,31 @@ ClientTransport HttpClientTransport::transport() const {
             [state = state_](std::string_view name) {
                 return !state->tool_headers.contains(name);
             },
+        .send_controlled =
+            [state = state_](const Json &message,
+                             std::optional<ProtocolVersion> version,
+                             const ClientTransport::CallControl &control) {
+                state->send(message, version, &control);
+            },
     };
+    result.close_exchange =
+        [state = state_](const ClientTransport::CallControl &control) {
+            state->close(&control);
+        };
+    if (state_->factory) {
+        result.max_async_requests = state_->options.max_async_requests;
+        result.fork_exchange = [state = state_] {
+            if (state->closed) {
+                throw std::logic_error("MCP HTTP transport is closed");
+            }
+            HttpClientTransport child(state->factory, state->options);
+            child.state_->factory = {};
+            child.state_->session = state->session;
+            child.state_->tool_headers = state->tool_headers;
+            return child.transport();
+        };
+    }
+    return result;
 }
 
 void HttpClientTransport::cancel_in_flight() { state_->client.stop(); }

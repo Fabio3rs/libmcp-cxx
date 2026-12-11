@@ -8,9 +8,11 @@ export module mcp;
 
 export namespace mcp {
 using ::mcp::AudioContent;
+using ::mcp::AuthContext;
 using ::mcp::BlobResourceContents;
 using ::mcp::BoundTool;
 using ::mcp::CallError;
+using ::mcp::CallOptions;
 using ::mcp::Client;
 using ::mcp::ClientTransport;
 using ::mcp::Compatibility;
