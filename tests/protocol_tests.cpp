@@ -107,9 +107,14 @@ void test_client_errors() {
     server.tool("failure", mcp::args(), [] { return mcp::ToolResult::error("Tool failed"); });
     mcp::Session session;
     std::optional<mcp::Json> pending;
+    std::optional<mcp::Json> wire_result;
     mcp::Client client({
         [&](const mcp::Json& message, std::optional<mcp::ProtocolVersion>) {
-            pending = server.dispatch(session, message);
+            if (wire_result) {
+                pending = mcp::Json{{"jsonrpc", "2.0"}, {"id", message.at("id")}, {"result", *wire_result}};
+            } else {
+                pending = server.dispatch(session, message);
+            }
         },
         [&] { return std::exchange(pending, std::nullopt); },
     });
@@ -135,6 +140,26 @@ void test_client_errors() {
         check(error.kind() == mcp::CallError::Kind::rpc && error.code() == -32602,
               "client distinguishes JSON-RPC errors");
     }
+    wire_result = mcp::Json{{"content", mcp::Json::array({{{"type", "example/custom"}, {"payload", 42}}})}};
+    check(client.call_dynamic("extension") == *wire_result, "dynamic calls preserve unknown content");
+    const auto check_wire_error = [&](mcp::CallError::Kind kind, std::string_view message) {
+        try {
+            (void)client.call_dynamic("extension");
+            check(false, "incorrect tool result accepted");
+        } catch (const mcp::CallError& error) {
+            check(error.kind() == kind && error.what() == message && error.data() == *wire_result,
+                  "client preserves wire error classification and data");
+        }
+    };
+    (*wire_result)["isError"] = true;
+    check_wire_error(mcp::CallError::Kind::tool, "Remote tool failed");
+    (*wire_result)["content"].push_back({{"type", "text"}, {"text", "detail"}});
+    check_wire_error(mcp::CallError::Kind::tool, "detail");
+    (*wire_result)["content"].push_back({{"type", "text"}});
+    check_wire_error(mcp::CallError::Kind::invalid_result, "Invalid tool content");
+    (*wire_result)["structuredContent"] = 42;
+    check_wire_error(mcp::CallError::Kind::invalid_result, "Invalid tools/call result");
+    wire_result.reset();
     client.ping();
 }
 

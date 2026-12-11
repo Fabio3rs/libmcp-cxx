@@ -23,11 +23,6 @@ namespace {
 
 namespace protocol = detail::protocol;
 
-bool object_member(const Json& object, std::string_view key) {
-    const auto item = object.find(key);
-    return item != object.end() && item->is_object();
-}
-
 } // namespace
 
 CallError::CallError(Kind kind, std::string message, std::optional<std::int64_t> code, Json data)
@@ -165,25 +160,15 @@ Json Client::call_dynamic(std::string_view name, Json arguments) {
     require_ready();
     if (name.empty() || !arguments.is_object()) throw std::invalid_argument("Tool calls require a name and object arguments");
     auto result = exchange("tools/call", {{"name", name}, {"arguments", std::move(arguments)}});
-    const auto content = result.find("content");
-    const auto failure = result.find("isError");
-    if (content == result.end() || !content->is_array() ||
-        (failure != result.end() && !failure->is_boolean()) ||
-        (result.contains("structuredContent") && !object_member(result, "structuredContent")))
-        throw CallError(CallError::Kind::invalid_result, "Invalid tools/call result", {}, std::move(result));
-    for (const auto& item : *content) {
-        const auto* type = protocol::read_string(item, "type");
-        if (!type || (*type == "text" && !protocol::read_string(item, "text")))
-            throw CallError(CallError::Kind::invalid_result, "Invalid tool content", {}, std::move(result));
+    const auto decoded = protocol::read_call_tool_result(result);
+    if (const auto* invalid = std::get_if<protocol::InvalidToolCallResult>(&decoded)) {
+        const auto* message = *invalid == protocol::InvalidToolCallResult::content
+            ? "Invalid tool content" : "Invalid tools/call result";
+        throw CallError(CallError::Kind::invalid_result, message, {}, std::move(result));
     }
-    if (failure != result.end() && failure->get<bool>()) {
-        auto message = std::string("Remote tool failed");
-        for (const auto& item : *content) {
-            if (const auto* text = protocol::read_string(item, "text")) {
-                message = *text;
-                break;
-            }
-        }
+    if (const auto* failure = std::get_if<protocol::ToolCallFailure>(&decoded)) {
+        // Copy the borrowed message before moving the result into the exception.
+        auto message = std::string(failure->message);
         throw CallError(CallError::Kind::tool, std::move(message), {}, std::move(result));
     }
     return result;

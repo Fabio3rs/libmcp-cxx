@@ -336,4 +336,33 @@ inline std::optional<CallToolRequest> read_call_tool(const Json& params) {
                            meta == params.end() ? nullptr : &*meta};
 }
 
+struct ToolCallSuccess {};
+struct ToolCallFailure { std::string_view message; };
+enum class InvalidToolCallResult { envelope, content };
+using CallToolResult = std::variant<ToolCallSuccess, ToolCallFailure, InvalidToolCallResult>;
+
+inline CallToolResult read_call_tool_result(const Json& result) {
+    const auto content = result.find("content");
+    const auto failure = result.find("isError");
+    const auto structured = result.find("structuredContent");
+    if (content == result.end() || !content->is_array() ||
+        (failure != result.end() && !failure->is_boolean()) ||
+        (structured != result.end() && !structured->is_object()))
+        return InvalidToolCallResult::envelope;
+
+    std::optional<std::string_view> error_text;
+    const bool failed = failure != result.end() && failure->get<bool>();
+    for (const auto& item : *content) {
+        const auto* type = read_string(item, "type");
+        if (!type) return InvalidToolCallResult::content;
+        if (*type == "text" || (failed && !error_text)) {
+            const auto* text = read_string(item, "text");
+            if (*type == "text" && !text) return InvalidToolCallResult::content;
+            if (text && !error_text) error_text = *text;
+        }
+    }
+    if (failed) return ToolCallFailure{error_text.value_or("Remote tool failed")};
+    return ToolCallSuccess{};
+}
+
 } // namespace mcp::detail::protocol
