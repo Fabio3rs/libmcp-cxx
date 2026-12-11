@@ -631,7 +631,11 @@ O adaptador `stdio_client_transport` recebe streams de um processo gerenciado
 pela aplicação e reaproveita os limites de framing e parsing do servidor.
 
 `list_tools()` retorna uma página de descritores, com `next_cursor` para a
-próxima chamada e os schemas recebidos preservados como JSON. `call_dynamic()`
+próxima chamada e os schemas recebidos preservados como JSON.
+As páginas e os descritores preservam os metadados e as extensões do
+servidor. A descoberta rejeita `_meta` e `annotations` fora do formato
+de objeto e títulos ou descrições que não sejam strings.
+`call_dynamic()`
 devolve o resultado de wire, incluindo campos de extensão. O cliente verifica
 os campos obrigatórios de texto, imagem, áudio, links e recursos incorporados.
 Quando presentes, `_meta` do resultado e `_meta` e `annotations` de

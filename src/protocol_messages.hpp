@@ -255,12 +255,21 @@ struct ListedTool {
     const Json& descriptor;
 };
 
+inline bool optional_object_member(const Json& object, std::string_view key) {
+    const auto member = object.find(key);
+    return member == object.end() || member->is_object();
+}
+
 inline std::optional<ListedTool> read_listed_tool(const Json& descriptor) {
     const auto* name = read_string(descriptor, "name");
     const auto input = descriptor.find("inputSchema");
     const auto output = descriptor.find("outputSchema");
     if (!name || input == descriptor.end() || !input->is_object() ||
-        (output != descriptor.end() && !output->is_object())) return std::nullopt;
+        (output != descriptor.end() && !output->is_object()) ||
+        (descriptor.contains("title") && !read_string(descriptor, "title")) ||
+        (descriptor.contains("description") && !read_string(descriptor, "description")) ||
+        !optional_object_member(descriptor, "annotations") ||
+        !optional_object_member(descriptor, "_meta")) return std::nullopt;
     return ListedTool{*name, descriptor};
 }
 
@@ -272,7 +281,8 @@ struct ListToolsPageView {
 inline std::optional<ListToolsPageView> read_list_tools_result(const Json& result) {
     const auto tools = result.find("tools");
     const auto* next = read_string(result, "nextCursor");
-    if (tools == result.end() || !tools->is_array() || (result.contains("nextCursor") && !next))
+    if (tools == result.end() || !tools->is_array() || (result.contains("nextCursor") && !next) ||
+        !optional_object_member(result, "_meta"))
         return std::nullopt;
     return ListToolsPageView{*tools, next ? std::optional<std::string_view>(*next) : std::nullopt};
 }
@@ -384,11 +394,6 @@ struct ToolCallSuccess {};
 struct ToolCallFailure { std::string_view message; };
 enum class InvalidToolCallResult { envelope, content };
 using CallToolResult = std::variant<ToolCallSuccess, ToolCallFailure, InvalidToolCallResult>;
-
-inline bool optional_object_member(const Json& object, std::string_view key) {
-    const auto member = object.find(key);
-    return member == object.end() || member->is_object();
-}
 
 inline bool valid_non_text_content(const Json& item, std::string_view type) {
     if (type == "image" || type == "audio")

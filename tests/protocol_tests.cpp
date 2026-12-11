@@ -346,6 +346,7 @@ void test_tool_discovery_pagination() {
     server.add_tool("target", "", mcp::arguments(), [] { return 42; });
     auto descriptor = server.list_tools().at("tools").at(0);
     descriptor["_meta"] = {{"example.org/label", "preserve"}};
+    descriptor["annotations"] = {{"readOnlyHint", true}, {"example.org/hint", 42}};
     descriptor["inputSchema"]["x-example"] = mcp::Json::array({1, 2});
     const mcp::Json first{{"tools", mcp::Json::array()}, {"nextCursor", "page/2"},
                           {"_meta", {{"extension", "keep"}}}};
@@ -394,6 +395,23 @@ void test_tool_discovery_pagination() {
         rejected = error.kind() == mcp::CallError::Kind::invalid_result && error.data() == second;
     }
     check(rejected, "discovery rejects a non-string pagination cursor");
+
+    const auto rejects_page = [&](std::string_view message) {
+        try { (void)client.list_tools(page.next_cursor); }
+        catch (const mcp::CallError& error) {
+            return error.kind() == mcp::CallError::Kind::invalid_result &&
+                   error.what() == message && error.data() == second;
+        }
+        return false;
+    };
+    second = {{"tools", mcp::Json::array({descriptor})}, {"_meta", false}};
+    check(rejects_page("Invalid tools/list result"), "discovery rejects malformed page metadata");
+    second.erase("_meta");
+    for (const auto* key : {"title", "description", "annotations", "_meta"}) {
+        second["tools"][0] = descriptor;
+        second["tools"][0][key] = 42;
+        check(rejects_page("Invalid tool descriptor"), "discovery rejects malformed descriptor fields");
+    }
 }
 
 void test_binding() {
