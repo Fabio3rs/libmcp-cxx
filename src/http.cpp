@@ -3,6 +3,7 @@
 #include <mcp/server.hpp>
 
 #include "http_wire.hpp"
+#include "protocol_messages.hpp"
 
 #include <httplib.h>
 
@@ -85,9 +86,14 @@ void fail(httplib::Response& response, int status, std::string message) {
     response.set_content(Json{{"error", std::move(message)}}.dump(), "application/json");
 }
 
+void rpc_reply_body(httplib::Response& response, std::string body) {
+    response.status = 200;
+    response.set_content(std::move(body), "application/json");
+}
+
 void rpc_reply(httplib::Response& response, const std::optional<Json>& reply) {
-    response.status = reply ? 200 : 202;
-    if (reply) response.set_content(reply->dump(), "application/json");
+    if (reply) rpc_reply_body(response, detail::protocol::serialize_response(*reply).text);
+    else response.status = 202;
 }
 
 std::string default_session_id() {
@@ -209,6 +215,11 @@ struct HttpTransport::State {
             rpc_reply(response, reply);
             return;
         }
+        auto encoded = detail::protocol::serialize_response(*reply);
+        if (encoded.fallback) {
+            rpc_reply_body(response, std::move(encoded.text));
+            return;
+        }
         std::string id;
         try {
             std::lock_guard lock(sessions_mutex);
@@ -230,7 +241,7 @@ struct HttpTransport::State {
             fail(response, 500, "could not allocate MCP session");
             return;
         }
-        rpc_reply(response, reply);
+        rpc_reply_body(response, std::move(encoded.text));
         response.set_header("Mcp-Session-Id", id);
     }
 

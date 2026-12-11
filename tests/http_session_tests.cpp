@@ -6,6 +6,7 @@
 #include <memory>
 #include <stdexcept>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <thread>
 
@@ -78,6 +79,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         auto server = std::make_shared<mcp::Server>("session-ttl", "1");
+        server->tool("bad_text", mcp::args(), [] {
+            return mcp::ToolResult::text(std::string(1, char(0xff)));
+        });
         server->tool("slow", mcp::args(), [] {
             std::this_thread::sleep_for(1100ms);
             return 42;
@@ -85,6 +89,13 @@ int main(int argc, char** argv) {
         httplib::Server http;
         mcp::HttpTransport transport(server, {.session_ttl = 1s});
         transport.mount(http);
+        std::atomic_bool generated_session = false;
+        auto invalid_server = std::make_shared<mcp::Server>(std::string(1, char(0xff)), "1");
+        mcp::HttpTransport invalid_transport(invalid_server, {.session_id_generator = [&] {
+            generated_session = true;
+            return std::string("invalid-server-session");
+        }});
+        invalid_transport.mount(http, "/invalid");
         const auto port = http.bind_to_any_port("127.0.0.1");
         if (port <= 0) throw std::runtime_error("Could not bind the HTTP test listener");
         std::jthread listener([&](std::stop_token stop) {
@@ -95,9 +106,27 @@ int main(int argc, char** argv) {
         httplib::Client connection("127.0.0.1", port);
         connection.set_connection_timeout(3s);
         connection.set_read_timeout(5s);
+        mcp::HttpClientTransport invalid_remote(connection, {.path = "/invalid"});
+        mcp::Client invalid_client(invalid_remote.transport());
+        bool invalid_initialize = false;
+        try {
+            (void)invalid_client.initialize("session-test", "1");
+        } catch (const mcp::CallError& error) {
+            invalid_initialize = error.kind() == mcp::CallError::Kind::rpc && error.code() == -32603;
+        }
+        if (!invalid_initialize || generated_session)
+            throw std::runtime_error("HTTP allocated a session or lost the initialize serialization error");
         mcp::HttpClientTransport remote(connection);
         mcp::Client client(remote.transport());
         (void)client.initialize("session-test", "1");
+        bool bad_output_rejected = false;
+        try {
+            (void)client.call_dynamic("bad_text");
+        } catch (const mcp::CallError& error) {
+            bad_output_rejected = error.kind() == mcp::CallError::Kind::rpc && error.code() == -32603;
+        }
+        if (!bad_output_rejected) throw std::runtime_error("HTTP did not return a JSON-RPC serialization error");
+        client.ping();
         const auto result = client.call_dynamic("slow");
         if (result.at("structuredContent").at("value") != 42)
             throw std::runtime_error("Slow tool did not return its result");

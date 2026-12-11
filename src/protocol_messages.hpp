@@ -46,6 +46,21 @@ inline Json write_success(const RequestId& id, Json result) {
     return {{"jsonrpc", "2.0"}, {"id", write_id(id)}, {"result", std::move(result)}};
 }
 
+struct SerializedResponse {
+    std::string text;
+    bool fallback = false;
+};
+
+inline SerializedResponse serialize_response(const Json& response) {
+    try {
+        return {response.dump()};
+    } catch (const Json::type_error&) {
+        // Request IDs come from validated wire messages. Retain the ID and
+        // keep the serializer diagnostic out of the response.
+        return {rpc_error(response.at("id"), -32603, "Could not serialize MCP response").dump(), true};
+    }
+}
+
 enum class Method { ping, initialize, initialized, list_tools, call_tool, unknown };
 
 inline Method read_method(std::string_view name) {

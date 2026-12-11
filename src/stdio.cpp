@@ -3,6 +3,9 @@
 #include <mcp/protocol.hpp>
 #include <mcp/server.hpp>
 #include <mcp/types.hpp>
+
+#include "protocol_messages.hpp"
+
 #include <cstddef>
 #include <iostream>
 #include <optional>
@@ -73,16 +76,9 @@ int run_stdio(const Server& server, std::istream& input, std::ostream& output, S
             }
         }
         if (response) {
-            std::string encoded;
-            try {
-                encoded = response->dump();
-            } catch (const Json::type_error&) {
-                // Parsed request IDs are valid UTF-8. Keep the ID, but never
-                // copy the serializer's diagnostic into the reply.
-                session = previous_session;
-                encoded = rpc_error(response->at("id"), -32603, "Could not serialize MCP response").dump();
-            }
-            output << encoded << '\n';
+            const auto encoded = detail::protocol::serialize_response(*response);
+            if (encoded.fallback) session = previous_session;
+            output << encoded.text << '\n';
             output.flush();
             if (!output) return 3;
         }
