@@ -246,7 +246,10 @@ template<std::floating_point T>
 struct codec<T> : detail::json_value_codec<T> {
     static Schema make_schema(SchemaDirection) {
         const auto bound = detail::json_number_bound<T>();
-        Schema result{NumberSchema{false}};
+        NumberSchema number;
+        const auto minimum = detail::json_minimum_nonzero_magnitude<T>();
+        if (minimum != 0) number.minimum_nonzero_magnitude = minimum;
+        Schema result{number};
         result.minimum = detail::schema_number(-bound);
         result.maximum = detail::schema_number(bound);
         return result;

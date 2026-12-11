@@ -364,10 +364,12 @@ exceção inesperada continua sendo erro de execução. O schema usa
 A saída precisa voltar à mesma alternativa quando lida. O SDK rejeita
 uma saída ambígua ou uma variante cujos schemas de entrada e saída
 sejam diferentes. Use tags para alternativas com projeções diferentes.
-Restrições de representação C++, como underflow de ponto flutuante,
-continuam sendo verificadas pelo decoder. Os codecs usados em variantes
-sem tag devem permitir tentativas de leitura repetidas sem efeitos
-externos.
+Para tipos que arredondam valores não nulos do wire para zero, o SDK
+publica a faixa próxima a zero que é rejeitada por underflow. O schema e
+o decoder usam o mesmo limiar para a seleção de uma alternativa.
+Codecs personalizados usados em variantes sem tag devem publicar
+restrições coerentes com o decoder e permitir leituras repetidas sem
+efeitos externos.
 
 ### Modelo de schema e projeção JSON
 

@@ -19,7 +19,10 @@ using SchemaNumber = std::variant<std::int64_t, std::uint64_t, long double>;
 
 struct BooleanSchema {};
 struct NullSchema {};
-struct NumberSchema { bool integer = false; };
+struct NumberSchema {
+    bool integer = false;
+    std::optional<long double> minimum_nonzero_magnitude{};
+};
 struct StringSchema { std::vector<std::string> names; };
 
 struct ArraySchema {

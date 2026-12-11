@@ -21,6 +21,22 @@ long double json_number_bound() {
 }
 
 template<std::floating_point T>
+Json::number_float_t json_minimum_nonzero_magnitude() {
+    using Wire = Json::number_float_t;
+    using TargetLimits = std::numeric_limits<T>;
+    using WireLimits = std::numeric_limits<Wire>;
+    if constexpr (TargetLimits::min_exponent - TargetLimits::digits >
+                  WireLimits::min_exponent - WireLimits::digits) {
+        // At half the smallest subnormal, round-to-nearest ties round to
+        // zero. Pick the first wire value above that threshold.
+        constexpr auto half_minimum = static_cast<Wire>(TargetLimits::denorm_min()) / 2;
+        static const auto first_nonzero = std::nextafter(half_minimum, WireLimits::infinity());
+        return first_nonzero;
+    }
+    return 0;
+}
+
+template<std::floating_point T>
 Json::number_float_t checked_json_number(T value, const std::string& path) {
     const auto wide = static_cast<long double>(value);
     if (!std::isfinite(wide) || wide < -json_number_bound<T>() || wide > json_number_bound<T>()) {
@@ -151,6 +167,9 @@ public:
         const auto wide = value_.get<long double>();
         if (!std::isfinite(wide) || wide < -json_number_bound<T>() || wide > json_number_bound<T>()) {
             throw ValidationError(path_, "number is non-finite or out of range");
+        }
+        if (wide != 0 && std::abs(wide) < json_minimum_nonzero_magnitude<T>()) {
+            throw ValidationError(path_, "number underflows the destination type");
         }
         const auto result = static_cast<T>(wide);
         if (wide != 0 && result == 0) throw ValidationError(path_, "number underflows the destination type");

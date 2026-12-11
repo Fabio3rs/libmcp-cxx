@@ -190,6 +190,7 @@ enum class InvalidNames { one, two };
 using Choice = std::variant<int, int, Mode, std::monostate>;
 using UntaggedChoice = mcp::untagged_variant<int, std::string>;
 using OverlappingChoice = mcp::untagged_variant<int, double>;
+using FloatingChoice = mcp::untagged_variant<float, double>;
 using Token = std::variant<std::monostate, std::string, int>;
 
 struct TokenReader {
@@ -881,6 +882,7 @@ int main(int argc, char** argv) {
                 {"variant", mcp::schema<Choice>()},
                 {"untagged", mcp::schema<UntaggedChoice>(mcp::SchemaDirection::Output)},
                 {"untagged_overlap", mcp::schema<OverlappingChoice>()},
+                {"untagged_floating", mcp::schema<FloatingChoice>(mcp::SchemaDirection::Output)},
                 {"recursive", mcp::schema<Recursive>()},
                 {"mutual", mcp::schema<RecursiveFirst>()},
                 {"forest", mcp::schema<Forest>()},
@@ -906,6 +908,17 @@ int main(int argc, char** argv) {
                   "only one match for fractional numbers");
             rejects([] { (void)mcp::encode(OverlappingChoice{17}); }, "ambiguous untagged");
             rejects([] { (void)mcp::encode(OverlappingChoice{17.0}); }, "ambiguous untagged");
+            const auto tiny = mcp::decode<FloatingChoice>(Json(1e-50));
+            check(std::get<double>(tiny.value) == 1e-50 && mcp::encode(tiny) == 1e-50,
+                  "float underflow leaves only the double alternative");
+            const auto half_subnormal = static_cast<double>(std::numeric_limits<float>::denorm_min()) / 2;
+            const auto nonzero = std::nextafter(half_subnormal, std::numeric_limits<double>::infinity());
+            check(std::get<double>(mcp::decode<FloatingChoice>(Json(half_subnormal)).value) == half_subnormal,
+                  "float underflow includes the halfway tie");
+            check(mcp::decode<float>(Json(nonzero)) == std::numeric_limits<float>::denorm_min(),
+                  "first accepted wire value rounds to the smallest float");
+            rejects([&] { (void)mcp::decode<FloatingChoice>(Json(nonzero)); }, "ambiguous untagged");
+            rejects([] { (void)mcp::encode(FloatingChoice{0.0}); }, "ambiguous untagged");
 
             using ProjectedChoice = mcp::untagged_variant<Projected, int>;
             const auto projected = mcp::decode<ProjectedChoice>(Json{{"label", "request"}});

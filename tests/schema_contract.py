@@ -4,6 +4,7 @@
 Optional dev dependency: jsonschema. It is not needed to build/use the C++ SDK.
 """
 import json
+import math
 import subprocess
 import sys
 from jsonschema import Draft202012Validator
@@ -11,6 +12,8 @@ from jsonschema import Draft202012Validator
 
 def verify_container_schemas(executable):
     schemas = json.loads(subprocess.check_output([executable, "--codec-schemas"], text=True))
+    float_half_subnormal = math.ldexp(1.0, -150)
+    float_first_nonzero = math.nextafter(float_half_subnormal, math.inf)
     cases = {
         "tuple": [([1, "s", None], True), ([1, "s"], False),
                   ([1, "s", None, 9], False), ([1, False, None], False)],
@@ -27,6 +30,10 @@ def verify_container_schemas(executable):
                     (["empty", None, 0], False), (["unknown", 1], False), (["right", True], False)],
         "untagged": [(1, True), ("example", True), (1.5, False), (True, False)],
         "untagged_overlap": [(1, False), (1.0, False), (1.5, True), (True, False)],
+        "untagged_floating": [(1e-50, True), (-1e-50, True), (0.0, False),
+                              (float_half_subnormal, True), (float_first_nonzero, False),
+                              (-float_half_subnormal, True), (-float_first_nonzero, False),
+                              (1.0, False), (1e100, True), (True, False)],
         "recursive": [({"children": []}, True),
                       ({"children": [{"children": [{"children": []}]}]}, True),
                       ({"children": [{}]}, False)],

@@ -13,7 +13,12 @@ inline Json render_schema_node(const BooleanSchema&) { return {{"type", "boolean
 inline Json render_schema_node(const NullSchema&) { return {{"type", "null"}}; }
 
 inline Json render_schema_node(const NumberSchema& number) {
-    return {{"type", number.integer ? "integer" : "number"}};
+    Json result{{"type", number.integer ? "integer" : "number"}};
+    if (const auto magnitude = number.minimum_nonzero_magnitude) {
+        const auto bound = static_cast<Json::number_float_t>(*magnitude);
+        result["anyOf"] = Json::array({{{"const", 0}}, {{"maximum", -bound}}, {{"minimum", bound}}});
+    }
+    return result;
 }
 
 inline Json render_schema_node(const StringSchema& string) {

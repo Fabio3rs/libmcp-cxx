@@ -252,9 +252,8 @@ def fuzz_compound_codecs(connect, hypothesis_settings, run_seed):
         assert not input_schema.is_valid(overflow)
         assert (await call(session, "echo_values", overflow)).is_error
         assert (await call(session, "echo_values", arguments | {"amplitude": 1e39})).is_error
-        # A finite value that underflows float still satisfies the numeric schema.
         underflow = arguments | {"amplitude": 1e-50}
-        assert input_schema.is_valid(underflow)
+        assert not input_schema.is_valid(underflow)
         assert (await call(session, "echo_values", underflow)).is_error
 
     if run_seed is not None:

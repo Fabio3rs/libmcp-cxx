@@ -398,6 +398,16 @@ servidor devolve o erro JSON-RPC -32603 com o ID original e responde ao
 ping seguinte. O teste passou com GCC 14.2 e na configuração de Clang
 23.1.2 com módulos, ASan e UBSan, que passou nos 14 testes.
 
+### Underflow em variantes sem tag
+
+O caso `untagged_variant<float, double>` com `1e-50` selecionava `double`
+no C++ e era rejeitado pelo `oneOf` do Draft 2020-12. O schema agora
+publica o mesmo limiar de underflow que o decoder usa para `float`.
+Os testes cobrem zero, o empate de arredondamento, os valores de wire
+imediatamente acima do limiar e as duas polaridades. O validador
+independente aceitou o valor emitido pelo encoder. O perfil normal de
+codecs passou com 1.000 casos por transporte sob ASan/UBSan.
+
 ### Fuzzing nativo com libFuzzer
 
 `MCP_BUILD_FUZZERS=ON` adiciona três executáveis de teste. Eles usam uma
