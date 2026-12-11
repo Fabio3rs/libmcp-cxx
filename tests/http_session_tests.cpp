@@ -1,5 +1,6 @@
 #include <mcp/http.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -8,9 +9,74 @@
 #include <string_view>
 #include <thread>
 
-int main() {
+namespace {
+
+void test_finite_event_stream() {
+    using namespace std::chrono_literals;
+    httplib::Server http;
+    std::atomic_bool acknowledged = false;
+    http.Post("/mcp", [&](const httplib::Request& request, httplib::Response& response) {
+        const auto message = mcp::parse_message(request.body);
+        const auto method = message.value("method", "");
+        if (message.contains("result")) {
+            acknowledged = message.value("id", "") == "server-ping" && message["result"].is_object();
+        }
+        if (method == "notifications/initialized" || message.contains("result")) {
+            response.status = 202;
+            return;
+        }
+        mcp::Json result = mcp::Json::object();
+        std::string stream;
+        const auto event = [&](const mcp::Json& payload) { stream += "data: " + payload.dump() + "\r\n\r\n"; };
+        const mcp::Json notification{{"jsonrpc", "2.0"}, {"method", "notifications/message"}};
+        event(notification);
+        if (method == "initialize") {
+            event({{"jsonrpc", "2.0"}, {"id", "server-ping"}, {"method", "ping"}});
+            result = {{"protocolVersion", mcp::protocol_version}, {"capabilities", mcp::Json::object()},
+                      {"serverInfo", {{"name", "sse-test"}, {"version", "1"}}}};
+        }
+        const mcp::Json final{{"jsonrpc", "2.0"}, {"id", message["id"]}, {"result", std::move(result)}};
+        if (message["id"] == 3) {
+            stream += "data: " + final.dump(); // EOF before the final event terminator.
+        } else {
+            event(final);
+            event(notification);
+        }
+        response.set_content(std::move(stream), "text/event-stream");
+    });
+    const auto port = http.bind_to_any_port("127.0.0.1");
+    if (port <= 0) throw std::runtime_error("Could not bind the SSE test listener");
+    std::jthread listener([&](std::stop_token stop) {
+        std::stop_callback stop_listener(stop, [&] { http.stop(); });
+        http.listen_after_bind();
+    });
+    httplib::Client connection("127.0.0.1", port);
+    connection.set_connection_timeout(3s);
+    connection.set_read_timeout(5s);
+    mcp::HttpClientTransport remote(connection);
+    mcp::Client client(remote.transport());
+    (void)client.initialize("sse-client", "1");
+    if (!acknowledged) throw std::runtime_error("Client did not answer the server ping");
+    client.ping();
+    try {
+        client.ping();
+    } catch (const mcp::CallError& error) {
+        if (error.kind() == mcp::CallError::Kind::transport &&
+            std::string_view(error.what()) == "MCP server closed the transport") return;
+        throw;
+    }
+    throw std::runtime_error("Client accepted an incomplete final SSE event");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
     using namespace std::chrono_literals;
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "sse") {
+            test_finite_event_stream();
+            return 0;
+        }
         auto server = std::make_shared<mcp::Server>("session-ttl", "1");
         server->tool("slow", mcp::args(), [] {
             std::this_thread::sleep_for(1100ms);

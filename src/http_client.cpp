@@ -8,6 +8,7 @@
 #include "http_wire.hpp"
 #include "protocol_messages.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -107,7 +108,16 @@ struct HttpClientTransport::State {
         if (closed) throw std::logic_error("MCP HTTP transport is closed");
         const auto envelope = detail::protocol::read_envelope(value);
         const auto* request = std::get_if<detail::protocol::Request>(&envelope);
-        if (request && !pending.empty()) throw std::logic_error("Previous MCP HTTP response was not consumed");
+        if (request && !pending.empty()) {
+            // A completed finite stream can contain notifications after its
+            // result. They must not block the next synchronous request.
+            const bool only_notifications = std::ranges::all_of(pending, [](const Json& message) {
+                return std::holds_alternative<detail::protocol::Notification>(
+                    detail::protocol::read_envelope(message));
+            });
+            if (!only_notifications) throw std::logic_error("Previous MCP HTTP response was not consumed");
+            pending.clear();
+        }
         version = negotiated;
         const auto response = exchange("POST", value.dump());
         if (response.status == 404 && !session.empty()) {

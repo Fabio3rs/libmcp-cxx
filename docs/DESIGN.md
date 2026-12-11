@@ -694,6 +694,9 @@ mantém redirecionamentos desabilitados para o endpoint. Esse adaptador
 síncrono usa os streams das respostas POST. Streams GET permanentes,
 reconexão SSE por último ID de evento e chamadas iniciadas pelo servidor
 que esperam uma resposta antes de concluir o POST requerem outro fluxo.
+Notificações após a resposta final de um stream fechado são descartadas
+quando a próxima requisição começa. Um evento final incompleto não conta
+como resposta.
 [Streamable HTTP no MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http)
 
 ## Metadata gerada
