@@ -29,7 +29,6 @@ struct SumTool {
     static constexpr auto name = "sum";
     static constexpr auto description = "Add two integers";
 
-    Output operator()(Input args) const { return {std::int64_t{args.a} + args.b}; }
 };
 
 inline void run_sum_client(mcp::ClientTransport transport) {

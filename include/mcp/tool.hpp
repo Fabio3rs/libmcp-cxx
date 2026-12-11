@@ -350,10 +350,10 @@ concept InferableCallable = MatchingArity<callable_traits<F>, N>
     && std::constructible_from<std::decay_t<F>, F>
     && supports_inferred_tool<std::decay_t<F>>(typename callable_traits<F>::parameter_types{});
 
-template<class Tool, class... Args>
+template<class Tool, class F, class... Args>
 consteval bool matches_tool_signature(type_list<Args...>) {
-    if constexpr (ToolCallable<Tool, Args...>) {
-        using Result = std::remove_cvref_t<tool_result_t<Tool, Args...>>;
+    if constexpr (ToolCallable<F, Args...>) {
+        using Result = std::remove_cvref_t<tool_result_t<F, Args...>>;
         if constexpr (std::is_void_v<typename Tool::Error>) {
             return std::same_as<Result, typename Tool::Output>;
         } else if constexpr (expected_traits<Result>::value) {
@@ -374,14 +374,19 @@ concept ToolContract = requires {
     std::string_view{T::name};
     std::string_view{T::description};
 } && std::same_as<typename T::Input, std::remove_cvref_t<typename T::Input>>
-  && (detail::matches_tool_signature<T>(std::conditional_t<std::is_void_v<typename T::Input>,
-          type_list<>, type_list<typename T::Input>>{}));
+  && std::same_as<typename T::Output, std::remove_cvref_t<typename T::Output>>;
+
+template<class F, class Contract>
+concept ToolImplementation = ToolContract<Contract> && ToolInput<typename Contract::Input>
+    && detail::supports_tool_result<typename Contract::Output>()
+    && (detail::matches_tool_signature<Contract, F>(
+        std::conditional_t<std::is_void_v<typename Contract::Input>,
+                           type_list<>, type_list<typename Contract::Input>>{}));
 
 namespace detail {
 
-template<class T>
-concept ServerToolContract = ToolContract<T> && ToolInput<typename T::Input>
-    && supports_tool_result<typename T::Output>();
+template<class Contract, class F>
+using resolved_tool_contract_t = std::conditional_t<std::is_void_v<Contract>, std::decay_t<F>, Contract>;
 
 } // namespace detail
 
@@ -438,17 +443,18 @@ template<std::size_t N, class F>
     return mcp::make_tool(std::move(name), std::move(inferred), std::forward<F>(callback));
 }
 
-template<class T>
-    requires detail::ServerToolContract<std::decay_t<T>> && std::constructible_from<std::decay_t<T>, T>
-[[nodiscard]] ToolDefinition make_tool(T&& tool) {
-    using Contract = std::decay_t<T>;
+template<class Specification = void, class F>
+    requires ToolImplementation<std::decay_t<F>, detail::resolved_tool_contract_t<Specification, F>>
+        && std::constructible_from<std::decay_t<F>, F>
+[[nodiscard]] ToolDefinition make_tool(F&& callback) {
+    using Contract = detail::resolved_tool_contract_t<Specification, F>;
     auto name = std::string(std::string_view(Contract::name));
     auto description = std::string(std::string_view(Contract::description));
     if constexpr (std::is_void_v<typename Contract::Input>) {
-        return mcp::make_tool(std::move(name), mcp::arguments(), std::forward<T>(tool))
+        return mcp::make_tool(std::move(name), mcp::arguments(), std::forward<F>(callback))
             .description(std::move(description));
     } else {
-        return mcp::make_tool<typename Contract::Input>(std::move(name), std::forward<T>(tool))
+        return mcp::make_tool<typename Contract::Input>(std::move(name), std::forward<F>(callback))
             .description(std::move(description));
     }
 }

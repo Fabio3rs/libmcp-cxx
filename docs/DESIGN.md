@@ -504,7 +504,11 @@ Uma struct pode declarar `Input`, `Output`, `Error`, `name` e
 `Input = void` representa uma tool sem parâmetros. Use `Error = void`
 quando o callback retorna `Output` diretamente. Um tipo de erro
 declarado exige um retorno `std::expected<Output, Error>`. O Concept
-`mcp::ToolContract` confere o vínculo entre os tipos e o callback.
+`mcp::ToolContract` identifica os tipos e metadados compartilháveis.
+`mcp::ToolImplementation<F, Contrato>` também confere a assinatura do callback.
+Use `server.add_tool<Contrato>(callback)` quando a implementação estiver
+separada. O cliente pode usar `client.call<Contrato>()` ou fornecer os
+argumentos do contrato sem importar o callback.
 `mcp::ToolInput` exige um schema de entrada e um decoder compatível com
 o servidor, e `mcp::ToolOutput` exige um schema de saída e um encoder.
 Esses Concepts verificam os campos participantes e os elementos dos codecs

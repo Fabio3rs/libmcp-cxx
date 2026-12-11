@@ -106,7 +106,14 @@ struct EmptyResultContract {
     using Error = void;
     static constexpr auto name = "empty";
     static constexpr auto description = "Return an empty result";
-    void operator()() const {}
+};
+
+struct SeparateContract {
+    using Input = ExplicitCallbackInput;
+    using Output = int;
+    using Error = void;
+    static constexpr auto name = "separate";
+    static constexpr auto description = "Register a callback separately";
 };
 
 void test_client_errors() {
@@ -114,7 +121,11 @@ void test_client_errors() {
     server.tool("malformed", mcp::args(), [] {
         return mcp::ToolResult::structured({{"value", "not an integer"}});
     });
-    server.add_tool(EmptyResultContract{});
+    server.add_tool<EmptyResultContract>([] {});
+    server.add_tool<SeparateContract>(
+        [offset = std::make_unique<int>(2)](const mcp::RequestContext&, ExplicitCallbackInput args) {
+            return args.value + *offset;
+        });
     server.tool("failure", mcp::args(), [] { return mcp::ToolResult::error("Tool failed"); });
     mcp::Session session;
     std::optional<mcp::Json> pending;
@@ -131,6 +142,8 @@ void test_client_errors() {
     });
     (void)client.initialize("test", "1");
     check(client.call<EmptyResultContract>().response["structuredContent"].empty(), "void client contract");
+    check(client.call<SeparateContract>({.value = 40}).value == 42,
+          "client and server share a contract without sharing the move-only implementation");
     try {
         (void)client.call<MalformedResultContract>();
         check(false, "malformed structured result accepted");
@@ -820,7 +833,11 @@ struct InvalidContract : StandaloneCounter {
 };
 
 static_assert(mcp::ToolContract<StandaloneCounter>);
-static_assert(!mcp::ToolContract<InvalidContract>);
+static_assert(mcp::ToolContract<InvalidContract>);
+static_assert(!mcp::ToolImplementation<InvalidContract, InvalidContract>);
+static_assert(mcp::ToolImplementation<StandaloneCounter, StandaloneCounter>);
+static_assert(mcp::ToolContract<EmptyResultContract>);
+static_assert(!mcp::ToolImplementation<EmptyResultContract, EmptyResultContract>);
 static_assert(!mcp::ToolContract<int>);
 static_assert(!mcp::expected_traits<int>::value);
 

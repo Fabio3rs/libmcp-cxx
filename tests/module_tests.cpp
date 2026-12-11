@@ -50,7 +50,6 @@ struct NoArguments {
 
     static constexpr auto name = "z_counter";
     static constexpr auto description = "Register a reusable contract";
-    Output operator()() const { return 1; }
 };
 static_assert(mcp::ToolContract<NoArguments>);
 static_assert(mcp::ToolInput<NoArguments::Input> && mcp::ToolOutput<NoArguments::Output>);
@@ -169,7 +168,7 @@ int main() {
     mcp::Server server{"module-test", "1"};
     server.add_tool<Input>("project", "Project the input onto the output contract",
         [](Input input) { return input; });
-    server.add_tool(NoArguments{});
+    server.add_tool<NoArguments>([] { return 1; });
 #if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
     server.add_tool(ExpectedTool{});
 #endif

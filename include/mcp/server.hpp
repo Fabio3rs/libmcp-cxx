@@ -47,10 +47,11 @@ public:
     Server& add_tool(ToolDefinition tool);
     Server& add_tools(ToolGroup group);
 
-    template<class T>
-        requires detail::ServerToolContract<std::decay_t<T>> && std::constructible_from<std::decay_t<T>, T>
-    Server& add_tool(T&& tool) {
-        return add_tool(mcp::make_tool(std::forward<T>(tool)));
+    template<class Contract = void, class F>
+        requires ToolImplementation<std::decay_t<F>, detail::resolved_tool_contract_t<Contract, F>>
+            && std::constructible_from<std::decay_t<F>, F>
+    Server& add_tool(F&& callback) {
+        return add_tool(mcp::make_tool<Contract>(std::forward<F>(callback)));
     }
 
     template<class Args, class F>
