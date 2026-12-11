@@ -93,18 +93,20 @@ Json Client::initialize(std::string name, std::string version) {
     }
     version_ = negotiated->version;
     send(protocol::write_notification("notifications/initialized"));
-    ready_ = true;
+    tools_ = negotiated->capabilities.tools ? ToolsState::available : ToolsState::unavailable;
     return result;
 }
 
 void Client::ping() { (void)exchange("ping", Json::object()); }
 
-void Client::require_ready() const {
-    if (!ready_) throw std::logic_error("Initialize the MCP client first");
+void Client::require_tools() const {
+    if (tools_ == ToolsState::not_initialized) throw std::logic_error("Initialize the MCP client first");
+    if (tools_ == ToolsState::unavailable)
+        throw CallError(CallError::Kind::protocol, "MCP server did not advertise the tools capability");
 }
 
 ToolListPage Client::list_tools(std::optional<std::string> cursor) {
-    require_ready();
+    require_tools();
     auto result = exchange("tools/list", protocol::write_params({cursor}));
     const auto listing = protocol::read_list_tools_result(result);
     if (!listing)
@@ -154,7 +156,7 @@ ToolCompatibility Client::compare_contract(const RemoteTool& tool, const Json& i
 }
 
 Json Client::call_dynamic(std::string_view name, Json arguments) {
-    require_ready();
+    require_tools();
     if (name.empty() || !arguments.is_object()) throw std::invalid_argument("Tool calls require a name and object arguments");
     auto result = exchange("tools/call", {{"name", name}, {"arguments", std::move(arguments)}});
     const auto decoded = protocol::read_call_tool_result(result);

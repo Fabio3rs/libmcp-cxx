@@ -39,6 +39,9 @@ O cliente decodifica o resultado de inicialização no mesmo tipo interno
 que o servidor serializa. Ele valida o objeto opcional `capabilities.tools`
 e o booleano opcional `listChanged` antes de confirmar a sessão. O JSON
 retornado por `initialize()` preserva campos de extensão e metadados.
+Sem a capability `tools`, o cliente ainda pode usar `ping()`. Chamadas
+de tools e descoberta retornam um erro de protocolo local antes de enviar
+uma requisição.
 [Schema MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/schema#servercapabilities)
 
 O estado da sessão registra a revisão negociada. Callbacks registrados com

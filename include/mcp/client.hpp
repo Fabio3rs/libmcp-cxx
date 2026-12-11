@@ -167,12 +167,13 @@ private:
     [[nodiscard]] Json exchange(std::string_view method, Json params);
     void send(const Json& message);
     [[nodiscard]] Json receive();
-    void require_ready() const;
+    void require_tools() const;
 
+    enum class ToolsState : unsigned char { not_initialized, unavailable, available };
     ClientTransport transport_;
     std::uint64_t next_id_ = 1;
     std::optional<ProtocolVersion> version_;
-    bool ready_ = false;
+    ToolsState tools_ = ToolsState::not_initialized;
     bool failed_ = false;
 };
 

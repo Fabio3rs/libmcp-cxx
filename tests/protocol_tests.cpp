@@ -259,25 +259,45 @@ void test_client_response_ids() {
 }
 
 void test_initialize_result() {
-    const auto exercise = [](mcp::Json capabilities, bool accepted) {
-        const mcp::Json result = {{"protocolVersion", mcp::protocol_version},
+    const auto exercise = [](mcp::Json capabilities, bool accepted,
+                             std::string_view version = mcp::protocol_version) {
+        const mcp::Json result = {{"protocolVersion", version},
             {"capabilities", std::move(capabilities)},
             {"serverInfo", {{"name", "peer"}, {"version", "1"}}},
             {"_meta", {{"extension", true}}}};
         unsigned notifications = 0;
+        unsigned requests = 0;
         std::optional<mcp::Json> pending;
         mcp::Client client({
             [&](const mcp::Json& message, std::optional<mcp::ProtocolVersion>) {
-                if (message.contains("id"))
-                    pending = mcp::Json{{"jsonrpc", "2.0"}, {"id", message.at("id")}, {"result", result}};
-                else if (message.at("method") == "notifications/initialized")
+                if (message.contains("id")) {
+                    ++requests;
+                    pending = mcp::Json{{"jsonrpc", "2.0"}, {"id", message.at("id")},
+                        {"result", message.at("method") == "initialize" ? result : mcp::Json::object()}};
+                } else if (message.at("method") == "notifications/initialized") {
                     ++notifications;
+                }
             },
             [&] { return std::exchange(pending, std::nullopt); },
         });
         if (accepted) {
             check(client.initialize("test", "1") == result && notifications == 1,
                   "client preserves capability and metadata extensions after negotiation");
+            if (!result.at("capabilities").contains("tools")) {
+                const auto rejects_tools = [](auto&& operation) {
+                    try {
+                        operation();
+                    } catch (const mcp::CallError& error) {
+                        return error.kind() == mcp::CallError::Kind::protocol;
+                    }
+                    return false;
+                };
+                check(rejects_tools([&] { (void)client.list_tools(); }) &&
+                      rejects_tools([&] { (void)client.call_dynamic("test"); }) && requests == 1,
+                      "client rejects undisclosed tool operations without sending them");
+                client.ping();
+                check(requests == 2, "ping remains available without tools capability");
+            }
         } else {
             bool rejected = false;
             try { (void)client.initialize("test", "1"); }
@@ -285,13 +305,14 @@ void test_initialize_result() {
                 rejected = error.kind() == mcp::CallError::Kind::protocol && error.data() == result;
             }
             check(rejected && notifications == 0,
-                  "client rejects malformed tools capability before acknowledging initialization");
+                  "client rejects an invalid initialize result before acknowledging it");
         }
     };
     exercise({{"extension", mcp::Json::array({1, 2})}}, true);
     exercise({{"tools", mcp::Json::object()}}, true);
     exercise({{"tools", {{"listChanged", false}, {"extension", 1}}}}, true);
     exercise({{"tools", true}}, false);
+    exercise({{"tools", mcp::Json::object()}}, false, "2026-07-28");
     exercise({{"tools", {{"listChanged", "false"}}}}, false);
 }
 
