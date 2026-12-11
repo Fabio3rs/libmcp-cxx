@@ -705,7 +705,9 @@ reconexão SSE por último ID de evento e chamadas iniciadas pelo servidor
 que esperam uma resposta antes de concluir o POST requerem outro fluxo.
 Notificações após a resposta final de um stream fechado são descartadas
 quando a próxima requisição começa. Um evento final incompleto não conta
-como resposta.
+como resposta. O transporte disponibiliza eventos somente após validar
+o corpo e os cabeçalhos da resposta. Um evento JSON malformado descarta
+os eventos já lidos do mesmo POST.
 [Streamable HTTP no MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http)
 
 ## Metadata gerada

@@ -136,10 +136,11 @@ struct HttpClientTransport::State {
             throw std::runtime_error("Missing or duplicated MCP HTTP response content type");
         const auto header = lower(response.get_header_value("Content-Type"));
         const auto media = trim(std::string_view(header).substr(0, header.find(';')));
+        std::deque<Json> messages;
         if (media == "application/json") {
-            pending.push_back(parse_message(response.body, options.max_json_depth));
+            messages.push_back(parse_message(response.body, options.max_json_depth));
         } else if (media == "text/event-stream") {
-            read_event_stream(response.body, options.max_json_depth, pending);
+            read_event_stream(response.body, options.max_json_depth, messages);
         } else {
             throw std::runtime_error("Unsupported MCP HTTP response content type");
         }
@@ -153,6 +154,7 @@ struct HttpClientTransport::State {
                 throw std::runtime_error("Invalid MCP HTTP session ID");
             session = offered;
         }
+        pending.swap(messages);
     }
 
     std::optional<Json> receive() {

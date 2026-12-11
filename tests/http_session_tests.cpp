@@ -4,6 +4,7 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -42,6 +43,7 @@ void test_finite_event_stream() {
         } else {
             event(final);
             event(notification);
+            if (message["id"] == 4) stream += "data: {\r\n\r\n";
         }
         response.set_content(std::move(stream), "text/event-stream");
     });
@@ -59,14 +61,31 @@ void test_finite_event_stream() {
     (void)client.initialize("sse-client", "1");
     if (!acknowledged) throw std::runtime_error("Client did not answer the server ping");
     client.ping();
+    bool incomplete_rejected = false;
     try {
         client.ping();
     } catch (const mcp::CallError& error) {
-        if (error.kind() == mcp::CallError::Kind::transport &&
-            std::string_view(error.what()) == "MCP server closed the transport") return;
-        throw;
+        incomplete_rejected = error.kind() == mcp::CallError::Kind::transport &&
+                              std::string_view(error.what()) == "MCP server closed the transport";
     }
-    throw std::runtime_error("Client accepted an incomplete final SSE event");
+    if (!incomplete_rejected) throw std::runtime_error("Client accepted an incomplete final SSE event");
+    auto wire = remote.transport();
+    const auto ping = [](int id) {
+        return mcp::Json{{"jsonrpc", "2.0"}, {"id", id}, {"method", "ping"}};
+    };
+    bool malformed_rejected = false;
+    try {
+        wire.send(ping(4), std::nullopt);
+    } catch (const mcp::ParseError&) {
+        malformed_rejected = true;
+    }
+    if (!malformed_rejected) throw std::runtime_error("Client accepted a malformed SSE event");
+    if (wire.receive()) throw std::runtime_error("Malformed SSE response left events queued");
+    wire.send(ping(5), std::nullopt);
+    (void)wire.receive(); // Notification before the result.
+    const auto reply = wire.receive();
+    if (!reply || reply->value("id", 0) != 5)
+        throw std::runtime_error("HTTP transport did not deliver the next SSE response");
 }
 
 } // namespace

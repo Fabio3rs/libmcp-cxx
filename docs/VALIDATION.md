@@ -407,6 +407,14 @@ O HTTP aplica a mesma proteção. A regressão por loopback verifica o
 erro JSON-RPC e o próximo ping. Se a resposta de inicialização falhar
 na serialização, o transporte retorna o erro antes de alocar uma sessão.
 
+### Respostas SSE finitas do cliente HTTP
+
+O teste por loopback cobre notificações antes e depois da resposta,
+ping iniciado pelo servidor, evento final incompleto e um evento JSON
+malformado após um resultado válido. No último caso, a fila fica vazia e
+o transporte entrega o resultado do POST seguinte. A suíte passou com
+GCC 14.2 em Release e com Clang 23.1.2, módulos, ASan e UBSan.
+
 ### Underflow em variantes sem tag
 
 O caso `untagged_variant<float, double>` com `1e-50` selecionava `double`
