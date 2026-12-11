@@ -651,7 +651,10 @@ A análise considera tipos simples, objetos com propriedades declaradas,
 campos obrigatórios e propriedades adicionais (booleanas ou regidas por
 um schema do subconjunto, como em mapas tipados), arrays homogêneos ou
 com schemas por posição (`prefixItems`). A comparação também cobre limites
-inclusivos de números, comprimento de strings e tamanho de arrays.
+inclusivos e exclusivos de números, comprimento de strings e tamanho de arrays.
+Para inteiros, os limites fracionários e exclusivos são convertidos ao
+primeiro e ao último inteiro aceitos. O resultado é inconclusivo quando a
+precisão disponível impede essa conversão.
 Keywords de documentação e a ordem de campos obrigatórios não
 alteram o resultado. Schemas ausentes, referências, composição e outros
 recursos fora do subconjunto retornam `unknown`. Contratos demonstravelmente

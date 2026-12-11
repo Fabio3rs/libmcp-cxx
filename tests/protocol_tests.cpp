@@ -345,6 +345,20 @@ void test_binding() {
     auto wide = out;
     wide["properties"]["value"]["maximum"] = std::int64_t{3000000000};
     add_remote("wide-output", in, wide);
+    auto exclusive = out;
+    exclusive["properties"]["value"] = {{"type", "integer"}, {"exclusiveMinimum", -2147483648.5},
+                                        {"exclusiveMaximum", std::int64_t{2147483648}}};
+    add_remote("exclusive-output", in, exclusive);
+    exclusive["properties"]["value"]["exclusiveMaximum"] = std::int64_t{2147483649};
+    add_remote("exclusive-wide-output", in, exclusive);
+    exclusive["properties"]["value"]["maximum"] = 100;
+    add_remote("exclusive-with-inclusive-output", in, exclusive);
+    exclusive["properties"]["value"] = {{"type", "integer"}, {"exclusiveMinimum", 41.3},
+                                        {"exclusiveMaximum", 41.7}};
+    add_remote("exclusive-empty-output", in, exclusive);
+    exclusive["properties"]["value"] = {{"type", "integer"}, {"minimum", 0},
+                                        {"exclusiveMaximum", std::numeric_limits<std::uint64_t>::max()}};
+    add_remote("exclusive-uint64-output", in, exclusive);
     auto required_input = in;
     required_input["properties"]["token"] = {{"type", "string"}};
     required_input["required"] = {"token"};
@@ -391,6 +405,19 @@ void test_binding() {
     const auto opaque_bound = client.bind<void, std::int32_t>("opaque");
     check(opaque_bound.compatibility().output.status == mcp::Compatibility::unknown && opaque_bound().value == 42,
           "unsupported assertions cannot establish compatibility or incompatibility");
+    for (const auto* name : {"exclusive-output", "exclusive-with-inclusive-output"}) {
+        const auto exclusive_bound = client.bind<void, std::int32_t>(name);
+        check(exclusive_bound.compatibility().output.status == mcp::Compatibility::compatible &&
+              exclusive_bound().value == 42, "binding normalizes integer bounds and uses the stricter keyword");
+    }
+    check(client.bind<void, std::int32_t>("exclusive-empty-output").compatibility().output.status ==
+              mcp::Compatibility::unknown,
+          "binding reports contradictory exclusive bounds as unknown");
+    const auto wide_integer_status = std::numeric_limits<long double>::digits >= 64
+        ? mcp::Compatibility::compatible : mcp::Compatibility::unknown;
+    check(client.bind<void, std::uint64_t>("exclusive-uint64-output").compatibility().output.status ==
+              wide_integer_status,
+          "binding compares uint64 endpoints only at sufficient precision");
     const auto map_input = client.bind<Map, std::int32_t>("map");
     check(map_input.compatibility().input.status == mcp::Compatibility::compatible &&
           map_input(Map{{"value", 15}}).value == 42, "binding compares typed map inputs");
@@ -421,7 +448,7 @@ void test_binding() {
         catch (const mcp::CallError& error) { rejected = error.kind() == mcp::CallError::Kind::binding; }
         check(rejected, "binding rejects incompatible tuple tails and element types");
     }
-    for (const auto* name : {"wide-output", "required-input", "missing-tool"}) {
+    for (const auto* name : {"wide-output", "exclusive-wide-output", "required-input", "missing-tool"}) {
         bool rejected = false;
         try { (void)client.bind<void, std::int32_t>(name); }
         catch (const mcp::CallError& error) { rejected = error.kind() == mcp::CallError::Kind::binding; }

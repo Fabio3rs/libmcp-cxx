@@ -66,6 +66,29 @@ long double limit(const Json& schema, std::string_view key, long double fallback
 
 constexpr auto infinity = std::numeric_limits<long double>::infinity();
 
+struct NumericBound {
+    long double value;
+    bool exclusive = false;
+};
+
+struct NumericRange {
+    NumericBound lower;
+    NumericBound upper;
+};
+
+NumericRange numeric_range(const Json& schema) {
+    NumericRange range{{limit(schema, "minimum", -infinity)}, {limit(schema, "maximum", infinity)}};
+    const auto lower = limit(schema, "exclusiveMinimum", -infinity);
+    const auto upper = limit(schema, "exclusiveMaximum", infinity);
+    if (std::isfinite(lower) && lower >= range.lower.value) range.lower = {lower, true};
+    if (std::isfinite(upper) && upper <= range.upper.value) range.upper = {upper, true};
+    if (type(schema) == "integer") {
+        range.lower = {range.lower.exclusive ? std::floor(range.lower.value) + 1 : std::ceil(range.lower.value)};
+        range.upper = {range.upper.exclusive ? std::ceil(range.upper.value) - 1 : std::floor(range.upper.value)};
+    }
+    return range;
+}
+
 const Json& prefix_items(const Json& schema) {
     static const auto empty = Json::array();
     const auto it = schema.find("prefixItems");
@@ -139,14 +162,20 @@ std::optional<std::string> unsupported(const Json& schema, const std::string& pa
             }
         }
         if (kind == "string" && (key == "minLength" || key == "maxLength") && bound(value, true)) continue;
-        if ((kind == "integer" || kind == "number") &&
-            (key == "minimum" || key == "maximum") && bound(value, false)) continue;
+        if (kind == "integer" || kind == "number") {
+            if ((key == "minimum" || key == "maximum") && bound(value, false)) continue;
+            if ((key == "exclusiveMinimum" || key == "exclusiveMaximum") && bound(value, false)) {
+                const auto endpoint = std::abs(value.get<long double>());
+                if (kind == "number" || endpoint < std::ldexp(1.0L, std::numeric_limits<long double>::digits))
+                    continue;
+            }
+        }
         return child_path(path, key) + ": unsupported keyword or value";
     }
 
-    const auto min = limit(schema, "minimum", -infinity);
-    const auto max = limit(schema, "maximum", infinity);
-    if (min > max || (kind == "integer" && std::ceil(min) > std::floor(max)) ||
+    const auto [lower, upper] = numeric_range(schema);
+    if (lower.value > upper.value ||
+        (lower.value == upper.value && (lower.exclusive || upper.exclusive)) ||
         (kind == "array" && limit(schema, "minItems", 0) > max_items(schema)) ||
         limit(schema, "minLength", 0) > limit(schema, "maxLength", infinity))
         return path + ": contradictory bounds";
@@ -158,19 +187,18 @@ std::optional<std::string> schema_mismatch(const Json& source, const Json& targe
     const auto to = type(target);
     if (to.empty()) return std::nullopt;
     const bool number_type = from == "integer" || from == "number";
-    auto source_min = limit(source, "minimum", -infinity);
-    auto source_max = limit(source, "maximum", infinity);
-    if (from == "integer") {
-        source_min = std::ceil(source_min);
-        source_max = std::floor(source_max);
-    }
-    const bool integer_singleton = from == "number" && source_min == source_max &&
-                                   std::trunc(source_min) == source_min;
+    const auto [source_min, source_max] = numeric_range(source);
+    const bool integer_singleton = from == "number" && source_min.value == source_max.value &&
+                                   std::trunc(source_min.value) == source_min.value;
     if (from != to && !(from == "integer" && to == "number") && !(integer_singleton && to == "integer"))
         return path + ": accepted types differ";
-    if (number_type && (source_min < limit(target, "minimum", -infinity) ||
-                        source_max > limit(target, "maximum", infinity)))
-        return path + ": numeric bounds are wider than the receiving contract";
+    if (number_type) {
+        const auto [target_min, target_max] = numeric_range(target);
+        if (source_min.value < target_min.value || source_max.value > target_max.value ||
+            (source_min.value == target_min.value && !source_min.exclusive && target_min.exclusive) ||
+            (source_max.value == target_max.value && !source_max.exclusive && target_max.exclusive))
+            return path + ": numeric bounds are wider than the receiving contract";
+    }
 
     const auto range_mismatch = [&](std::string_view min_key, std::string_view max_key) {
         return limit(source, min_key, 0) < limit(target, min_key, 0) ||
