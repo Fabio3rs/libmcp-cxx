@@ -3,8 +3,8 @@ include_guard(DIRECTORY)
 # Installed dependency versions and verified upstream download inputs.
 set(MCP_JSON_VERSION 3.12.0)
 set(MCP_JSON_COMMIT 55f93686c01528224f448c19128836e7df245f72)
-set(MCP_HTTPLIB_VERSION 0.20.1)
-set(MCP_HTTPLIB_COMMIT 3af7f2c16147f3fbc6e4d717032daf505dc1652c)
+set(MCP_HTTPLIB_VERSION 0.65.0)
+set(MCP_HTTPLIB_COMMIT 7e5d0683ac326788e52ce3c44585c1af24b04532)
 
 # Existing targets win, including targets provided by an enclosing project.
 # The explicit source directory is useful for a Git submodule. No recursive
@@ -131,7 +131,7 @@ function(mcp_resolve_httplib)
     include(FetchContent)
     FetchContent_Declare(mcp_httplib
       URL https://raw.githubusercontent.com/yhirose/cpp-httplib/${MCP_HTTPLIB_COMMIT}/httplib.h
-      URL_HASH SHA256=7d3f813d05dad23b9c66eb6d9c1ff3d66f6acfaf6e5900ce960f7990e78079ea
+      URL_HASH SHA256=17d85dcf129d3cc67eefba846608016f43882c9de7fae811a930f9736a10eeaa
       DOWNLOAD_NO_EXTRACT TRUE)
     FetchContent_MakeAvailable(mcp_httplib)
     if(MCP_INSTALL)

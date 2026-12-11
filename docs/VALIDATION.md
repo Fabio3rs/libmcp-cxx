@@ -377,6 +377,19 @@ schemas e os consumidores CMake e pkg-config da instalação relocada e
 dos arquivos binários TGZ e ZIP. O consumidor pkg-config linkou stdio e
 HTTP nos três casos.
 
+### Atualização do cpp-httplib para 0.65.0
+
+A atualização alinhou os pins do CMake e Conan com a versão exigida pelo
+header HTTP. O CMake verificou os hashes do header e da licença no
+FetchContent. O build estático com GCC 14.2 passou nos 13 testes com o SDK
+oficial Python habilitado. O Conan 2.20.1, com GCC 14.2 e cache isolado,
+executou `test_package` com e sem HTTP. A versão 0.65.0 veio do ConanCenter.
+O build compartilhado passou nos 13 testes, na validação independente
+de schemas e nos consumidores CMake e pkg-config da instalação relocada
+e dos arquivos binários CPack TGZ e ZIP. O consumidor como subprojeto
+também passou. Os benchmarks e resultados anteriores que identificam
+0.20.1 preservam a versão usada nessas medições.
+
 ### Fuzzing nativo com libFuzzer
 
 `MCP_BUILD_FUZZERS=ON` adiciona três executáveis de teste. Eles usam uma

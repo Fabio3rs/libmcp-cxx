@@ -258,7 +258,7 @@ An equivalent toolchain installed separately can be selected on `PATH`.
 Build and consume the SDK with compatible compiler versions, C++ standard
 library and ABI settings. In particular, use `-stdlib=libc++` on both sides.
 Keep nlohmann/json 3.12.0 and its configuration consistent across the
-boundary. The HTTP component also uses cpp-httplib 0.20.1 with compatible
+boundary. The HTTP component also uses cpp-httplib 0.65.0 with compatible
 feature macros. The build can discover matching dependencies or download
 the pinned files.
 
@@ -472,7 +472,7 @@ records the static and shared package tests and the GCC 14 module limitation.
   opt-in for thread-safe callbacks.
 - The module and cxx_execute examples have been verified with Clang.
   See the [validation report](docs/VALIDATION.md) for toolchain details.
-- The SDK pins nlohmann/json 3.12.0 and cpp-httplib 0.20.1. Consumers
+- The SDK pins nlohmann/json 3.12.0 and cpp-httplib 0.65.0. Consumers
   exchanging these types across the SDK boundary need compatible versions
   and feature macros.
 

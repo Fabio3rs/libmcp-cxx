@@ -32,7 +32,7 @@ class McpCppConan(ConanFile):
     def requirements(self):
         self.requires("nlohmann_json/3.12.0", transitive_headers=True)
         if self.options.with_http:
-            self.requires("cpp-httplib/0.20.1", transitive_headers=True, transitive_libs=True)
+            self.requires("cpp-httplib/0.65.0", transitive_headers=True, transitive_libs=True)
 
     def validate(self):
         if self.settings.compiler.get_safe("cppstd"):

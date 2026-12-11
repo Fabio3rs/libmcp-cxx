@@ -19,8 +19,8 @@ namespace mcp {
 // Use this exact header version AND the same cpp-httplib feature/configuration
 // macros in both builds. Linking the exported mcp::http target propagates the
 // selected dependency's include paths and interface compile definitions.
-static_assert(std::string_view(CPPHTTPLIB_VERSION) == "0.20.1",
-              "mcp::http prototype requires cpp-httplib 0.20.1 in SDK and host");
+static_assert(std::string_view(CPPHTTPLIB_VERSION) == "0.65.0",
+              "mcp::http prototype requires cpp-httplib 0.65.0 in SDK and host");
 
 struct HttpOptions {
     // An absent Origin is permitted; a present Origin requires an exact match.

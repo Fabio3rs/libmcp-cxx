@@ -6,7 +6,7 @@ Este protótipo usa CMake 3.24 ou superior e C++23. O nome provisório do pacote
 
 ## Compilar com CMake
 
-O CMake procura nlohmann/json 3.12.0 e cpp-httplib 0.20.1 no ambiente.
+O CMake procura nlohmann/json 3.12.0 e cpp-httplib 0.65.0 no ambiente.
 Use `MCP_FETCH_DEPENDENCIES=OFF` para exigir dependências locais em um build
 sem rede. Para compilar ambos os transportes:
 
@@ -55,7 +55,7 @@ os downloads na árvore de build.
 `PATH` localiza executáveis como CMake e pkg-config; a descoberta de bibliotecas
 usa os alvos e caminhos acima.
 
-As versões são fixadas em nlohmann/json **3.12.0** e cpp-httplib **0.20.1**.
+As versões são fixadas em nlohmann/json **3.12.0** e cpp-httplib **0.65.0**.
 JSON aparece na API pública e o servidor HTTP é alocado pelo consumidor. Por
 isso, SDK e consumidor precisam usar versões compatíveis na fronteira binária;
 os headers do protótipo verificam explicitamente essas versões. As macros de

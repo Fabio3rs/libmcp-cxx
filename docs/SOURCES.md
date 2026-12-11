@@ -28,7 +28,7 @@ novo é um protótipo separado para revisão das APIs e contratos.
 ## Dependências fixadas
 
 - [nlohmann/json v3.12.0](https://github.com/nlohmann/json/tree/v3.12.0): header amalgamado e LICENSE.MIT.
-- [cpp-httplib v0.20.1](https://github.com/yhirose/cpp-httplib/tree/v0.20.1): httplib.h e LICENSE. O patch 0.20.1 foi escolhido para alinhar o CMake a uma receita disponível no ConanCenter durante a validação.
+- [cpp-httplib v0.65.0](https://github.com/yhirose/cpp-httplib/tree/v0.65.0) fornece httplib.h e LICENSE. A versão consta no [ConanCenter](https://github.com/conan-io/conan-center-index/blob/master/recipes/cpp-httplib/config.yml). O pin inclui correções posteriores a 0.20.1, como a de descompressão descrita no [USN-9545-1](https://ubuntu.com/security/notices/USN-9545-1).
 - [CMake — Importing and Exporting Guide](https://cmake.org/cmake/help/latest/guide/importing-exporting/index.html): referência do formato de consumo/exportação de pacotes.
 - [Conan 2 — CMake integration](https://docs.conan.io/2/reference/tools/cmake.html): CMakeDeps, CMakeToolchain e CMake.
 

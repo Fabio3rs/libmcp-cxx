@@ -32,7 +32,7 @@ if(CONSUMER_MCP_SOURCE)
 
   consumer_dependency(nlohmann_json::nlohmann_json nlohmann_json 3.12.0 nlohmann_json nlohmann/json.hpp)
   if(CONSUMER_WITH_HTTP)
-    consumer_dependency(httplib::httplib httplib 0.20.1 cpp-httplib httplib.h)
+    consumer_dependency(httplib::httplib httplib 0.65.0 cpp-httplib httplib.h)
   endif()
 
   set(MCP_ENABLE_HTTP ${CONSUMER_WITH_HTTP})
