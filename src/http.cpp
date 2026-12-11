@@ -282,9 +282,9 @@ struct HttpTransport::State {
             fail(response, 404, "MCP session has ended");
             return;
         }
-        connection->last_used = Clock::now();
         // Missing version header can be inferred from this negotiated session.
         rpc_reply(response, server->dispatch(connection->rpc, input));
+        connection->last_used = Clock::now();
     }
 
     void remove(const httplib::Request& request, httplib::Response& response) {

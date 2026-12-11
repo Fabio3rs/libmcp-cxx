@@ -27,6 +27,7 @@ struct HttpOptions {
     std::vector<std::string> allowed_origins;
     std::size_t max_sessions = 128;
     std::size_t max_body_bytes = 1024 * 1024;
+    // Idle time after the last POST completes. An active call does not expire.
     std::chrono::seconds session_ttl{1800};
     // Optional host-provided CSPRNG. IDs must be unique, unguessable visible ASCII.
     // Defaults use OS random bytes on Windows and Apple platforms, and a

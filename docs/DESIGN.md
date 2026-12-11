@@ -584,7 +584,9 @@ limita a profundidade em 64. Chaves repetidas são rejeitadas antes do despacho.
 Não há limite geral de tamanho de resposta nem timeout de callback. São lacunas
 concretas para a próxima etapa do SDK.
 
-No HTTP, o estado vive em memória e as sessões podem expirar. Não há continuidade
+No HTTP, o estado vive em memória. O TTL mede inatividade a partir da
+conclusão do último POST da sessão, inclusive quando uma chamada dura
+mais que o TTL. Não há continuidade
 de sessão após reinício. O host pode fornecer um gerador de IDs. O padrão
 usa `BCryptGenRandom` no Windows, `arc4random_buf` no macOS e
 `std::random_device` com uma checagem de entropia nos demais hosts.
