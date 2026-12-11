@@ -398,6 +398,14 @@ schemas e os consumidores CMake e pkg-config da instalação relocada e
 dos arquivos binários TGZ e ZIP. O consumidor pkg-config linkou stdio e
 HTTP nos três casos.
 
+Na revisão `5f8f5cc`, a configuração compartilhada com Clang 23.1.2,
+libc++, HTTP e módulos passou nos 16 testes, incluindo a especialização
+de codec a partir de `import mcp;` e o SDK Python. O verificador passou
+com o prefixo relocável e os pacotes TGZ e ZIP. Em diretórios separados
+fora do checkout, o consumidor CMake também recompilou a interface
+instalada e executou com cada um dos dois pacotes extraídos e com a
+instalação relocada, sem `LD_LIBRARY_PATH`.
+
 ### Atualização do cpp-httplib para 0.65.0
 
 A atualização alinhou os pins do CMake e Conan com a versão exigida pelo
