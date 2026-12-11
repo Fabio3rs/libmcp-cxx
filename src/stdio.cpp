@@ -62,6 +62,7 @@ int run_stdio(const Server& server, std::istream& input, std::ostream& output, S
     for (;;) {
         const auto frame = read_frame(input, options.max_message_bytes);
         if (!frame.saw_byte) return input.bad() ? 2 : 0;
+        const auto previous_session = session;
         std::optional<Json> response;
         if (frame.too_large) response = rpc_error(nullptr, -32600, "Message exceeds configured byte limit");
         else {
@@ -72,7 +73,16 @@ int run_stdio(const Server& server, std::istream& input, std::ostream& output, S
             }
         }
         if (response) {
-            output << response->dump() << '\n';
+            std::string encoded;
+            try {
+                encoded = response->dump();
+            } catch (const Json::type_error&) {
+                // Parsed request IDs are valid UTF-8. Keep the ID, but never
+                // copy the serializer's diagnostic into the reply.
+                session = previous_session;
+                encoded = rpc_error(response->at("id"), -32603, "Could not serialize MCP response").dump();
+            }
+            output << encoded << '\n';
             output.flush();
             if (!output) return 3;
         }

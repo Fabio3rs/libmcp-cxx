@@ -642,6 +642,35 @@ void test_shared_structured_result() {
     check(cached.json()["structuredContent"] == object, "cached result remains available");
 }
 
+void test_stdio_invalid_response() {
+    mcp::Server server{"invalid-output", "1"};
+    server.tool("invalid_text", mcp::args(), [] {
+        return mcp::ToolResult::text(std::string(1, char(0xff)));
+    });
+    const auto initialize = request("initialize", {{"protocolVersion", mcp::protocol_version},
+        {"capabilities", mcp::Json::object()}, {"clientInfo", {{"name", "test"}, {"version", "1"}}}});
+    auto call = request("tools/call", {{"name", "invalid_text"}});
+    call["id"] = "tool/request";
+    auto ping = request("ping");
+    ping["id"] = 3;
+    std::istringstream input(initialize.dump() + '\n' +
+        R"({"jsonrpc":"2.0","method":"notifications/initialized"})" "\n" +
+        call.dump() + '\n' + ping.dump() + '\n');
+    std::ostringstream output;
+    check(mcp::run_stdio(server, input, output) == 0, "stdio remains usable after serialization failure");
+    std::istringstream replies(output.str());
+    std::string line;
+    check(static_cast<bool>(std::getline(replies, line)) && mcp::parse_message(line).contains("result"),
+          "stdio initializes before malformed output");
+    check(static_cast<bool>(std::getline(replies, line)), "stdio emits a reply for malformed output");
+    const auto failure = mcp::parse_message(line);
+    check(failure["id"] == "tool/request" && failure["error"]["code"] == -32603,
+          "stdio emits a JSON-RPC internal error with the original ID");
+    check(static_cast<bool>(std::getline(replies, line)), "stdio emits the next reply");
+    const auto reply = mcp::parse_message(line);
+    check(reply["id"] == 3 && reply["result"].is_object(), "stdio handles the next ping");
+}
+
 void test_inferred_tools() {
     Counter borrowed;
     mcp::Server server{"inferred", "1"};
@@ -869,6 +898,7 @@ int main() {
         test_tool_execution_policy();
         test_typed_result_content();
         test_shared_structured_result();
+        test_stdio_invalid_response();
         test_inferred_tools();
         test_tool_groups();
         test_standalone_tool();

@@ -390,6 +390,14 @@ e dos arquivos binários CPack TGZ e ZIP. O consumidor como subprojeto
 também passou. Os benchmarks e resultados anteriores que identificam
 0.20.1 preservam a versão usada nessas medições.
 
+### Recuperação de falhas de serialização em stdio
+
+Uma tool que retorna um byte UTF-8 inválido provocava uma exceção no
+`dump()` e interrompia o loop stdio. O teste de regressão verifica que o
+servidor devolve o erro JSON-RPC -32603 com o ID original e responde ao
+ping seguinte. O teste passou com GCC 14.2 e na configuração de Clang
+23.1.2 com módulos, ASan e UBSan, que passou nos 14 testes.
+
 ### Fuzzing nativo com libFuzzer
 
 `MCP_BUILD_FUZZERS=ON` adiciona três executáveis de teste. Eles usam uma
