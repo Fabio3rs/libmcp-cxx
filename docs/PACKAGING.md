@@ -394,10 +394,14 @@ os consumidores, inclusive os que usam um pacote extraído.
 Os pacotes MinGW usam a runtime do toolchain; a validação no Windows
 mantém as DLLs do WinLibs no caminho do carregador.
 O componente HTTP usa o mínimo Windows 10 exigido pelo cpp-httplib 0.65.0.
-O header público `mcp/http.hpp` aplica `_WIN32_WINNT=0x0A00` quando a
-macro ainda está indefinida, inclusive em instalações CMake, Conan e
-pkg-config. Se a aplicação inclui headers do Windows ou `httplib.h`
-antes de `mcp/http.hpp`, configure `_WIN32_WINNT` para `0x0A00` ou
-superior no build da aplicação.
+O target CMake de HTTP e o componente Conan propagam `_WIN32_WINNT`
+e `WINVER` antes do primeiro include. Ambos usam `0x0A00` por padrão.
+Para selecionar uma versão superior, configure o pacote com
+`-DMCP_HTTP_WINDOWS_TARGET=0x0A01` no CMake ou
+`-o 'mcp-cpp/*:http_windows_target=0x0A01'` no Conan. Os consumidores
+CMake herdam o valor do pacote. Com pkg-config, use
+`--define-variable=windows_target=0x0A01` para selecionar outro valor.
+Use o mecanismo do pacote em vez de adicionar definições duplicadas
+para as duas macros. O componente stdio continua independente.
 [LLVMUP no GitHub Actions](https://github.com/Fabio3rs/llvmup#github-actions) ·
 [Workflow Windows do etl2md-mcp](https://github.com/Fabio3rs/etl2md-mcp/blob/master/.github/workflows/windows-build.yml)

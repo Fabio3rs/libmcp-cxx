@@ -2,6 +2,7 @@ prefix=${pcfiledir}/@MCP_PC_PREFIX_RELATIVE@
 exec_prefix=${prefix}
 libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
 includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+@MCP_PC_HTTP_WINDOWS_VARIABLE@
 
 Name: mcp-http
 Description: Optional cpp-httplib transport for the MCP C++ prototype

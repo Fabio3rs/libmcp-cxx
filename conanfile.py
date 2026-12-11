@@ -1,8 +1,10 @@
 from conan import ConanFile
+from conan.errors import ConanInvalidConfiguration
 from conan.tools.build import check_min_cppstd
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
 from conan.tools.files import copy
 import os
+import re
 
 
 class McpCppConan(ConanFile):
@@ -14,8 +16,10 @@ class McpCppConan(ConanFile):
     license = "MIT"
     description = "C++23 typed tools and MCP server prototypes"
     settings = "os", "arch", "compiler", "build_type"
-    options = {"shared": [True, False], "fPIC": [True, False], "with_http": [True, False]}
-    default_options = {"shared": False, "fPIC": True, "with_http": False}
+    options = {"shared": [True, False], "fPIC": [True, False], "with_http": [True, False],
+               "http_windows_target": ["ANY"]}
+    default_options = {"shared": False, "fPIC": True, "with_http": False,
+                       "http_windows_target": "0x0A00"}
     exports_sources = (
         "CMakeLists.txt", "cmake/*", "include/*", "src/*",
         "README.md", "NOTICE.md", "LICENSE*",
@@ -28,6 +32,8 @@ class McpCppConan(ConanFile):
     def configure(self):
         if self.options.shared:
             self.options.rm_safe("fPIC")
+        if self.settings.os != "Windows" or not self.options.with_http:
+            self.options.rm_safe("http_windows_target")
 
     def requirements(self):
         self.requires("nlohmann_json/3.12.0", transitive_headers=True)
@@ -37,6 +43,10 @@ class McpCppConan(ConanFile):
     def validate(self):
         if self.settings.compiler.get_safe("cppstd"):
             check_min_cppstd(self, 23)
+        target = self.options.get_safe("http_windows_target")
+        if target is not None and (not re.fullmatch(r"0[xX][0-9a-fA-F]{4}", str(target))
+                                   or int(str(target), 16) < 0x0A00):
+            raise ConanInvalidConfiguration("http_windows_target must be hexadecimal and at least 0x0A00")
 
     def layout(self):
         cmake_layout(self)
@@ -50,6 +60,8 @@ class McpCppConan(ConanFile):
         tc.variables["MCP_BUILD_TESTS"] = False
         tc.variables["MCP_INSTALL"] = True
         tc.variables["MCP_FETCH_DEPENDENCIES"] = False
+        if self.settings.os == "Windows" and self.options.with_http:
+            tc.variables["MCP_HTTP_WINDOWS_TARGET"] = str(self.options.http_windows_target)
         tc.generate()
 
     def build(self):
@@ -88,8 +100,10 @@ class McpCppConan(ConanFile):
             http.set_property("pkg_config_name", "mcp-http")
             if self.settings.os == "Windows":
                 http.system_libs = ["ws2_32", "bcrypt"]
+                target = str(self.options.http_windows_target)
+                http.defines.extend([f"_WIN32_WINNT={target}", f"WINVER={target}"])
             if self.options.shared:
-                http.defines = ["MCP_HTTP_SHARED"]
+                http.defines.append("MCP_HTTP_SHARED")
 
         if self.options.shared:
             core.defines = ["MCP_CORE_SHARED"]

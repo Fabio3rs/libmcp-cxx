@@ -580,6 +580,22 @@ TGZ e ZIP extraídos. O consumidor instalado passou com o valor padrão
 de `_WIN32_WINNT` e com `0x0A01` explícito. Um teste de compilação usando
 os flags de pkg-config confirmou os dois valores.
 
+Após a falha de `6c2d8db` nos exemplos HTTP do runner WinLibs, as duas
+macros de versão passaram para as definições de compilação do componente
+HTTP. O cross-build MinGW POSIX repetiu o teste de protocolo, os testes
+de sessão e SSE e o consumo dos arquivos TGZ e ZIP sob Wine, agora com
+headers Windows antes de `mcp/http.hpp` no consumidor. O pkg-config
+repetiu a compilação com `0x0A00` e `0x0A01` em ambos os arquivos.
+O teste de configuração confirmou a rejeição de `0x0602` e a ausência
+das macros no build stdio. O Conan 2 validou as opções Windows no grafo
+de dependências, sem empacotar para Windows nesse teste.
+
+O bundle WinLibs GCC 16.2.0 POSIX UCRT x64 r3 usado pelo CI foi verificado
+pelo mesmo SHA-256. Sob Wine, o compilador aceitou os exemplos HTTP e o
+consumidor com headers Windows primeiro, com `0x0A00` e `0x0A01`.
+Com o target padrão, o mesmo WinLibs compilou e linkou diretamente o
+consumidor com as fontes do SDK, e o executável passou sob Wine.
+
 No GitHub Actions, o Windows 2025 passou com WinLibs GCC 16.2.0 x64
 e UCRT. Os cinco testes CTest passaram, e os três consumidores executaram
 usando a instalação relocada e os pacotes compartilhados TGZ e ZIP extraídos.
