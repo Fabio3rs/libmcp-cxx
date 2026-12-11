@@ -69,6 +69,11 @@ Essa seleção terminou sem diagnósticos nas seis unidades de tradução da
 biblioteca. Ela cobre os headers analisados a partir dessas unidades. Os
 testes de compilação exercitam o contrato do template `Client::bind()`.
 
+Com Clang 23.1.2 e cpp-httplib 0.65.0, as seis unidades também passaram
+no check `bugprone-unchecked-optional-access` com diagnósticos tratados
+como erros. A verificação abrange os acessos no schema recursivo e na
+conversão de `ToolResult` para o formato de comunicação.
+
 A visitação de rvalues encaminha o modelo a cada accessor para preservar
 a categoria do campo visitado. O teste move um campo de um provider por
 índice e verifica os campos seguintes. A exceção pontual do check

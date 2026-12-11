@@ -124,8 +124,12 @@ Schema schema_node(const void* type, SchemaDirection direction, Generator&& gene
     };
     if (const auto active = std::find_if(context.active.begin(), context.active.end(), matches);
         active != context.active.end()) {
-        if (!active->definition) active->definition = context.next_id++;
-        return Schema{ReferenceSchema{schema_definition_name(*active->definition)}};
+        if (active->definition) {
+            return Schema{ReferenceSchema{schema_definition_name(*active->definition)}};
+        }
+        const auto definition = context.next_id++;
+        active->definition = definition;
+        return Schema{ReferenceSchema{schema_definition_name(definition)}};
     }
     if (const auto defined = std::find_if(context.defined.begin(), context.defined.end(), matches);
         defined != context.defined.end()) {

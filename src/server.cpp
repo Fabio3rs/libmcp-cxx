@@ -172,13 +172,13 @@ Json ToolResult::wire_content() const {
 
 Json ToolResult::to_wire() const & {
     auto result = wire_content();
-    if (has_structured_content()) result["structuredContent"] = *state_->structured;
+    if (state_ && state_->structured) result["structuredContent"] = *state_->structured;
     return result;
 }
 
 Json ToolResult::to_wire() && {
     auto result = wire_content();
-    if (has_structured_content()) {
+    if (state_ && state_->structured) {
         // Only the dispatcher consumes its local result. A copy retained by
         // the callback must keep both its payload and its JSON projection.
         if (state_.use_count() == 1) result["structuredContent"] = std::move(*state_->structured);
