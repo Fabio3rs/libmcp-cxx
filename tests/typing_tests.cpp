@@ -668,6 +668,9 @@ static void test_json_text_writer() {
     escaped += '\x1f';
     check(equivalent(std::unordered_map<std::string, std::string>{{escaped, escaped}, {"z", "a"}}),
           "text writer escapes keys and values");
+    const auto mixed_utf8 = std::string(65, 'a') + escaped + std::string(33, 'z');
+    check(mcp::encode_input(std::vector<std::string>{mixed_utf8}) == mcp::Json::array({mixed_utf8}),
+          "input writer preserves UTF-8 and control characters across ASCII runs");
     check(equivalent(std::vector<std::optional<Port>>{Port{443}, std::nullopt}),
           "text writer falls back to legacy codecs inside arrays");
     for (const double value : {-0.0, 1.0, 0.1, 1e30, std::numeric_limits<double>::denorm_min(),
@@ -685,6 +688,20 @@ static void test_json_text_writer() {
             rejected = std::string_view(error.what()).starts_with("$[0]:");
         }
         check(rejected, "text writer rejects malformed UTF-8 with path");
+        rejected = false;
+        try {
+            (void)mcp::encode_input(std::vector<std::string>{std::string(65, 'a') + invalid});
+        } catch (const mcp::ValidationError& error) {
+            rejected = std::string_view(error.what()).starts_with("$[0]:");
+        }
+        check(rejected, "input writer rejects malformed UTF-8 values before transport");
+        rejected = false;
+        try {
+            (void)mcp::encode_input(std::map<std::string, int>{{std::string(65, 'a') + invalid, 42}});
+        } catch (const mcp::ValidationError& error) {
+            rejected = std::string_view(error.what()).starts_with("$:");
+        }
+        check(rejected, "input writer reports malformed UTF-8 keys at the enclosing object");
     }
     bool rejected = false;
     try {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mcp/detail/json_utf8.hpp>
 #include <mcp/schema.hpp>
 #include <mcp/types.hpp>
 #include <mcp/value_io.hpp>
@@ -178,6 +179,7 @@ public:
     void begin_object() { output_ = Json::object(); }
 
     BasicJsonValueWriter member(std::string_view name) {
+        if constexpr (Direction == SchemaDirection::Input) validate_json_utf8(name, path_);
         return BasicJsonValueWriter(output_[name], property_path(name));
     }
 
@@ -208,7 +210,10 @@ public:
     }
 
     void write_boolean(bool value) { output_ = value; }
-    void write_string(std::string_view value) { output_ = value; }
+    void write_string(std::string_view value) {
+        if constexpr (Direction == SchemaDirection::Input) validate_json_utf8(value, path_);
+        output_ = value;
+    }
 
     template<std::integral T> requires (!std::same_as<T, bool>)
     void write_integer(T value) {

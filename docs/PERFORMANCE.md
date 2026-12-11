@@ -443,3 +443,25 @@ and allocation counting used 10 samples. Times are p50 / p95 in microseconds.
 | Small | 1.580 / 1.650 | 0.457 / 0.480 | 42 → 13 | 4,180 → 495 |
 | Medium | 27.636 / 28.277 | 9.337 / 9.510 | 669 → 265 | 63,268 → 11,353 |
 | Large | 461.407 / 543.377 | 145.442 / 149.446 | 10,277 → 4,109 | 982,952 → 181,277 |
+
+### Typed input UTF-8 checks
+
+The typed input writer now checks object keys and string values before the
+client sends the request. The direct text writer shares its multibyte
+checks. It still escapes and validates in a single pass. Legacy codecs
+retain responsibility for the JSON values they supply.
+
+In a Native Lab GCC 14.2 Release microbenchmark, each `encode_input` call
+encoded a vector containing 16 equal ASCII strings. Each of the 30 measured
+samples averaged 300 calls after a warm-up sample. Times are per call and
+cover creation of the argument DOM up to the point where the client can
+send it.
+
+| Bytes per string | Before p50 / p95 (µs) | With validation p50 / p95 (µs) |
+| --- | ---: | ---: |
+| 16 | 1.01 / 1.08 | 1.09 / 1.24 |
+| 4,096 | 2.62 / 3.46 | 3.69 / 4.64 |
+
+A bytewise implementation took about 17 µs p50 on the larger case.
+Checking ASCII in blocks reduces that cost and leaves multibyte sequences
+to the same validator used by the text writer.
