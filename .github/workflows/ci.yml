@@ -82,7 +82,7 @@ jobs:
 
   modules:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -107,25 +107,19 @@ jobs:
             -DCMAKE_PREFIX_PATH="${PWD}/build/module-stage" -DCONSUMER_WITH_MODULE=ON
           cmake --build build/module-consumer --parallel 2
           build/module-consumer/mcp_module_consumer
-      - name: Build and consume the module with libc++
+      - name: Build and verify shared packages with modules and libc++
         run: |
           libcxx_runtime="$(clang++ -stdlib=libc++ -print-file-name=libc++.so.1)"
           test -f "$libcxx_runtime"
           libcxx_flags=(-DCMAKE_CXX_COMPILER="$(command -v clang++)"
                         -DCMAKE_CXX_FLAGS=-stdlib=libc++
                         -DCMAKE_BUILD_RPATH="$(dirname "$libcxx_runtime")")
-          prefix="$(mktemp -d "$RUNNER_TEMP/mcp-libcxx.XXXXXX")/.local"
           cmake -S . -B build/module-libcxx -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_LIBDIR=lib -DMCP_ENABLE_MODULES=ON -DMCP_BUILD_EXAMPLES=OFF \
+            -DCMAKE_INSTALL_LIBDIR=lib -DMCP_ENABLE_MODULES=ON -DMCP_ENABLE_HTTP=ON \
+            -DMCP_BUILD_SHARED=ON \
             "${libcxx_flags[@]}"
-          cmake --build build/module-libcxx --parallel 2
-          ctest --test-dir build/module-libcxx --output-on-failure --no-tests=error
-          cmake --install build/module-libcxx --prefix "$prefix"
-          cmake -S examples/consumer -B build/module-libcxx-consumer -G Ninja \
-            -DCMAKE_PREFIX_PATH="$prefix" -DCONSUMER_WITH_MODULE=ON "${libcxx_flags[@]}"
-          cmake --build build/module-libcxx-consumer --parallel 2
-          build/module-libcxx-consumer/mcp_consumer
-          build/module-libcxx-consumer/mcp_module_consumer
+          python3 scripts/verify.py --http --shared --subproject \
+            --build-dir build/module-libcxx --archives-dir build/module-libcxx/packages
 
   portable-packages:
     runs-on: ${{ matrix.os }}
