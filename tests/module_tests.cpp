@@ -32,6 +32,17 @@ static_assert(mcp::field_count_v<const Input&> == 2);
 static_assert(mcp::find_field_index<Input, &Input::value>() == 0);
 static_assert(mcp::type_list_contains_v<mcp::field_list_t<Input>, mcp::field_t<Input, 0>>);
 
+struct UnsupportedMember {};
+struct UnsupportedModuleInput { UnsupportedMember member; };
+
+template<>
+struct mcp::reflect<UnsupportedModuleInput> {
+    inline static const auto fields = std::tuple{mcp::field<&UnsupportedModuleInput::member>("member")};
+};
+
+static_assert(!mcp::ToolInput<UnsupportedModuleInput>);
+static_assert(!mcp::ToolOutput<UnsupportedModuleInput>);
+
 struct NoArguments {
     using Input = void;
     using Output = int;

@@ -235,11 +235,12 @@ private:
 };
 
 template<class T>
-concept ToolInput = std::is_void_v<T> || (SchemaProvider<T> && Decodable<T, detail::JsonValueReader>);
+concept ToolInput = std::is_void_v<T> ||
+    detail::supports_json_contract<SchemaDirection::Input, T>(type_list<>{});
 
 template<class T>
 concept ToolOutput = std::is_void_v<T> || std::same_as<std::remove_cvref_t<T>, ToolResult>
-    || (SchemaProvider<T> && Encodable<T, detail::JsonValueWriter>);
+    || detail::supports_json_contract<SchemaDirection::Output, T>(type_list<>{});
 
 namespace detail {
 

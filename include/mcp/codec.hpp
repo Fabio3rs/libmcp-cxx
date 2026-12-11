@@ -279,6 +279,8 @@ struct codec<std::monostate> : detail::json_value_codec<std::monostate, detail::
 template<class... Ts> requires detail::TaggedVariant<std::variant<Ts...>>
 struct codec<std::variant<Ts...>> : detail::json_value_codec<
     std::variant<Ts...>, detail::tagged_variant_codec<Ts...>> {
+    template<SchemaDirection>
+    using contract_members = type_list<Ts...>;
     static Schema make_schema(SchemaDirection direction) requires (SchemaProvider<Ts> && ...) {
         using Codec = detail::tagged_variant_codec<Ts...>;
         TaggedVariantSchema result;
@@ -296,6 +298,8 @@ template<class... Ts>
 struct codec<untagged_variant<Ts...>> {
     using Value = untagged_variant<Ts...>;
     using Variant = decltype(Value::value);
+    template<SchemaDirection>
+    using contract_members = type_list<Ts...>;
 
     static Schema make_schema(SchemaDirection direction) requires (SchemaProvider<Ts> && ...) {
         if (direction == SchemaDirection::Output) validate_output_contract();
@@ -370,6 +374,8 @@ private:
 
 template<class T>
 struct codec<std::optional<T>> : detail::json_value_codec<std::optional<T>, detail::optional_codec<T>> {
+    template<SchemaDirection>
+    using contract_members = type_list<T>;
     static Schema make_schema(SchemaDirection direction) requires SchemaProvider<T> {
         return Schema{ChoiceSchema{{detail::schema_value<T>(direction), Schema{NullSchema{}}}, false}};
     }
@@ -378,6 +384,8 @@ struct codec<std::optional<T>> : detail::json_value_codec<std::optional<T>, deta
 
 template<class T>
 struct codec<presence<T>> : detail::json_value_codec<presence<T>, detail::presence_codec<T>> {
+    template<SchemaDirection>
+    using contract_members = type_list<T>;
     static Schema make_schema(SchemaDirection direction) requires SchemaProvider<T> {
         return codec<std::optional<T>>::make_schema(direction);
     }
@@ -387,6 +395,8 @@ struct codec<presence<T>> : detail::json_value_codec<presence<T>, detail::presen
 template<class T, class Allocator>
 struct codec<std::vector<T, Allocator>> : detail::json_value_codec<
     std::vector<T, Allocator>, detail::vector_codec<T, Allocator>> {
+    template<SchemaDirection>
+    using contract_members = type_list<T>;
     static Schema make_schema(SchemaDirection direction) requires SchemaProvider<T> {
         ArraySchema result{};
         result.items = std::make_shared<Schema>(detail::schema_value<T>(direction));
@@ -397,6 +407,8 @@ struct codec<std::vector<T, Allocator>> : detail::json_value_codec<
 
 template<class T, std::size_t N>
 struct codec<std::array<T, N>> : detail::json_value_codec<std::array<T, N>, detail::array_codec<T, N>> {
+    template<SchemaDirection>
+    using contract_members = type_list<T>;
     static Schema make_schema(SchemaDirection direction) requires SchemaProvider<T> {
         ArraySchema result{};
         result.items = std::make_shared<Schema>(detail::schema_value<T>(direction));
@@ -430,6 +442,8 @@ Schema string_map_schema(SchemaDirection direction) {
 template<class... Ts>
 struct codec<std::tuple<Ts...>> : detail::json_value_codec<
     std::tuple<Ts...>, detail::positional_codec<std::tuple<Ts...>, Ts...>> {
+    template<SchemaDirection>
+    using contract_members = type_list<Ts...>;
     static Schema make_schema(SchemaDirection direction) requires (SchemaProvider<Ts> && ...) {
         return detail::positional_schema<Ts...>(direction);
     }
@@ -439,6 +453,8 @@ struct codec<std::tuple<Ts...>> : detail::json_value_codec<
 template<class First, class Second>
 struct codec<std::pair<First, Second>> : detail::json_value_codec<
     std::pair<First, Second>, detail::positional_codec<std::pair<First, Second>, First, Second>> {
+    template<SchemaDirection>
+    using contract_members = type_list<First, Second>;
     static Schema make_schema(SchemaDirection direction) requires SchemaProvider<First> && SchemaProvider<Second> {
         return detail::positional_schema<First, Second>(direction);
     }
@@ -451,6 +467,8 @@ template<class V, class Compare, class Allocator>
 struct codec<std::map<std::string, V, Compare, Allocator>> : detail::json_value_codec<
     std::map<std::string, V, Compare, Allocator>,
     detail::string_map_codec<std::map<std::string, V, Compare, Allocator>, Compare, Allocator>> {
+    template<SchemaDirection>
+    using contract_members = type_list<V>;
     static Schema make_schema(SchemaDirection direction) requires SchemaProvider<V> {
         return detail::string_map_schema<V>(direction);
     }
@@ -461,6 +479,8 @@ template<class V, class Hash, class Equal, class Allocator>
 struct codec<std::unordered_map<std::string, V, Hash, Equal, Allocator>> : detail::json_value_codec<
     std::unordered_map<std::string, V, Hash, Equal, Allocator>,
     detail::string_map_codec<std::unordered_map<std::string, V, Hash, Equal, Allocator>, Hash, Equal, Allocator>> {
+    template<SchemaDirection>
+    using contract_members = type_list<V>;
     static Schema make_schema(SchemaDirection direction) requires SchemaProvider<V> {
         return detail::string_map_schema<V>(direction);
     }
@@ -496,7 +516,10 @@ Schema object_schema(const Tuple& descriptors, SchemaDirection direction = Schem
             if constexpr (accepts_input_v<D> || produces_output_v<D>) {
                 if (!participates<D>(direction)) return;
                 using V = typename D::value_type;
-                auto value_schema = schema_value<V>(direction);
+                auto value_schema = [&]() -> Schema {
+                    if constexpr (SchemaProvider<V>) return schema_value<V>(direction);
+                    else throw std::logic_error("missing schema for property " + descriptor.name);
+                }();
                 apply_descriptor_schema(value_schema, descriptor);
                 if (!descriptor.description.empty()) value_schema.description = descriptor.description;
                 if constexpr (accepts_input_v<D>) {
@@ -529,6 +552,14 @@ Schema object_schema(const Tuple& descriptors, SchemaDirection direction = Schem
 
 template<Reflected T>
 struct codec<T> : detail::json_value_codec<T, detail::reflected_codec<T>> {
+private:
+    template<std::size_t... I>
+    static auto members(std::index_sequence<I...>) -> type_list<field_value_t<T, I>...>;
+
+public:
+    template<SchemaDirection Direction>
+    using contract_members = decltype(members(detail::reflected_indices_t<T, Direction>{}));
+
     static Schema make_schema(SchemaDirection direction) {
         return detail::object_schema(describe<T>(), direction);
     }
@@ -536,5 +567,33 @@ struct codec<T> : detail::json_value_codec<T, detail::reflected_codec<T>> {
         return mcp::schema<T>(direction);
     }
 };
+
+namespace detail {
+
+template<SchemaDirection Direction, class T, class... Seen>
+consteval bool supports_json_contract(type_list<Seen...>) {
+    using Value = std::remove_cvref_t<T>;
+    if constexpr (type_list_contains_v<type_list<Seen...>, Value>) {
+        return true;
+    } else if constexpr (!SchemaProvider<Value>) {
+        return false;
+    } else if constexpr (Direction == SchemaDirection::Input &&
+                         !Decodable<Value, JsonValueReader>) {
+        return false;
+    } else if constexpr (Direction == SchemaDirection::Output &&
+                         !Encodable<Value, JsonValueWriter>) {
+        return false;
+    } else if constexpr (requires { typename codec<Value>::template contract_members<Direction>; }) {
+        // Check each branch independently. A recursive edge can revisit a
+        // checked node while its sibling fields still require validation.
+        return []<class... Members>(type_list<Members...>) {
+            return (supports_json_contract<Direction, Members>(type_list<Seen..., Value>{}) && ...);
+        }(typename codec<Value>::template contract_members<Direction>{});
+    } else {
+        return true;
+    }
+}
+
+} // namespace detail
 
 } // namespace mcp

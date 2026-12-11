@@ -325,6 +325,16 @@ struct Recursive {
     std::vector<Recursive> children;
 };
 
+struct UnsupportedRecord {
+    std::vector<UnsupportedRecord> children;
+    UnsupportedToolValue payload;
+};
+
+struct DirectionalRecord {
+    int value;
+    UnsupportedToolValue response_only;
+};
+
 struct Forest {
     Recursive primary;
     Recursive secondary;
@@ -599,6 +609,29 @@ struct mcp::reflect<Recursive> {
 };
 
 template<>
+struct mcp::reflect<UnsupportedRecord> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&UnsupportedRecord::children>("children"),
+        mcp::field<&UnsupportedRecord::payload>("payload"),
+    };
+};
+
+template<>
+struct mcp::reflect<DirectionalRecord> {
+    inline static const auto fields = std::tuple{
+        mcp::field<&DirectionalRecord::value>("value"),
+        mcp::field<&DirectionalRecord::response_only>("responseOnly").output_only(),
+    };
+};
+
+static_assert(mcp::ToolInput<Recursive> && mcp::ToolOutput<Recursive>);
+static_assert(!mcp::ToolInput<UnsupportedRecord> && !mcp::ToolOutput<UnsupportedRecord>);
+static_assert(!mcp::ToolInput<std::vector<std::optional<UnsupportedRecord>>>);
+static_assert(!mcp::ToolOutput<std::map<std::string, UnsupportedRecord>>);
+static_assert(mcp::ToolInput<DirectionalRecord> && !mcp::ToolOutput<DirectionalRecord>);
+static_assert(!CanRegisterTypedTool<UnsupportedRecord, int(*)(UnsupportedRecord)>);
+
+template<>
 struct mcp::reflect<Forest> {
     inline static const auto fields = std::tuple{
         mcp::field<&Forest::primary>("primary"), mcp::field<&Forest::secondary>("secondary"),
@@ -762,6 +795,10 @@ static void test_directional_io() {
 }
 
 int main(int argc, char** argv) {
+    const auto directional = mcp::make_tool<DirectionalRecord>("directional", [](DirectionalRecord record) {
+        return record.value;
+    });
+    (void)directional;
     try {
         test_json_text_writer();
         test_directional_io();

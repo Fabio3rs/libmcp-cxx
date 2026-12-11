@@ -502,6 +502,9 @@ declarado exige um retorno `std::expected<Output, Error>`. O Concept
 `mcp::ToolContract` confere o vínculo entre os tipos e o callback.
 `mcp::ToolInput` exige um schema de entrada e um decoder compatível com
 o servidor, e `mcp::ToolOutput` exige um schema de saída e um encoder.
+Esses Concepts verificam os campos participantes e os elementos dos codecs
+compostos do SDK. Tipos recursivos passam pela mesma checagem, incluindo os
+campos que aparecem ao lado de uma referência recursiva.
 O registro aceita também `void` e saídas explícitas `ToolResult`.
 Para resultados `std::expected`, o registro verifica o tipo de sucesso.
 `mcp::make_tool(MyTool{})` também permite adicionar metadados ou compor
