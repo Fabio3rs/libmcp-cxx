@@ -91,7 +91,7 @@ public:
             && (detail::supports_tool_result<typename function_traits<Member>::result_type>())
     Server& tool(std::string name, std::string description, const argument_names<N>& names,
                  Object&& receiver, Member member) {
-        if (member == nullptr) throw std::invalid_argument("tool callback must not be null");
+        detail::require_tool_callback(member);
         using Owner = typename function_traits<Member>::class_type;
         if constexpr (!std::is_base_of_v<Owner, std::decay_t<Object>>
                       && requires { { receiver == nullptr } -> std::convertible_to<bool>; }) {

@@ -13,6 +13,17 @@
 #include <thread>
 #include <tuple>
 
+namespace {
+struct ExplicitCallbackInput {
+    int value;
+};
+}
+
+template<>
+struct mcp::reflect<ExplicitCallbackInput> {
+    inline static const auto fields = std::tuple{mcp::field<&ExplicitCallbackInput::value>("value")};
+};
+
 #if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
 
 namespace {
@@ -641,13 +652,28 @@ void test_inferred_tools() {
         null_receiver_rejected = true;
     }
     check(null_receiver_rejected, "inferred member registration rejects a null receiver");
-    bool null_callback_rejected = false;
-    try {
+    const auto null_rejected = [](auto&& register_tool) {
+        try {
+            register_tool();
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    check(null_rejected([&] {
         server.tool("null", mcp::args("left", "right"), static_cast<decltype(&named_add)>(nullptr));
-    } catch (const std::invalid_argument&) {
-        null_callback_rejected = true;
-    }
-    check(null_callback_rejected, "inferred function registration rejects a null callback");
+    }), "inferred function registration rejects a null callback");
+    check(null_rejected([&] {
+        server.add_tool("null", "", mcp::arguments(mcp::arg<int>("value")),
+                        static_cast<int (*)(int)>(nullptr));
+    }), "explicit argument registration rejects a null callback");
+    check(null_rejected([&] {
+        server.add_tool<ExplicitCallbackInput>("null", "",
+            static_cast<int (*)(const mcp::RequestContext&, ExplicitCallbackInput)>(nullptr));
+    }), "explicit reflected registration rejects a null contextual callback");
+    check(null_rejected([&] {
+        server.tool("null", "", mcp::args("delta"), borrowed, static_cast<decltype(&Counter::add)>(nullptr));
+    }), "member registration rejects a null callback");
     server.tool("sum", mcp::args(std::string("left"), "right"), named_add);
     server.tool("owned", "Own the receiver", mcp::args("delta"), std::make_unique<Counter>(), &Counter::add);
     server.tool("borrowed", "Borrow the receiver", mcp::args("delta"), std::ref(borrowed), &Counter::add);

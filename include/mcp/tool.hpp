@@ -310,6 +310,13 @@ ToolResult make_result(R&& result, bool wrap) {
 template<class F, class... Args>
 concept ToolCallable = std::invocable<F&, Args...> || std::invocable<F&, const RequestContext&, Args...>;
 
+template<class F>
+void require_tool_callback(const F& callback) {
+    if constexpr (std::is_pointer_v<F> || std::is_member_pointer_v<F>) {
+        if (callback == nullptr) throw std::invalid_argument("tool callback must not be null");
+    }
+}
+
 template<class F, class... Args>
     requires ToolCallable<F, Args...>
 decltype(auto) invoke_tool(F& fn, const RequestContext& context, Args&&... args) {
@@ -380,6 +387,7 @@ concept ServerToolContract = ToolContract<T> && ToolInput<typename T::Input>
 template<class Args, class F>
     requires (!std::is_void_v<Args>) && detail::ToolCallback<std::decay_t<F>, Args>
 [[nodiscard]] ToolDefinition make_tool(std::string name, F&& callback) {
+    detail::require_tool_callback(callback);
     using Fn = std::decay_t<F>;
     using R = detail::tool_result_t<Fn, Args>;
     auto input = mcp::schema<Args>(SchemaDirection::Input);
@@ -400,6 +408,7 @@ template<class Args, class F>
 template<class... D, class F>
     requires detail::ToolCallback<std::decay_t<F>, typename D::value_type...>
 [[nodiscard]] ToolDefinition make_tool(std::string name, argument_pack<D...> args, F&& callback) {
+    detail::require_tool_callback(callback);
     using Fn = std::decay_t<F>;
     using R = detail::tool_result_t<Fn, typename D::value_type...>;
     auto input = args.schema();
@@ -424,9 +433,6 @@ template<class... D, class F>
 template<std::size_t N, class F>
     requires detail::InferableCallable<F, N>
 [[nodiscard]] ToolDefinition make_tool(std::string name, const argument_names<N>& names, F&& callback) {
-    if constexpr (std::is_pointer_v<std::remove_cvref_t<F>>) {
-        if (callback == nullptr) throw std::invalid_argument("tool callback must not be null");
-    }
     auto inferred = detail::inferred_arguments<callable_traits<F>>(names, std::make_index_sequence<N>{});
     return mcp::make_tool(std::move(name), std::move(inferred), std::forward<F>(callback));
 }
