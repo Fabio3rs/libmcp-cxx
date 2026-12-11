@@ -373,6 +373,14 @@ foi validado em stdout com os diagnósticos capturados em stderr.
 O snippet de configuração Bash foi testado com duas cargas sucessivas,
 mantendo entradas pré-existentes sem duplicá-las.
 
+A repetição em `d9989ca`, com cpp-httplib 0.65.0 e o SDK Python
+habilitado, passou nos 16 testes. A instalação em um prefixo novo passou
+novamente nos consumidores CMake de headers e módulos, na descoberta
+via pkg-config e em duas sessões do SDK Python pelo shebang. Com um cache
+novo, o binário manteve inode e timestamp na segunda execução e stdout
+conteve apenas a resposta ao ping. O build do consumidor emitiu um aviso
+do Clang por `-c` não utilizado e concluiu o linking.
+
 A configuração compartilhada com HTTP também passou com Clang 23.1.2 e
 libc++ no Native Lab. O verificador recebeu o build configurado com
 `CMAKE_CXX_FLAGS=-stdlib=libc++` e `CMAKE_BUILD_RPATH` no cache CMake.
