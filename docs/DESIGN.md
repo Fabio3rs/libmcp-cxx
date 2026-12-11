@@ -634,6 +634,10 @@ pela aplicação e reaproveita os limites de framing e parsing do servidor.
 próxima chamada e os schemas recebidos preservados como JSON. `call_dynamic()`
 devolve o resultado de wire, incluindo campos de extensão. O cliente verifica
 os campos obrigatórios de texto, imagem, áudio, links e recursos incorporados.
+Quando presentes, `_meta` do resultado e `_meta` e `annotations` de
+blocos conhecidos devem ser objetos. Nos recursos incorporados, o cliente
+também verifica se `_meta` é um objeto e `mimeType` é uma string, quando
+presentes. As chaves de extensão desses objetos são preservadas.
 Tipos de conteúdo desconhecidos permanecem acessíveis na resposta.
 `call<Contrato>()`
 codifica a entrada e decodifica `structuredContent` no tipo de saída declarado.

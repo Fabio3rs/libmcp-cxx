@@ -182,6 +182,10 @@ void test_client_errors() {
     }
     wire_result = mcp::Json{{"content", mcp::Json::array({{{"type", "example/custom"}, {"payload", 42}}})}};
     check(client.call_dynamic("extension") == *wire_result, "dynamic calls preserve unknown content");
+    (*wire_result)["content"].push_back({{"type", "resource"}, {"resource", {
+        {"uri", "example://resource"}, {"text", ""}, {"mimeType", "text/plain"},
+        {"_meta", {{"example/extension", mcp::Json::array({42})}}}}}});
+    check(client.call_dynamic("extension") == *wire_result, "dynamic calls preserve resource metadata");
     const auto check_wire_error = [&](mcp::CallError::Kind kind, std::string_view message) {
         try {
             (void)client.call_dynamic("extension");
@@ -199,12 +203,20 @@ void test_client_errors() {
     check_wire_error(mcp::CallError::Kind::invalid_result, "Invalid tool content");
     (*wire_result)["structuredContent"] = 42;
     check_wire_error(mcp::CallError::Kind::invalid_result, "Invalid tools/call result");
+    wire_result = mcp::Json{{"content", mcp::Json::array()}, {"_meta", nullptr}};
+    check_wire_error(mcp::CallError::Kind::invalid_result, "Invalid tools/call result");
     for (const auto& malformed : mcp::Json::array({
              {{"type", "image"}, {"data", "AQID"}},
              {{"type", "audio"}, {"data", 42}, {"mimeType", "audio/wav"}},
              {{"type", "resource_link"}, {"uri", "example://resource"}},
              {{"type", "resource"}, {"resource", {{"uri", "example://resource"}}}},
              {{"type", "resource"}, {"resource", {{"blob", "AQID"}}}},
+             {{"type", "text"}, {"text", "value"}, {"_meta", mcp::Json::array()}},
+             {{"type", "text"}, {"text", "value"}, {"annotations", false}},
+             {{"type", "resource"}, {"resource", {{"uri", "example://resource"},
+                 {"text", ""}, {"mimeType", 42}}}},
+             {{"type", "resource"}, {"resource", {{"uri", "example://resource"},
+                 {"blob", "AQID"}, {"_meta", false}}}},
          })) {
         wire_result = mcp::Json{{"content", mcp::Json::array({malformed})}};
         check_wire_error(mcp::CallError::Kind::invalid_result, "Invalid tool content");

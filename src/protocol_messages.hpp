@@ -385,6 +385,11 @@ struct ToolCallFailure { std::string_view message; };
 enum class InvalidToolCallResult { envelope, content };
 using CallToolResult = std::variant<ToolCallSuccess, ToolCallFailure, InvalidToolCallResult>;
 
+inline bool optional_object_member(const Json& object, std::string_view key) {
+    const auto member = object.find(key);
+    return member == object.end() || member->is_object();
+}
+
 inline bool valid_non_text_content(const Json& item, std::string_view type) {
     if (type == "image" || type == "audio")
         return read_string(item, "data") && read_string(item, "mimeType");
@@ -393,6 +398,8 @@ inline bool valid_non_text_content(const Json& item, std::string_view type) {
     if (type == "resource") {
         const auto resource = item.find("resource");
         return resource != item.end() && resource->is_object() && read_string(*resource, "uri") &&
+               optional_object_member(*resource, "_meta") &&
+               (!resource->contains("mimeType") || read_string(*resource, "mimeType")) &&
                (read_string(*resource, "text") || read_string(*resource, "blob"));
     }
     return true; // Unknown content types remain available to dynamic clients.
@@ -402,7 +409,7 @@ inline CallToolResult read_call_tool_result(const Json& result) {
     const auto content = result.find("content");
     const auto failure = result.find("isError");
     const auto structured = result.find("structuredContent");
-    if (content == result.end() || !content->is_array() ||
+    if (content == result.end() || !content->is_array() || !optional_object_member(result, "_meta") ||
         (failure != result.end() && !failure->is_boolean()) ||
         (structured != result.end() && !structured->is_object()))
         return InvalidToolCallResult::envelope;
@@ -412,6 +419,11 @@ inline CallToolResult read_call_tool_result(const Json& result) {
     for (const auto& item : *content) {
         const auto* type = read_string(item, "type");
         if (!type) return InvalidToolCallResult::content;
+        if (*type == "text" || *type == "image" || *type == "audio" ||
+            *type == "resource_link" || *type == "resource") {
+            if (!optional_object_member(item, "_meta") || !optional_object_member(item, "annotations"))
+                return InvalidToolCallResult::content;
+        }
         if (*type != "text" && !valid_non_text_content(item, *type)) return InvalidToolCallResult::content;
         if (*type == "text" || (failed && !error_text)) {
             const auto* text = read_string(item, "text");
