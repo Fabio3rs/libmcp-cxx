@@ -37,9 +37,12 @@ A API e a ABI podem mudar durante a fase experimental.
 ## Prontidão e pontos em aberto
 
 O baseline hospedado aprovou os 14 jobs, incluindo MSVC e Qt/MinGW.
-O último commit hospedado verificado, `d04a7a6`, também aprovou o
-[CI principal](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48996536223)
-e a [conformidade](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48996536186).
+A revisão publicada `966d58c` aprovou os 14 jobs da matriz, incluindo
+WinLibs, MSVC, Qt/MinGW e macOS.
+[CI principal](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/49020114681).
+O workflow de conformidade passou os baselines fixados e a
+interoperabilidade com o SDK TypeScript.
+[Conformidade](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/49020114657).
 Há evidência local posterior para o prefixo MSVC relocado, os pacotes
 binários extraídos, a compilação WinLibs e a conformidade nas duas
 revisões. O suporte Qt validado no Windows usa MSYS2 UCRT64. A build
@@ -69,6 +72,7 @@ o manifesto dos arquivos de fontes e executar o consumidor externo com o
 prefixo relocado e os pacotes binários TGZ e ZIP.
 
 O worktree de consolidação tem validação local em Linux e na VM Windows.
-Os gates hospedados de macOS e Qt/MinGW ainda precisam rodar sobre a
-revisão que receber essas alterações. Os benchmarks e os testes locais
-registrados cobrem os snapshots de código indicados nos relatórios.
+As medições e os testes locais cobrem os snapshots de código indicados
+nos relatórios. A divisão posterior dos testes de protocolo e tipagem
+foi validada localmente e ainda precisa passar pela matriz hospedada
+se fizer parte da revisão marcada para distribuição.

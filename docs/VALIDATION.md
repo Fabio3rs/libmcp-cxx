@@ -1,5 +1,41 @@
 # Validação executada
 
+## Execução independente dos testes de protocolo
+
+O mesmo executável oferece 71 casos independentes em CTest, com nomes
+`protocol.<caso>`. O teste agregado `protocol` executa os casos
+disponíveis na ordem original. Os grupos existentes continuam
+disponíveis. O caso de `std::expected` é marcado como pulado quando a
+biblioteca padrão não fornece o recurso.
+
+Exemplo de execução independente:
+
+```sh
+ctest --test-dir build/http -R '^protocol\.task_store_budget$' --output-on-failure
+```
+
+No Native Lab com GCC 14, passaram os 104 testes da configuração HTTP,
+incluindo o agregado e os 71 casos independentes.
+Com Clang 18, ASan e UBSan, passaram o agregado e os 70 casos
+disponíveis. O caso de `std::expected` foi pulado explicitamente.
+O mesmo conjunto passou com TSan. Os pacotes fonte TGZ e ZIP
+registraram os 71 casos de protocolo e os 15 de tipagem após
+extração e conferência do manifesto. A build HTTP do TGZ, com
+exemplos desabilitados e sem baixar dependências, passou os 111
+testes CTest.
+Na VM Windows, passaram os 119 testes com MSVC 19.44 e exemplos
+habilitados e os 111 testes com WinLibs GCC 16.2.0 UCRT e exemplos
+desabilitados. Ambas as builds incluíram HTTP.
+
+## Execução independente dos testes de tipagem
+
+O CTest oferece 15 grupos `typing.<caso>` para configuração, reflexão,
+codecs, projeções e schemas. O agregado `typing` mantém as 268
+verificações. A saída de `--codec-schemas` permaneceu idêntica byte a
+byte antes e depois da divisão. O agregado e os 15 grupos passaram com
+Clang 23 e libc++, em configuração sem HTTP. Também passaram
+com Clang 18, ASan e UBSan.
+
 ## Distribuição compartilhada e consumidores
 
 O snapshot de código da consolidação foi verificado sem download de
@@ -153,7 +189,7 @@ tokens do provedor de teste. A validação da política do resource server
 C++ continua coberta pelos testes de sessão HTTP e mTLS.
 [Procedimento e dependências fixadas](../tests/oauth_provider/README.md).
 
-## Consumidores representativos
+## Exemplos de consumidores sintéticos
 
 Os quatro perfis passaram na configuração HTTP com GCC 14 no Native Lab
 e com WinLibs GCC 16.2.0 na VM Windows. O perfil de painel de cena abriu um listener

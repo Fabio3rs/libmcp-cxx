@@ -152,7 +152,7 @@ For format-independent codecs, see the [Reader/Writer contracts](docs/DESIGN.md)
 | [HTTP server](examples/http_server.cpp) | MCP at `/mcp` alongside a `/health` route. |
 | [Stdio client](examples/stdio_client.cpp) | Typed calls, binding, and dynamic discovery with `--dynamic`. |
 | [HTTP client](examples/http_client.cpp) | Typed Streamable HTTP calls and session shutdown. |
-| [Representative consumers](examples/representative/README.md) | Dynamic catalogs, external Task approval, typed evidence, MCP Apps, resource subscriptions and binary waveforms. |
+| [Synthetic consumer examples](examples/representative/README.md) | Dynamic catalogs, external Task approval, typed evidence, MCP Apps, resource subscriptions and binary waveforms. |
 | [CMake module consumer](examples/consumer/module.cpp) | `import mcp;` from an installed package. |
 | [cxx_execute server](examples/cxx_execute_module_server.cpp) | An executable C++23 script using modules and pkg-config discovery. |
 

@@ -887,13 +887,29 @@ cache de resultados pertencem à aplicação que mantém esse cache.
 
 | API | Ownership e execução |
 | --- | --- |
+| `Server` e `Session` | O host mantém o servidor vivo durante o dispatch e coordena o acesso a cada sessão. Use sessões independentes para conexões independentes. A configuração e o registro estático precedem o atendimento. O modo dinâmico admite as inserções sincronizadas documentadas. |
+| `ToolDefinition`, `ToolGroup` e `ToolResult` | Configure as definições e os grupos em uma thread antes de transferi-los ao servidor. A definição possui o callback registrado. Cópias de `ToolResult` compartilham a projeção JSON, construída sob demanda. A referência devolvida por `json()` depende do resultado que a possui. |
 | `Client` | Um coordenador configura o cliente, inicia operações e chama `close()`. Cada chamada assíncrona usa seu exchange e ocupa uma vaga enquanto está em fila ou em execução. A conclusão é única. O executor pode executar inline. Cancelamento e expiração em fila podem entregar o resultado na thread que os sinaliza. |
 | `BoundTool` | Mantém o contrato encontrado no binding e usa o `Client` original por referência a cada invocação. O cliente precisa sobreviver ao uso do handle. Chamadas seguem o mesmo contrato de coordenação do cliente. |
 | `RequestContext` | O handler recebe referências à identidade, metadata e estado da requisição, válidas durante a chamada. Copie os dados e o `stop_token` necessários a um worker. Use os reporters de progresso e logging durante a requisição que criou o contexto. |
 | `TaskHandle` e `TaskExecution` | Cópias compartilham a execução, inclusive com um callback externo. O store em memória sincroniza transições e snapshots do estado. Implementações próprias precisam coordenar chamadas concorrentes por handles e pelo dispatcher. Um estado terminal impede nova conclusão. |
+| `TaskStore` | O store coordena o mapa de IDs e um worker de expiração. A expiração pode solicitar stop no worker ou na thread que abre uma Task e encontra uma entrada vencida. Cancelamento e destruição podem executar callbacks de stop na thread que iniciou a operação. Coordene a destruição fora desses callbacks. |
 | `TaskStorage` | O servidor retém o provedor compartilhado. Operações por ID podem ocorrer em paralelo e recebem a identidade emprestada durante cada chamada. O provedor controla sua persistência, TTL e o pedido cooperativo de stop. |
 | `HttpTransport` | O host conserva o listener durante o atendimento. Handlers montados retêm o servidor RPC e o estado do transporte. Configure o listener antes de aceitar conexões. Callbacks de autorização e subscriptions podem executar em paralelo. |
-| Transporte customizado | O host mantém vivos os objetos emprestados pelo transporte. Controles de chamada carregam deadline, cancelamento e orçamento de resposta. Para suporte assíncrono, uma factory fornece um exchange independente ou com multiplexação explicitamente coordenada. |
+| `HttpClientTransport` | Os transportes retornados compartilham estado. Use um coordenador para operações do mesmo exchange. O cliente HTTP emprestado precisa sobreviver a todos os transportes derivados. O adaptador recebe ownership das conexões criadas pela factory, que pode ser chamada em paralelo. `cancel_in_flight()` pode ser chamado de outra thread para interromper o cliente HTTP subjacente. |
+| Stdio | Mantenha os streams ou descritores emprestados vivos até o encerramento. `run_stdio` chama o dispatcher na thread leitora ou na fila de execução configurada. No caminho concorrente, o shutdown descarta trabalho pendente e aguarda workers ativos. Uma leitura bloqueante do host precisa devolver o controle para liberar a thread leitora. |
+| `ClientTransport` customizado | O host mantém vivos os objetos emprestados pelo transporte. O `CallControl` pertence à chamada. Retenha seus callbacks e o ponteiro de orçamento somente durante o exchange. Para suporte assíncrono, a factory fornece um exchange independente ou multiplexa com correlação e cancelamento explícitos. |
+| `OAuthCodeFlow` | Cada objeto representa uma tentativa. A aplicação serializa acesso, troca de código e destruição da tentativa. Após validar a correlação e preparar a troca, o fluxo consome a tentativa antes do pedido síncrono de tokens. |
+| `OAuthCredentialStore` | O transporte retém o provedor por ownership compartilhado. Exchanges paralelos podem carregar credenciais simultaneamente. A aplicação coordena rotação, refresh e remoção com o armazenamento. |
+
+A execução de tools serializadas usa um mutex por registro. O callback
+executa na thread do dispatcher e uma chamada recursiva à mesma tool
+serializada bloquearia nesse mutex. Tools configuradas como concorrentes
+precisam sincronizar seu estado de aplicação. O stop token permite aos
+callbacks cooperar com o cancelamento. Para encerrar um listener HTTP
+com subscriptions, feche os streams pelo servidor antes de parar o
+listener e aguarde o término das chamadas em voo antes de liberar
+objetos emprestados.
 
 Agende a próxima chamada no mesmo cliente para depois do retorno do
 callback de conclusão. `close()` solicita cancelamento das operações e aguarda

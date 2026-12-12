@@ -5134,12 +5134,221 @@ void test_standalone_tool() {
           "autonomous callback owns move-only state");
 }
 
+void test_envelopes() {
+    mcp::Server server{"test", "1"};
+    int called = 0;
+    server.add_tool(
+        "small", "bounded integer",
+        mcp::arguments(mcp::arg<std::uint8_t>("n").maximum(240)),
+        [&](std::uint8_t value) {
+            ++called;
+            return value;
+        });
+    server.add_tool("fail", "sanitized unexpected exception",
+                    mcp::arguments(), []() -> int {
+                        throw std::runtime_error(
+                            "private secret must not leak");
+                    });
+    server.add_tool("void", "void result", mcp::arguments(), [] {});
+    server.add_tool(
+        "business", "intentional useful failure", mcp::arguments(),
+        []() -> int { throw mcp::ToolError("Choose a smaller value"); });
+    bool duplicate = false;
+    try {
+        server.add_tool("small", "", mcp::arguments(), [] { return 1; });
+    } catch (const std::invalid_argument &) {
+        duplicate = true;
+    }
+    check(duplicate, "duplicate registration");
+    mcp::Session session;
+    check((*server.dispatch(
+              session, request("tools/list")))["error"]["code"] == -32002,
+          "before init");
+    check((*server.dispatch(session, request("ping")))["result"].empty(),
+          "ping");
+    ready(server, session);
+    check((*server.dispatch(session,
+                            request("tools/list")))["result"]["tools"]
+                  .size() == 4,
+          "list size");
+    for (const auto &cursor :
+         {mcp::Json("unknown"), mcp::Json(42), mcp::Json(nullptr)}) {
+        const auto listing = server.dispatch(
+            session, request("tools/list", {{"cursor", cursor}}));
+        check((*listing)["error"]["code"] == -32602,
+              "unsupported tool list cursor");
+    }
+    auto call = [&](const mcp::Json &args) {
+        return *server.dispatch(
+            session, request("tools/call",
+                             {{"name", "small"}, {"arguments", args}}));
+    };
+    auto result = call({{"n", 240}});
+    check(result["result"]["structuredContent"]["value"] == 240,
+          "typed call");
+    check(mcp::Json::parse(
+              result["result"]["content"][0]["text"].get<std::string>()) ==
+              result["result"]["structuredContent"],
+          "text mirrors structured output");
+    for (const mcp::Json bad :
+         {mcp::Json(-1), mcp::Json(241), mcp::Json(256), mcp::Json(1.1),
+          mcp::Json(true), mcp::Json("7")}) {
+        check(call({{"n", bad}})["result"]["isError"] == true,
+              "bad numeric value accepted");
+    }
+    check(call({{"n", 1}, {"extra", false}})["result"]["isError"] == true,
+          "unknown field");
+    check(called == 1, "callback executed for invalid input");
+    auto notification = request(
+        "tools/call", {{"name", "small"}, {"arguments", {{"n", 1}}}});
+    notification.erase("id");
+    check(!server.dispatch(session, notification) && called == 1,
+          "notification invoked callback");
+    check((*server.dispatch(
+              session, request("tools/call",
+                               {{"name", "missing"}})))["error"]["code"] ==
+              -32602,
+          "unknown tool");
+    check((*server.dispatch(session,
+                            request("unknown")))["error"]["code"] == -32601,
+          "unknown method");
+    auto secret = *server.dispatch(
+        session, request("tools/call", {{"name", "fail"}}));
+    check(secret["result"]["isError"] == true &&
+              secret.dump().find("private secret") == std::string::npos,
+          "exception privacy");
+    auto business = *server.dispatch(
+        session, request("tools/call", {{"name", "business"}}));
+    check(business["result"]["isError"] == true &&
+              business.dump().find("smaller") != std::string::npos,
+          "tool error");
+    check((*server.dispatch(
+              session,
+              request("tools/call",
+                      {{"name", "void"}})))["result"]["structuredContent"]
+              .is_object(),
+          "void output");
+    check((*server.dispatch(session,
+                            mcp::Json::array()))["error"]["code"] == -32600,
+          "batch accepted");
+    for (const auto &id :
+         {mcp::Json("client-1"), mcp::Json(std::int64_t{-1}),
+          mcp::Json(std::uint64_t{18446744073709551615ULL})}) {
+        auto ping = request("ping");
+        ping["id"] = id;
+        check((*server.dispatch(session, ping))["id"].dump() == id.dump(),
+              "ping id round trip");
+        ping["params"] = mcp::Json::array();
+        const auto error = *server.dispatch(session, ping);
+        check(error["id"].dump() == id.dump() &&
+                  error["error"]["code"] == -32602,
+              "invalid params preserve the request id");
+    }
+    auto null_id = request("ping");
+    null_id["id"] = nullptr;
+    check((*server.dispatch(session, null_id))["error"]["code"] == -32600,
+          "null id accepted");
+    check(!server.dispatch(session, {{"jsonrpc", "2.0"},
+                                     {"id", 99},
+                                     {"result", mcp::Json::object()}}),
+          "response to response");
+    bool sealed = false;
+    try {
+        server.add_tool("late", "", mcp::arguments(), [] { return 1; });
+    } catch (const std::logic_error &) {
+        sealed = true;
+    }
+    check(sealed, "registry not frozen");
+    for (const auto &malformed :
+         {std::string("{\"x\":1,\"x\":2}"),
+          std::string(80, '[') + "0" + std::string(80, ']')}) {
+        bool rejected = false;
+        try {
+            (void)mcp::parse_message(malformed);
+        } catch (const mcp::ParseError &) {
+            rejected = true;
+        }
+        check(rejected, "duplicate or depth violation accepted");
+    }
+    const auto nested = R"([{"key":1},{"key":[true,null]}])";
+    check(mcp::parse_message(nested, 3) == mcp::Json::parse(nested),
+          "sibling objects can reuse keys and parse at the depth boundary");
+    check(mcp::parse_message("[]", 0).is_array(),
+          "empty root array fits at depth zero");
+    for (const auto malformed :
+         {R"({"key":1,"\u006bey":2})", R"([1] [2])", "1e999", "\"\xff\""}) {
+        bool rejected = false;
+        try {
+            (void)mcp::parse_message(malformed);
+        } catch (const mcp::ParseError &) {
+            rejected = true;
+        }
+        check(rejected, "invalid escape-equivalent key, suffix, number or "
+                        "UTF-8 accepted");
+    }
+    bool depth_rejected = false;
+    try {
+        (void)mcp::parse_message(nested, 2);
+    } catch (const mcp::ParseError &) {
+        depth_rejected = true;
+    }
+    check(depth_rejected, "nested scalar exceeds the depth boundary");
+    std::istringstream input(
+        std::string(200, 'x') +
+        "\n{bad}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+    std::ostringstream output;
+    check(mcp::run_stdio(server, input, output,
+                         {.max_message_bytes = 100, .max_response_bytes = 512}) == 0,
+          "stdio return");
+    std::istringstream lines(output.str());
+    std::string line;
+    std::getline(lines, line);
+    check(mcp::Json::parse(line)["error"]["code"] == -32600,
+          "oversize response");
+    std::getline(lines, line);
+    check(mcp::Json::parse(line)["error"]["code"] == -32700,
+          "parse response");
+    std::getline(lines, line);
+    check(mcp::Json::parse(line)["id"] == 7, "stdio recovery");
+}
+
+struct ProtocolCase {
+    std::string_view name;
+    void (*run)();
+};
+
+constexpr ProtocolCase protocol_cases[] = {
+#define MCP_PROTOCOL_CASE(name, callable) {#name, callable},
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+#define MCP_PROTOCOL_EXPECTED_CASE(name, callable) MCP_PROTOCOL_CASE(name, callable)
+#else
+#define MCP_PROTOCOL_EXPECTED_CASE(name, callable) {#name, nullptr},
+#endif
+#include "protocol_cases.inc"
+#undef MCP_PROTOCOL_EXPECTED_CASE
+#undef MCP_PROTOCOL_CASE
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
     using namespace mcp_test;
 
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--case") {
+            const std::string_view name = argv[2];
+            const auto test = std::ranges::find(protocol_cases, name, &ProtocolCase::name);
+            if (test == std::end(protocol_cases)) {
+                throw std::invalid_argument("Unknown protocol test case");
+            }
+            if (!test->run) {
+                std::cout << name << " requires std::expected\n";
+                return 77;
+            }
+            test->run();
+            std::cout << name << ": " << checks.load() << " checks passed\n";
+            return 0;
+        }
         if (argc > 1) {
             const std::string_view group = argv[1];
             if (argc == 2 && group == "client_deadlines") {
@@ -5182,253 +5391,11 @@ int main(int argc, char **argv) {
             std::cout << group << ": " << checks.load() << " checks passed\n";
             return 0;
         }
-        test_typed_task_input_stage();
-        test_tasks();
-        test_task_store_budget();
-        test_custom_task_storage();
-        test_stdio_host_identity();
-        test_stdio_cancel();
-        test_stdio_legacy_server_input();
-        test_stdio_cancel(true);
-        test_stdio_executor_admission();
-        test_stdio_write_failure();
-        test_stdio_write_failure_stops_workers();
-        test_stdio_server_response_budget();
-        test_stdio_worker_reuse();
-        test_client_executor();
-        test_shared_client_deadlines();
-        test_client_close_deadline();
-        test_controlled_stdio_pipe();
-        test_probe_fallback();
-        test_modern_discovery_retry();
-        test_protocol_revisions();
-        test_request_context();
-        test_dynamic_parameters();
-        test_client_errors();
-        test_client_response_ids();
-        test_remote_rpc_error();
-        test_initialize_result();
-        test_catalog_pagination();
-        test_legacy_logging();
-        test_legacy_input_callbacks();
-        test_client_extension_advertisement();
-        test_required_client_capability();
-        test_implicit_catalog_options();
-        test_catalog_byte_budget();
-        test_resource_templates();
-        test_resource_template_operators();
-        test_completion();
-        test_prompt_registration();
-        test_prompt_dispatch();
-        test_tool_discovery_pagination();
-        test_binding();
-        test_registry_publication();
-        test_tool_execution_policy();
-        test_typed_result_content();
-        test_app_resource();
-        test_binary_multimodal_result();
-        test_shared_structured_result();
-        test_stdio_invalid_response();
-        test_stdio_progress();
-        test_client_progress_filter();
-        test_call_metadata_and_notifications();
-        test_trace_context();
-        test_request_observer();
-        test_legacy_session_identity();
-        test_expired_dispatch_identity();
-        test_cache_hints();
-        test_stdio_client_send_budget();
-        test_stdio_response_budget();
-        test_subscription_backpressure();
-        test_subscription_shared_capacity();
-        test_subscription_peer_validation();
-        test_input_continuation_limits();
-        test_tool_elicitation();
-        test_modern_roots();
-        test_modern_sampling();
-        test_prompt_and_resource_elicitation();
-        test_url_elicitation();
-        test_inferred_tools();
-        test_tool_groups();
-        test_standalone_tool();
-#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
-        test_expected_tools();
-#endif
-        mcp::Server server{"test", "1"};
-        int called = 0;
-        server.add_tool(
-            "small", "bounded integer",
-            mcp::arguments(mcp::arg<std::uint8_t>("n").maximum(240)),
-            [&](std::uint8_t value) {
-                ++called;
-                return value;
-            });
-        server.add_tool("fail", "sanitized unexpected exception",
-                        mcp::arguments(), []() -> int {
-                            throw std::runtime_error(
-                                "private secret must not leak");
-                        });
-        server.add_tool("void", "void result", mcp::arguments(), [] {});
-        server.add_tool(
-            "business", "intentional useful failure", mcp::arguments(),
-            []() -> int { throw mcp::ToolError("Choose a smaller value"); });
-        bool duplicate = false;
-        try {
-            server.add_tool("small", "", mcp::arguments(), [] { return 1; });
-        } catch (const std::invalid_argument &) {
-            duplicate = true;
-        }
-        check(duplicate, "duplicate registration");
-        mcp::Session session;
-        check((*server.dispatch(
-                  session, request("tools/list")))["error"]["code"] == -32002,
-              "before init");
-        check((*server.dispatch(session, request("ping")))["result"].empty(),
-              "ping");
-        ready(server, session);
-        check((*server.dispatch(session,
-                                request("tools/list")))["result"]["tools"]
-                      .size() == 4,
-              "list size");
-        for (const auto &cursor :
-             {mcp::Json("unknown"), mcp::Json(42), mcp::Json(nullptr)}) {
-            const auto listing = server.dispatch(
-                session, request("tools/list", {{"cursor", cursor}}));
-            check((*listing)["error"]["code"] == -32602,
-                  "unsupported tool list cursor");
-        }
-        auto call = [&](const mcp::Json &args) {
-            return *server.dispatch(
-                session, request("tools/call",
-                                 {{"name", "small"}, {"arguments", args}}));
-        };
-        auto result = call({{"n", 240}});
-        check(result["result"]["structuredContent"]["value"] == 240,
-              "typed call");
-        check(mcp::Json::parse(
-                  result["result"]["content"][0]["text"].get<std::string>()) ==
-                  result["result"]["structuredContent"],
-              "text mirrors structured output");
-        for (const mcp::Json bad :
-             {mcp::Json(-1), mcp::Json(241), mcp::Json(256), mcp::Json(1.1),
-              mcp::Json(true), mcp::Json("7")}) {
-            check(call({{"n", bad}})["result"]["isError"] == true,
-                  "bad numeric value accepted");
-        }
-        check(call({{"n", 1}, {"extra", false}})["result"]["isError"] == true,
-              "unknown field");
-        check(called == 1, "callback executed for invalid input");
-        auto notification = request(
-            "tools/call", {{"name", "small"}, {"arguments", {{"n", 1}}}});
-        notification.erase("id");
-        check(!server.dispatch(session, notification) && called == 1,
-              "notification invoked callback");
-        check((*server.dispatch(
-                  session, request("tools/call",
-                                   {{"name", "missing"}})))["error"]["code"] ==
-                  -32602,
-              "unknown tool");
-        check((*server.dispatch(session,
-                                request("unknown")))["error"]["code"] == -32601,
-              "unknown method");
-        auto secret = *server.dispatch(
-            session, request("tools/call", {{"name", "fail"}}));
-        check(secret["result"]["isError"] == true &&
-                  secret.dump().find("private secret") == std::string::npos,
-              "exception privacy");
-        auto business = *server.dispatch(
-            session, request("tools/call", {{"name", "business"}}));
-        check(business["result"]["isError"] == true &&
-                  business.dump().find("smaller") != std::string::npos,
-              "tool error");
-        check((*server.dispatch(
-                  session,
-                  request("tools/call",
-                          {{"name", "void"}})))["result"]["structuredContent"]
-                  .is_object(),
-              "void output");
-        check((*server.dispatch(session,
-                                mcp::Json::array()))["error"]["code"] == -32600,
-              "batch accepted");
-        for (const auto &id :
-             {mcp::Json("client-1"), mcp::Json(std::int64_t{-1}),
-              mcp::Json(std::uint64_t{18446744073709551615ULL})}) {
-            auto ping = request("ping");
-            ping["id"] = id;
-            check((*server.dispatch(session, ping))["id"].dump() == id.dump(),
-                  "ping id round trip");
-            ping["params"] = mcp::Json::array();
-            const auto error = *server.dispatch(session, ping);
-            check(error["id"].dump() == id.dump() &&
-                      error["error"]["code"] == -32602,
-                  "invalid params preserve the request id");
-        }
-        auto null_id = request("ping");
-        null_id["id"] = nullptr;
-        check((*server.dispatch(session, null_id))["error"]["code"] == -32600,
-              "null id accepted");
-        check(!server.dispatch(session, {{"jsonrpc", "2.0"},
-                                         {"id", 99},
-                                         {"result", mcp::Json::object()}}),
-              "response to response");
-        bool sealed = false;
-        try {
-            server.add_tool("late", "", mcp::arguments(), [] { return 1; });
-        } catch (const std::logic_error &) {
-            sealed = true;
-        }
-        check(sealed, "registry not frozen");
-        for (const auto &malformed :
-             {std::string("{\"x\":1,\"x\":2}"),
-              std::string(80, '[') + "0" + std::string(80, ']')}) {
-            bool rejected = false;
-            try {
-                (void)mcp::parse_message(malformed);
-            } catch (const mcp::ParseError &) {
-                rejected = true;
+        for (const auto &test : protocol_cases) {
+            if (test.run) {
+                test.run();
             }
-            check(rejected, "duplicate or depth violation accepted");
         }
-        const auto nested = R"([{"key":1},{"key":[true,null]}])";
-        check(mcp::parse_message(nested, 3) == mcp::Json::parse(nested),
-              "sibling objects can reuse keys and parse at the depth boundary");
-        check(mcp::parse_message("[]", 0).is_array(),
-              "empty root array fits at depth zero");
-        for (const auto malformed :
-             {R"({"key":1,"\u006bey":2})", R"([1] [2])", "1e999", "\"\xff\""}) {
-            bool rejected = false;
-            try {
-                (void)mcp::parse_message(malformed);
-            } catch (const mcp::ParseError &) {
-                rejected = true;
-            }
-            check(rejected, "invalid escape-equivalent key, suffix, number or "
-                            "UTF-8 accepted");
-        }
-        bool depth_rejected = false;
-        try {
-            (void)mcp::parse_message(nested, 2);
-        } catch (const mcp::ParseError &) {
-            depth_rejected = true;
-        }
-        check(depth_rejected, "nested scalar exceeds the depth boundary");
-        std::istringstream input(
-            std::string(200, 'x') +
-            "\n{bad}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
-        std::ostringstream output;
-        check(mcp::run_stdio(server, input, output,
-                             {.max_message_bytes = 100, .max_response_bytes = 512}) == 0,
-              "stdio return");
-        std::istringstream lines(output.str());
-        std::string line;
-        std::getline(lines, line);
-        check(mcp::Json::parse(line)["error"]["code"] == -32600,
-              "oversize response");
-        std::getline(lines, line);
-        check(mcp::Json::parse(line)["error"]["code"] == -32700,
-              "parse response");
-        std::getline(lines, line);
-        check(mcp::Json::parse(line)["id"] == 7, "stdio recovery");
         std::cout << "protocol: " << checks.load() << " checks passed\n";
         return 0;
     } catch (const std::exception &e) {

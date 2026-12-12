@@ -100,7 +100,7 @@ leitura de resources `ui://`, associação de tools e descoberta pelo cliente
 C++. O exemplo foi exercitado no host de referência em loopback.
 A multiplexação stdio por descritores é opt-in. [Empacotamento](PACKAGING.md).
 
-Os [consumidores representativos](../examples/representative/README.md)
+Os [exemplos de consumidores sintéticos](../examples/representative/README.md)
 exercitam fluxos sintéticos de edição de montagem, consulta de registros
 com evidências, painel de cena e aquisição de sinais pelas APIs públicas.
 O painel de cena usa loopback HTTP para a subscription legacy. O consumidor

@@ -1,4 +1,4 @@
-# Representative MCP consumers
+# Synthetic MCP consumer examples
 
 These fixtures use synthetic application data and the public SDK APIs. Each
 profile runs as a self-checking executable and has a CTest entry.
