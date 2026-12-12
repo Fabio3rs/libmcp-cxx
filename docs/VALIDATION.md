@@ -156,7 +156,7 @@ C++ continua coberta pelos testes de sessão HTTP e mTLS.
 ## Consumidores representativos
 
 Os quatro perfis passaram na configuração HTTP com GCC 14 no Native Lab
-e com WinLibs GCC 16.2.0 na VM Windows. O perfil Terra abriu um listener
+e com WinLibs GCC 16.2.0 na VM Windows. O perfil de painel de cena abriu um listener
 em loopback e exercitou associação MCP Apps, resource HTML, captura de
 imagem e notificação pela subscription legacy. Os outros três perfis
 também passaram com Clang 18 e HTTP desabilitado. A suíte Linux HTTP

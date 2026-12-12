@@ -187,7 +187,7 @@ struct ReadRecord {
     static constexpr auto description = "Read one indexed evidence record";
 };
 
-void leitor_dmp() {
+void record_evidence() {
     mcp::Server server("record-fixture", "1");
     const auto record = [](int id) {
         return mcp::multimodal_result(Record{id, "inspection-007"})
@@ -236,7 +236,7 @@ void leitor_dmp() {
 }
 
 #ifdef MCP_REPRESENTATIVE_HTTP
-void terra() {
+void scene_panel() {
     using namespace std::chrono_literals;
     constexpr auto scene_uri = "scene://current";
     constexpr auto panel_uri = "ui://scene/panel";
@@ -302,7 +302,7 @@ void terra() {
 
 #endif
 
-void librescope() {
+void signal_acquisition() {
     constexpr auto waveform = "scope://acquisition/channel/1";
     // Four synthetic signed samples as little-endian 16-bit values.
     const std::array data{std::byte{0}, std::byte{0}, std::byte{0x80}, std::byte{0},
@@ -346,17 +346,17 @@ int main(int argc, char **argv) {
         const std::string_view profile = argc > 1 ? argv[1] : "";
         if (profile == "assembly" && argc == 3) {
             assembly(argv[2]);
-        } else if (profile == "leitor_dmp" && argc == 2) {
-            leitor_dmp();
+        } else if (profile == "record_evidence" && argc == 2) {
+            record_evidence();
 #ifdef MCP_REPRESENTATIVE_HTTP
-        } else if (profile == "terra" && argc == 2) {
-            terra();
+        } else if (profile == "scene_panel" && argc == 2) {
+            scene_panel();
 #endif
-        } else if (profile == "librescope" && argc == 2) {
-            librescope();
+        } else if (profile == "signal_acquisition" && argc == 2) {
+            signal_acquisition();
         } else {
             throw std::invalid_argument(
-                "Use assembly <catalog.json>, leitor_dmp, terra, or librescope");
+                "Use assembly <catalog.json>, record_evidence, scene_panel, or signal_acquisition");
         }
         std::cout << profile << " passed\n";
     } catch (const std::exception &error) {

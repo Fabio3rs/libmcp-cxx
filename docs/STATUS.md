@@ -101,10 +101,11 @@ C++. O exemplo foi exercitado no host de referência em loopback.
 A multiplexação stdio por descritores é opt-in. [Empacotamento](PACKAGING.md).
 
 Os [consumidores representativos](../examples/representative/README.md)
-exercitam fluxos sintéticos de edição de montagem, Leitor-DMP,
-TerraDosEncantados e LibreScope1008C pelas APIs públicas. O perfil Terra usa loopback HTTP
-para a subscription legacy. O consumidor Qt instalado cobre a entrega
-assíncrona no event loop. [Exemplo Qt](../examples/qt_consumer).
+exercitam fluxos sintéticos de edição de montagem, consulta de registros
+com evidências, painel de cena e aquisição de sinais pelas APIs públicas.
+O painel de cena usa loopback HTTP para a subscription legacy. O consumidor
+Qt instalado cobre a entrega assíncrona no event loop.
+[Exemplo Qt](../examples/qt_consumer).
 
 ## Critérios da rodada de maturidade
 

@@ -268,14 +268,14 @@ if(MCP_BUILD_TESTS)
   if(TARGET mcp_representative_consumers)
     add_test(NAME example_assembly COMMAND mcp_representative_consumers assembly
       "${CMAKE_CURRENT_SOURCE_DIR}/examples/representative/assembly_catalog.json")
-    foreach(profile IN ITEMS leitor_dmp librescope)
+    foreach(profile IN ITEMS record_evidence signal_acquisition)
       add_test(NAME example_${profile} COMMAND mcp_representative_consumers ${profile})
     endforeach()
-    set_tests_properties(example_assembly example_leitor_dmp example_librescope
+    set_tests_properties(example_assembly example_record_evidence example_signal_acquisition
       PROPERTIES TIMEOUT 15)
     if(MCP_ENABLE_HTTP)
-      add_test(NAME example_terra COMMAND mcp_representative_consumers terra)
-      set_tests_properties(example_terra PROPERTIES TIMEOUT 15)
+      add_test(NAME example_scene_panel COMMAND mcp_representative_consumers scene_panel)
+      set_tests_properties(example_scene_panel PROPERTIES TIMEOUT 15)
     endif()
   endif()
   if(MCP_ENABLE_HTTP)
