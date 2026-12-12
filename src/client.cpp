@@ -1,3 +1,4 @@
+#include "json_string.hpp"
 #include <mcp/client.hpp>
 #include <mcp/protocol.hpp>
 #include <mcp/server.hpp>
@@ -55,7 +56,7 @@ bool retry_modern_discovery(const CallError &error) {
                return item.is_string();
            }) &&
            std::ranges::any_of(*supported, [version](const Json &item) {
-               return item == version;
+               return detail::json_string_equals(item, version);
            });
 }
 
@@ -844,8 +845,8 @@ Json Client::accept_discovery(Json result) {
         !versions->is_array() ||
         std::none_of(versions->begin(), versions->end(),
                      [](const Json &item) {
-                         return item == protocol_version_name(
-                                            ProtocolVersion::v2026_07_28);
+                         return detail::json_string_equals(
+                             item, protocol_version_name(ProtocolVersion::v2026_07_28));
                      }) ||
         caps == result.end() || !caps->is_object() ||
         !protocol::optional_object_member(*caps, "tools") ||
@@ -1702,9 +1703,11 @@ std::shared_ptr<Client::AsyncExchange> Client::prepare_async_exchange() {
 }
 
 void Client::submit_async(std::function<void(std::exception_ptr)> work,
-                          std::stop_token caller_stop) {
+                          std::stop_token caller_stop,
+                          std::optional<std::chrono::steady_clock::time_point> deadline) {
     struct Scheduled {
         std::atomic_bool claimed = false;
+        std::stop_source timer_stop;
         std::function<void(std::exception_ptr)> work;
         std::optional<std::stop_callback<std::function<void()>>> caller;
         std::optional<std::stop_callback<std::function<void()>>> shutdown;
@@ -1712,8 +1715,11 @@ void Client::submit_async(std::function<void(std::exception_ptr)> work,
         explicit Scheduled(std::function<void(std::exception_ptr)> operation)
             : work(std::move(operation)) {}
 
+        ~Scheduled() { timer_stop.request_stop(); }
+
         void complete(std::exception_ptr failure) {
             if (!claimed.exchange(true)) {
+                timer_stop.request_stop();
                 auto operation = std::move(work);
                 operation(std::move(failure));
             }
@@ -1735,7 +1741,34 @@ void Client::submit_async(std::function<void(std::exception_ptr)> work,
         return;
     }
     try {
-        if (executor_([scheduled] { scheduled->complete({}); })) {
+        std::exception_ptr expired;
+        if (deadline) {
+            expired = std::make_exception_ptr(CallError(
+                CallError::Kind::timeout, "MCP call deadline expired in executor queue"));
+            if (*deadline <= std::chrono::steady_clock::now()) {
+                scheduled->complete(expired);
+                return;
+            }
+            // The timer holds no exchange or owning reference while waiting.
+            std::thread([pending = std::weak_ptr<Scheduled>(scheduled),
+                         token = scheduled->timer_stop.get_token(),
+                         when = *deadline, expired] {
+                std::mutex mutex;
+                std::unique_lock lock(mutex);
+                std::condition_variable_any timer;
+                timer.wait_until(lock, token, when, [] { return false; });
+                if (!token.stop_requested()) {
+                    if (auto operation = pending.lock()) {
+                        operation->complete(expired);
+                    }
+                }
+            }).detach();
+        }
+        if (executor_([scheduled, deadline, expired] {
+                scheduled->complete(
+                    deadline && *deadline <= std::chrono::steady_clock::now()
+                        ? expired : std::exception_ptr{});
+            })) {
             return;
         }
     } catch (...) {
@@ -1785,7 +1818,8 @@ Json Client::get_task(std::string_view id) {
 Json Client::get_task(std::string_view id, const CallOptions &options) {
     const ScopedCallControl control(*this, options);
     auto result = exchange("tasks/get", {{"taskId", id}}, true);
-    if (!protocol::valid_task(result, true) || result.at("taskId") != id) {
+    if (!protocol::valid_task(result, true) ||
+        !detail::json_string_equals(result.at("taskId"), id)) {
         throw CallError(CallError::Kind::invalid_result,
                         "Invalid tasks/get result", {}, std::move(result));
     }

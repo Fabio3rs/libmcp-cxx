@@ -137,6 +137,9 @@ struct TaskStoreOptions {
 
     std::size_t capacity = default_capacity;
     std::chrono::milliseconds ttl{default_ttl};
+    std::size_t max_result_bytes = 8 * 1024 * 1024;
+    std::size_t max_stored_bytes = 64 * 1024 * 1024;
+    std::size_t max_input_requests = 64;
 };
 
 template <class Modifier>
@@ -152,6 +155,21 @@ struct Capacity {
 struct Ttl {
     std::chrono::milliseconds value;
     void operator()(TaskStoreOptions &options) const { options.ttl = value; }
+};
+
+struct MaxResultBytes {
+    std::size_t value;
+    void operator()(TaskStoreOptions &options) const { options.max_result_bytes = value; }
+};
+
+struct MaxStoredBytes {
+    std::size_t value;
+    void operator()(TaskStoreOptions &options) const { options.max_stored_bytes = value; }
+};
+
+struct MaxInputRequests {
+    std::size_t value;
+    void operator()(TaskStoreOptions &options) const { options.max_input_requests = value; }
 };
 
 } // namespace task_store_args
@@ -171,8 +189,7 @@ class MCP_CORE_API TaskStore : public TaskStorage {
     static constexpr auto default_ttl = TaskStoreOptions::default_ttl;
     explicit TaskStore(std::size_t capacity = default_capacity,
                        std::chrono::milliseconds ttl = default_ttl);
-    explicit TaskStore(TaskStoreOptions options)
-        : TaskStore(options.capacity, options.ttl) {}
+    explicit TaskStore(TaskStoreOptions options);
 
     template <TaskStoreModifier... Modifiers>
         requires(sizeof...(Modifiers) > 0)

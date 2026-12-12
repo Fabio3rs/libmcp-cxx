@@ -1,3 +1,4 @@
+#include "json_string.hpp"
 #include <mcp/apps.hpp>
 #include <mcp/protocol.hpp>
 #include <mcp/server.hpp>
@@ -479,6 +480,7 @@ struct detail::SubscriptionStream {
     std::vector<std::string> legacy_uris;
     std::size_t filter_bytes = 0;
     bool closed = false;
+    bool overflowed = false;
 
     void close() {
         closed = true;
@@ -510,6 +512,7 @@ struct detail::SubscriptionStream {
         const auto bytes = note.dump().size();
         if (pending.size() == limits.max_pending_events ||
             bytes > limits.max_pending_bytes - pending_bytes) {
+            overflowed = true;
             close();
             return;
         }
@@ -518,16 +521,49 @@ struct detail::SubscriptionStream {
         changed.notify_one();
     }
 
-    std::optional<Json> next(std::stop_token stop) {
+    bool overflow() {
+        std::scoped_lock lock(mutex);
+        return overflowed;
+    }
+
+    std::optional<Json> next(std::stop_token stop,
+                             const std::function<bool()> &identity_active) {
         std::unique_lock lock(mutex);
         const auto ready = [&] { return closed || !pending.empty(); };
-        if (expires) {
+        const auto expired = [&] {
+            return expires && *expires <= std::chrono::system_clock::now();
+        };
+        if (identity_active) {
+            using namespace std::chrono;
+            do {
+                lock.unlock();
+                bool valid = false;
+                try {
+                    valid = identity_active();
+                } catch (...) {
+                    // Provider errors invalidate the stream.
+                }
+                lock.lock();
+                if (!valid || expired() || stop.stop_requested()) {
+                    return std::nullopt;
+                }
+                if (ready()) {
+                    break;
+                }
+                constexpr auto interval = seconds(1);
+                if (expires) {
+                    changed.wait_until(lock, stop,
+                        std::min(*expires, system_clock::now() + interval), ready);
+                } else {
+                    changed.wait_for(lock, stop, interval, ready);
+                }
+            } while (!closed);
+        } else if (expires) {
             changed.wait_until(lock, stop, *expires, ready);
         } else {
             changed.wait(lock, stop, ready);
         }
-        if (closed || stop.stop_requested() || pending.empty() ||
-            (expires && *expires <= std::chrono::system_clock::now())) {
+        if (closed || stop.stop_requested() || pending.empty() || expired()) {
             return std::nullopt;
         }
         auto frame = std::move(pending.front());
@@ -723,7 +759,7 @@ struct Server::Impl {
             if (const auto entry = stream->filter.find(flag);
                 entry != stream->filter.end() &&
                 (!uri || std::ranges::any_of(*entry, [&](const Json &value) {
-                    return value == *uri;
+                    return detail::json_string_equals(value, *uri);
                 }))) {
                 stream->push(method, uri);
             }
@@ -1224,6 +1260,13 @@ void Server::close_legacy_subscriptions(const Session &session) const {
 
 bool Server::take_legacy_notification(const Session &session, Json &notification,
                                       const AuthContext *auth) const {
+    bool overflow = false;
+    return take_legacy_notification(session, notification, auth, overflow);
+}
+
+bool Server::take_legacy_notification(const Session &session, Json &notification,
+                                      const AuthContext *auth, bool &overflow) const {
+    overflow = false;
     notification = nullptr;
     if (detail::identity_expired(auth) || !matches_legacy_identity(session, auth)) {
         return false;
@@ -1234,6 +1277,7 @@ bool Server::take_legacy_notification(const Session &session, Json &notification
     }
     std::scoped_lock lock(impl_->subscriptions_mutex, stream->mutex);
     if (impl_->subscriptions_closed || stream->closed) {
+        overflow = stream->overflowed;
         return false;
     }
     while (!stream->pending.empty()) {
@@ -1994,7 +2038,7 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
             return fail(protocol::error_code::internal_error,
                         "Could not send subscription acknowledgment");
         }
-        while (auto note = stream->next(stop_token)) {
+        while (auto note = stream->next(stop_token, session.subscription_identity_active)) {
             if (session.authorize_subscription) {
                 try {
                     if (!session.authorize_subscription()) {
@@ -2027,6 +2071,12 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
             (stream->expires &&
              *stream->expires <= std::chrono::system_clock::now())) {
             return std::nullopt;
+        }
+        if (stream->overflow()) {
+            auto error = fail(protocol::error_code::internal_error,
+                              "Subscription queue overflow; refresh state and subscribe again");
+            error.at("error")["data"] = {{"reason", "subscription_queue_overflow"}};
+            return error;
         }
         return success({{"_meta", meta}});
     }
@@ -2101,7 +2151,7 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
                 stream->filter_bytes -= uri->size();
                 uris.erase(existing);
                 std::erase_if(stream->pending, [&](const auto &frame) {
-                    if (frame.first.at("params").at("uri") != *uri) {
+                    if (!detail::json_string_equals(frame.first.at("params").at("uri"), *uri)) {
                         return false;
                     }
                     stream->pending_bytes -= frame.second;

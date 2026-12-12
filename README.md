@@ -550,7 +550,7 @@ Passe `CallOptions` ou os modificadores da chamada, como `Timeout` e
 `StopToken`, depois do callback.
 O resultado é uma variante com o valor da operação ou um `std::exception_ptr`.
 A conclusão pode ocorrer inline, na tarefa agendada ou na thread que cancela
-uma chamada em fila. Para atualizar uma interface, encaminhe o resultado ao
+ou expira uma chamada em fila. Para atualizar uma interface, encaminhe o resultado ao
 event loop da aplicação. O callback não deve reentrar no mesmo cliente.
 Falhas anteriores à submissão são lançadas ao chamador. Exceções do
 callback ficam contidas. O encerramento aguarda as conexões, e um callback
@@ -567,10 +567,9 @@ e encerra a sessão legada. Se o prazo expirar, a operação retorna `false`
 e pode ser repetida. Callbacks síncronos do host precisam devolver o
 controle antes que o SDK possa reportar a expiração. Se um deles consumir
 o prazo, o SDK adia o início do encerramento do transporte para a próxima
-tentativa. O prazo de uma chamada individual começa quando ela
-entra em execução, incluindo o tempo gasto na factory de conexão quando
-ela roda na tarefa agendada. Um `Deadline` absoluto é verificado antes de
-chamar essa factory.
+tentativa. O timeout relativo começa quando a chamada entra em execução.
+Quando a factory de conexão roda na tarefa agendada, seu tempo também
+conta. Um `Deadline` absoluto expira enquanto a chamada aguarda o executor.
 
 ### Descoberta OAuth no servidor HTTP
 
@@ -1127,14 +1126,23 @@ A aplicação publica mudanças com `notify_tools_changed()`,
 `notify_prompts_changed()`, `notify_resources_changed()` e
 `notify_resource_updated(uri)`. `SubscriptionOptions` limita streams
 ativos, URIs por filtro e eventos pendentes por quantidade e bytes.
-Uma fila saturada encerra o stream para que o cliente possa atualizar
-seu catálogo e reinscrever-se. Antes de parar o listener HTTP, chame
+Quando a fila satura, o stream moderno termina com um erro JSON-RPC cujo
+`data.reason` é `subscription_queue_overflow`. O GET legado é interrompido
+com erro de transporte. O cliente deve consultar novamente o estado e
+restabelecer a inscrição (em uma nova sessão para o GET legado). Antes de parar o listener HTTP, chame
 `close_subscriptions()` para concluir os streams e fechar a admissão.
 Antes de cada entrega, a escuta moderna consulta novamente a política
 de autorização do host. Se ela revogar a assinatura, o stream termina.
 Se ela revogar apenas a leitura de um recurso, atualizações desse recurso
 são omitidas, e as outras notificações continuam. A identidade e o prazo
 de validade usados são os que foram autenticados na abertura do stream.
+Use `http_args::SubscriptionIdentityActive` para consultar revogações ou
+invalidar essa identidade após mudanças de permissões. O callback é
+avaliado na abertura, antes da entrega de eventos e uma vez por segundo
+em streams ociosos. Uma exceção encerra a entrega. Por padrão, quando o
+limite de POST é maior que um, uma vaga fica reservada para pedidos
+comuns. Ajuste essa reserva com
+`http_args::ReservedNonSubscriptionRequests`.
 [Subscriptions no MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions).
 
 No MCP `2025-11-25`, a mesma configuração habilita
@@ -1417,6 +1425,13 @@ original POST is sent once, and the call deadline still applies.
 Configure o store em memória com `TaskStoreOptions` ou com
 `task_store_args::Capacity` e `task_store_args::Ttl`. A capacidade e o
 TTL padrão mantêm os mesmos valores do construtor posicional.
+`MaxResultBytes` limita cada resultado a 8 MiB e `MaxStoredBytes` limita
+a 64 MiB o total de payloads JSON, incluindo respostas de input e erros.
+Os limites medem o tamanho serializado, incluindo Base64. Handles retidos
+continuam contando para o orçamento enquanto mantiverem seus payloads.
+`MaxInputRequests` admite 64 identificadores distintos por Task.
+Transições que excedem um limite são rejeitadas e a Task permanece no
+estado anterior.
 
 For a synchronous MRTR phase before task creation, use
 `Server::add_interactive_task_tool` or pass an input stage as the last

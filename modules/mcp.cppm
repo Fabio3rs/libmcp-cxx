@@ -287,6 +287,9 @@ using ::mcp::subscription_args::MaxResourceUris;
 
 export namespace mcp::task_store_args {
 using ::mcp::task_store_args::Capacity;
+using ::mcp::task_store_args::MaxInputRequests;
+using ::mcp::task_store_args::MaxResultBytes;
+using ::mcp::task_store_args::MaxStoredBytes;
 using ::mcp::task_store_args::Ttl;
 } // namespace mcp::task_store_args
 

@@ -466,7 +466,8 @@ class TaskFixtures {
 int serve(bool subscriptions = false) {
     TaskFixtures task_fixtures;
     auto server = std::make_shared<mcp::Server>("libmcp-cxx-conformance", "1");
-    server->set_catalog_page_size(5);
+    // The modern header and schema probes both inspect only the first page.
+    server->set_catalog_page_size(subscriptions ? 6 : 5);
     register_fixture(*server);
     register_elicitation_fixture(*server);
     server->enable_subscriptions();
@@ -491,6 +492,11 @@ int serve(bool subscriptions = false) {
                      });
     }
     if (subscriptions) {
+        // The routing header probe invokes the first listed tool with empty
+        // arguments and no extension capabilities.
+        server->add_tool("check_connection", "Check fixture connectivity",
+                         mcp::arguments(),
+                         [] { return mcp::ToolResult::text("Ready"); });
         task_fixtures.register_tools(*server);
         server->add_tool(mcp::make_tool(
             "test_missing_capability", mcp::args(),

@@ -95,6 +95,11 @@ struct HttpOptions {
     // Concurrent POST operations per transport, including active POST SSE.
     std::size_t max_in_flight_requests = 64;
     std::size_t max_json_depth = detail::default_json_depth;
+    // Reserve this many POST slots for requests other than subscriptions.
+    std::optional<std::size_t> reserved_non_subscription_requests;
+    // Return false when the identity captured by a stream is no longer valid.
+    // Called on stream threads and may run concurrently across streams.
+    std::function<bool(const AuthContext &)> subscription_identity_active;
 };
 
 template <class Modifier>
@@ -234,6 +239,23 @@ struct MaxJsonDepth {
     std::size_t value;
     void operator()(HttpOptions &options) const {
         options.max_json_depth = value;
+    }
+};
+
+struct ReservedNonSubscriptionRequests {
+    std::size_t value;
+    void operator()(HttpOptions &options) const {
+        options.reserved_non_subscription_requests = value;
+    }
+};
+
+struct SubscriptionIdentityActive {
+    std::function<bool(const AuthContext &)> value;
+    void operator()(HttpOptions &options) && {
+        options.subscription_identity_active = std::move(value);
+    }
+    void operator()(HttpOptions &options) const & {
+        options.subscription_identity_active = value;
     }
 };
 

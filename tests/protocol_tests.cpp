@@ -86,7 +86,7 @@ void ready(mcp::Server &server, mcp::Session &session) {
                 {{"protocolVersion", "future-version"},
                  {"capabilities", mcp::Json::object()},
                  {"clientInfo", {{"name", "test"}, {"version", "1"}}}}));
-    check((*init)["result"]["protocolVersion"] == mcp::protocol_version,
+    check((*init)["result"]["protocolVersion"].get<std::string>() == mcp::protocol_version,
           "version negotiation");
     check(!server.dispatch(session, {{"jsonrpc", "2.0"},
                                      {"method", "notifications/initialized"}}),
@@ -2907,9 +2907,9 @@ void test_subscription_backpressure() {
     }
     const auto reply = subscription.get();
     check(ready && completed && reply &&
-              reply->at("result").at("resultType") == "complete",
-          "a saturated subscription closes gracefully instead of buffering "
-          "indefinitely");
+              reply->at("error").at("data").at("reason") ==
+                  "subscription_queue_overflow",
+          "a saturated subscription reports loss to the client");
 }
 
 void test_subscription_shared_capacity() {
@@ -3169,7 +3169,7 @@ void test_legacy_session_identity() {
     check(!server.take_legacy_notification(session, notification, &other) &&
               notification.is_null() &&
               server.take_legacy_notification(session, notification, &owner) &&
-              notification.at("params").at("uri") == uri,
+              notification.at("params").at("uri").get<std::string>() == uri,
           "A different identity cannot consume the owner's legacy events");
     owner.scopes.clear();
     check(server.dispatch(session, invoke, {}, &owner)->contains("error") &&
@@ -4278,6 +4278,25 @@ void test_typed_task_input_stage() {
 
 void test_tasks() {
     {
+        using namespace mcp::task_store_args;
+        mcp::TaskStore store(MaxResultBytes{512}, MaxStoredBytes{650},
+                             MaxInputRequests{1});
+        const auto first = store.create();
+        const auto second = store.create();
+        const auto text = mcp::ToolResult::text(std::string(350, 'x'));
+        check(!first.complete(mcp::ToolResult::text(std::string(512, 'x'))) &&
+                  first.snapshot().at("status") == "working" &&
+                  first.complete(text) &&
+                  !second.complete(text) &&
+                  second.snapshot().at("status") == "working",
+              "Task completion respects per-result and aggregate JSON limits");
+        check(second.request_input(mcp::RootsRequest{"root"}) &&
+                  !second.request_input(mcp::RootsRequest{"extra"}) &&
+                  second.snapshot().at("inputRequests").size() == 1,
+              "Task input limits preserve the outstanding requests");
+    }
+
+    {
         auto store = std::make_unique<mcp::TaskStore>();
         const auto task = store->create();
         bool rejected_during_stop = false;
@@ -5049,10 +5068,13 @@ void test_client_executor() {
 
     auto timed_out = client.call_async(
         "separate", {{"value", 41}},
-        mcp::call_args::Deadline{std::chrono::steady_clock::now() - 1s});
+        mcp::call_args::Deadline{std::chrono::steady_clock::now() + 200ms});
+    const bool settled_in_queue =
+        timed_out.wait_for(3s) == std::future_status::ready;
     std::exchange(queued, {})();
-    check(expect_error(timed_out, mcp::CallError::Kind::timeout) && forks == 0,
-          "an expired queued call does not open a client exchange");
+    check(settled_in_queue &&
+              expect_error(timed_out, mcp::CallError::Kind::timeout) && forks == 0,
+          "an expired queued call settles without running the executor");
 
     accept = false;
     auto rejected = client.call_async("separate", {{"value", 41}});
@@ -5114,8 +5136,8 @@ void test_client_executor() {
             }
         },
         mcp::call_args::Deadline{std::chrono::steady_clock::now() - 1s});
-    std::exchange(queued, {})();
-    check(void_callback_error == mcp::CallError::Kind::timeout && forks == 2,
+    check(!queued && void_callback_error == mcp::CallError::Kind::timeout &&
+              forks == 2,
           "a no-argument typed callback respects its deadline modifier");
 
     slow_factory = true;

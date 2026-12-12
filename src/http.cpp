@@ -487,21 +487,55 @@ struct HttpTransport::State : std::enable_shared_from_this<State> {
     std::unordered_map<std::string, std::shared_ptr<Connection>> sessions;
 
     std::atomic_size_t in_flight{0};
+    std::atomic_size_t subscription_requests{0};
 
-    std::shared_ptr<State> admit(httplib::Response &response) {
-        auto active = in_flight.load(std::memory_order_relaxed);
-        while (active < options.max_in_flight_requests) {
-            if (in_flight.compare_exchange_weak(active, active + 1,
-                                                std::memory_order_relaxed)) {
-                return std::shared_ptr<State>(
-                    this, [owner = shared_from_this()](State *) {
-                        owner->in_flight.fetch_sub(1, std::memory_order_relaxed);
-                    });
+    static bool acquire(std::atomic_size_t &counter, std::size_t limit) {
+        auto active = counter.load(std::memory_order_relaxed);
+        while (active < limit) {
+            if (counter.compare_exchange_weak(active, active + 1,
+                                              std::memory_order_relaxed)) {
+                return true;
             }
         }
-        fail(response, httplib::StatusCode::ServiceUnavailable_503,
-             "MCP concurrent request limit reached");
-        return {};
+        return false;
+    }
+
+    std::shared_ptr<State> admit(httplib::Response &response,
+                                 bool subscription = false) {
+        const auto reserved = std::min(
+            options.max_in_flight_requests,
+            options.reserved_non_subscription_requests.value_or(
+                options.max_in_flight_requests > 1 ? 1 : 0));
+        if (subscription &&
+            !acquire(subscription_requests, options.max_in_flight_requests - reserved)) {
+            fail(response, httplib::StatusCode::ServiceUnavailable_503,
+                 "MCP concurrent subscription request limit reached");
+            return {};
+        }
+        if (!acquire(in_flight, options.max_in_flight_requests)) {
+            if (subscription) {
+                subscription_requests.fetch_sub(1, std::memory_order_relaxed);
+            }
+            fail(response, httplib::StatusCode::ServiceUnavailable_503,
+                 "MCP concurrent request limit reached");
+            return {};
+        }
+        return std::shared_ptr<State>(
+            this, [owner = shared_from_this(), subscription](State *) {
+                owner->in_flight.fetch_sub(1, std::memory_order_relaxed);
+                if (subscription) {
+                    owner->subscription_requests.fetch_sub(1, std::memory_order_relaxed);
+                }
+            });
+    }
+
+    bool subscription_identity_active(const AuthContext &identity) const {
+        try {
+            return !options.subscription_identity_active ||
+                   options.subscription_identity_active(identity);
+        } catch (...) {
+            return false;
+        }
     }
 
     std::size_t response_limit() const {
@@ -953,11 +987,17 @@ struct HttpTransport::State : std::enable_shared_from_this<State> {
             version == protocol_version_name(ProtocolVersion::v2026_07_28)) {
             return reject(protocol::error_code::invalid_params, "Unknown tool");
         }
-        auto admission = admit(response);
+        const bool subscription = *method == "subscriptions/listen";
+        if (subscription && !subscription_identity_active(identity)) {
+            fail(response, httplib::StatusCode::Forbidden_403,
+                 "Subscription identity is no longer active");
+            return true;
+        }
+        auto admission = admit(response, subscription);
         if (!admission) {
             return true;
         }
-        if (*method == "subscriptions/listen" || requests_notifications(input, true)) {
+        if (subscription || requests_notifications(input, true)) {
             serve_stream(
                 request, response, input, response_limit(), true,
                 [admission = std::move(admission), server = server, input, identity,
@@ -971,6 +1011,11 @@ struct HttpTransport::State : std::enable_shared_from_this<State> {
                                 detail::permits_scopes(
                                     &identity, required_scopes(identity, message)));
                     };
+                    if (admission->options.subscription_identity_active) {
+                        stateless.subscription_identity_active = [&] {
+                            return admission->subscription_identity_active(identity);
+                        };
+                    }
                     if (authorize || required_scopes) {
                         stateless.authorize_subscription = [&] {
                             return permits(input);
@@ -1221,6 +1266,11 @@ struct HttpTransport::State : std::enable_shared_from_this<State> {
     void listen(const httplib::Request &request, httplib::Response &response,
                 const std::shared_ptr<Connection> &connection,
                 const AuthContext &identity) const {
+        if (!subscription_identity_active(identity)) {
+            fail(response, httplib::StatusCode::Forbidden_403,
+                 "Subscription identity is no longer active");
+            return;
+        }
         std::unique_lock lock(connection->mutex);
         if (connection->closed) {
             fail(response, httplib::StatusCode::NotFound_404, "MCP session has ended");
@@ -1261,6 +1311,7 @@ struct HttpTransport::State : std::enable_shared_from_this<State> {
                 const auto heartbeat = Clock::now() + std::chrono::seconds(1);
                 while (!disconnected()) {
                     Json note;
+                    bool overflow = false;
                     {
                         std::scoped_lock guard(connection->mutex);
                         if (connection->closed ||
@@ -1269,9 +1320,17 @@ struct HttpTransport::State : std::enable_shared_from_this<State> {
                             (identity.expires_at && *identity.expires_at <=
                                 std::chrono::system_clock::now()) ||
                             !server->take_legacy_notification(connection->rpc,
-                                                              note, &identity)) {
+                                                              note, &identity,
+                                                              overflow)) {
+                            if (overflow) {
+                                return false;
+                            }
                             break;
                         }
+                    }
+                    if ((!note.is_null() || Clock::now() >= heartbeat) &&
+                        !state->subscription_identity_active(identity)) {
+                        return false;
                     }
                     if (!note.is_null()) {
                         try {

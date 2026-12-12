@@ -495,7 +495,9 @@ static_assert(
     std::same_as<decltype(mcp::get_field<0>(std::declval<IndexedRecord &&>())),
                  std::string &&>);
 static_assert(noexcept(mcp::get_field<0>(std::declval<IndexedRecord &>())));
-static_assert(!mcp::find_field_index<IndexedRecord, &IndexedRecord::data>());
+constexpr auto missing_indexed_member =
+    mcp::find_field_index<IndexedRecord, &IndexedRecord::data>();
+static_assert(!missing_indexed_member.has_value());
 
 template <> struct mcp::reflect<ImmutableRange> {
     inline static const auto fields = std::tuple{
@@ -672,9 +674,15 @@ static_assert(std::same_as<mcp::field_value_t<const Search &, 0>, std::string>);
 static_assert(mcp::type_list_contains_v<mcp::field_list_t<Search>,
                                         mcp::field_t<Search, 4>>);
 static_assert(!mcp::type_list_contains_v<mcp::field_list_t<Search>, int>);
-static_assert(mcp::find_field_index<Search, &Search::address>() == 4);
-static_assert(!mcp::find_field_index<Search, &Search::internal>().has_value());
-static_assert(!mcp::find_field_index<Search, &Address::city>().has_value());
+constexpr auto address_field_index =
+    mcp::find_field_index<Search, &Search::address>();
+constexpr auto internal_field_index =
+    mcp::find_field_index<Search, &Search::internal>();
+constexpr auto foreign_field_index =
+    mcp::find_field_index<Search, &Address::city>();
+static_assert(address_field_index == 4);
+static_assert(!internal_field_index.has_value());
+static_assert(!foreign_field_index.has_value());
 static_assert(
     std::same_as<decltype(mcp::get_field<0>(std::declval<Search &>())),
                  std::string &>);

@@ -1180,6 +1180,7 @@ class MCP_CORE_API Client {
     auto launch_call(std::string name, Json arguments, CallOptions options,
                      Decode decode) {
         const auto stop_token = options.stop_token;
+        const auto deadline = options.deadline;
         auto run = prepare_async_call(std::move(name), std::move(arguments),
                                       std::move(options), decode);
         if (!executor_) {
@@ -1195,7 +1196,7 @@ class MCP_CORE_API Client {
             [task = std::move(task)](std::exception_ptr failure) {
                 (*task)(std::move(failure));
             },
-            stop_token);
+            stop_token, deadline);
         return future;
     }
 
@@ -1206,6 +1207,7 @@ class MCP_CORE_API Client {
             throw std::logic_error("MCP completion requires a client executor");
         }
         const auto stop_token = options.stop_token;
+        const auto deadline = options.deadline;
         auto run = prepare_async_call(std::move(name), std::move(arguments),
                                       std::move(options), decode);
         using Result = std::invoke_result_t<decltype(run), std::exception_ptr>;
@@ -1229,11 +1231,12 @@ class MCP_CORE_API Client {
                     // Completion belongs to the host, not the executor.
                 }
             },
-            stop_token);
+            stop_token, deadline);
     }
 
     void submit_async(std::function<void(std::exception_ptr)> work,
-                      std::stop_token caller_stop);
+                      std::stop_token caller_stop,
+                      std::optional<std::chrono::steady_clock::time_point> deadline);
 
     using NotificationObserver =
         std::function<void(std::uint64_t, const Json &)>;

@@ -1,3 +1,4 @@
+#include "json_string.hpp"
 #include "schema_compatibility.hpp"
 #include <mcp/client.hpp>
 #include <mcp/types.hpp>
@@ -49,7 +50,7 @@ const Json *additional_schema(const Json &schema) {
 bool required(const Json &schema, std::string_view name) {
     const auto it = schema.find("required");
     return it != schema.end() && std::ranges::any_of(*it, [&](const Json &key) {
-               return key == name;
+               return json_string_equals(key, name);
            });
 }
 

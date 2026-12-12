@@ -1,3 +1,4 @@
+#include "json_string.hpp"
 #include <mcp/apps.hpp>
 
 #include <algorithm>
@@ -63,7 +64,9 @@ bool supports(const Json &capabilities) {
     }
     const auto types = extension->find("mimeTypes");
     return types != extension->end() && types->is_array() &&
-           std::ranges::any_of(*types, [](const Json &type) { return type == mime_type; });
+           std::ranges::any_of(*types, [](const Json &type) {
+               return detail::json_string_equals(type, mime_type);
+           });
 }
 
 void ToolUi::operator()(ToolDefinition &tool) const {

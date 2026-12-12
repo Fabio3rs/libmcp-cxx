@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 struct AsyncInput {
     int value;
@@ -1519,10 +1520,11 @@ void test_http_subscriptions() {
     };
     std::atomic_bool allow_resource = true;
     std::atomic_bool allow_alice_stream = true;
-    options.authorize = [&](const mcp::AuthContext &auth, const mcp::Json &message) {
-        if (message.at("method") == "subscriptions/listen" && auth.subject == "alice") {
-            return allow_alice_stream.load();
-        }
+    options.max_in_flight_requests = 3;
+    options.subscription_identity_active = [&](const mcp::AuthContext &auth) {
+        return auth.subject != "alice" || allow_alice_stream.load();
+    };
+    options.authorize = [&](const mcp::AuthContext &, const mcp::Json &message) {
         if (message.at("method") == "resources/read") {
             return allow_resource.load() &&
                    message.at("params").at("uri") != "test://host-only";
@@ -1628,11 +1630,15 @@ void test_http_subscriptions() {
     httplib::Client third("127.0.0.1", port);
     third.set_read_timeout(3s);
     const auto over_capacity = third.send(make_request("alice", 23));
-    if (!over_capacity ||
-        mcp::parse_message(over_capacity->body).at("error").at("code") !=
-            -32603) {
+    if (!over_capacity || over_capacity->status != 503) {
         throw std::runtime_error("Subscription capacity was not enforced");
     }
+    third.set_default_headers({{"Authorization", "Bearer bob"}});
+    mcp::HttpClientTransport control(third);
+    mcp::Client caller(control.transport());
+    (void)caller.connect_auto("subscription-admission", "1");
+    (void)caller.list_tools();
+
     server->notify_prompts_changed();
     server->notify_resources_changed();
     server->notify_resource_updated("test://host-only");
@@ -1652,9 +1658,11 @@ void test_http_subscriptions() {
     }
 
     allow_alice_stream.store(false);
+    if (alice.wait_for(3s) != std::future_status::ready) {
+        throw std::runtime_error("Idle subscription ignored identity revocation");
+    }
     server->notify_tools_changed();
-    if (alice.wait_for(3s) != std::future_status::ready ||
-        !bob_ready.after_revocation.try_acquire_for(3s)) {
+    if (!bob_ready.after_revocation.try_acquire_for(3s)) {
         throw std::runtime_error("Stream revocation did not isolate the affected identity");
     }
     server->close_subscriptions();
@@ -2149,20 +2157,36 @@ void test_cpp_subscription_client() {
 int main(int argc, char **argv) {
     using namespace std::chrono_literals;
     try {
-        if (argc == 2 && std::string_view(argv[1]) == "sse") {
-            test_finite_event_stream();
-            test_incremental_progress();
-            test_server_response_budget();
-            test_http_post_admission();
-            test_http_subscriptions();
-            test_http_legacy_resource_subscriptions();
-            test_cpp_subscription_client();
-            test_http_catalog_routing_cache();
-            test_http_catalog_request_context();
-            test_http_legacy_reverse_input(false);
-            test_http_legacy_reverse_input(true);
-            test_http_legacy_reconnect_limit();
-            return 0;
+        if (argc == 2) {
+            constexpr std::pair<std::string_view, void (*)()> scenarios[] = {
+                {"finite_event_stream", test_finite_event_stream},
+                {"incremental_progress", test_incremental_progress},
+                {"server_response_budget", test_server_response_budget},
+                {"post_admission", test_http_post_admission},
+                {"subscriptions", test_http_subscriptions},
+                {"legacy_resource_subscriptions", test_http_legacy_resource_subscriptions},
+                {"cpp_subscription_client", test_cpp_subscription_client},
+                {"catalog_routing_cache", test_http_catalog_routing_cache},
+                {"catalog_request_context", test_http_catalog_request_context},
+                {"legacy_reverse_input", [] { test_http_legacy_reverse_input(false); }},
+                {"legacy_reverse_input_stream", [] { test_http_legacy_reverse_input(true); }},
+                {"legacy_reconnect_limit", test_http_legacy_reconnect_limit},
+            };
+            const std::string_view requested = argv[1];
+            if (requested == "sse") {
+                for (const auto &scenario : scenarios) {
+                    std::cerr << scenario.first << '\n';
+                    scenario.second();
+                }
+                return 0;
+            }
+            for (const auto &[name, run] : scenarios) {
+                if (name == requested) {
+                    run();
+                    return 0;
+                }
+            }
+            throw std::invalid_argument("Unknown HTTP test scenario");
         }
         test_oauth_metadata_discovery();
         test_oauth_code_flow();

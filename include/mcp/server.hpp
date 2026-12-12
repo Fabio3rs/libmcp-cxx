@@ -43,6 +43,8 @@ struct Session {
         std::string subject;
     };
     std::optional<LegacyIdentity> legacy_identity{};
+    // Optional identity revalidation, including while a modern stream is idle.
+    std::function<bool()> subscription_identity_active{};
 };
 
 class MCP_CORE_API ParseError : public std::runtime_error {
@@ -255,6 +257,8 @@ class MCP_CORE_API Server {
     void close_legacy_subscriptions(const Session &session) const;
     bool take_legacy_notification(const Session &session, Json &notification,
                                   const AuthContext *auth) const;
+    bool take_legacy_notification(const Session &session, Json &notification,
+                                  const AuthContext *auth, bool &overflow) const;
     // These methods may be called by application workers while serving.
     void notify_tools_changed() const;
     void notify_prompts_changed() const;

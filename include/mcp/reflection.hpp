@@ -217,14 +217,17 @@ get_field(T &&object MCP_LIFETIME_BOUND) noexcept(
 
 template <Reflected T, auto Member>
 [[nodiscard]] consteval std::optional<std::size_t> find_field_index() {
-    std::optional<std::size_t> found;
+    auto found = field_count_v<T>;
     std::size_t index = 0;
     for_each_type<field_list_t<T>>([&]<class Descriptor> {
-        if (!found && detail::same_member<Member, Descriptor>()) {
+        if (found == field_count_v<T> && detail::same_member<Member, Descriptor>()) {
             found = index;
         }
         ++index;
     });
+    if (found == field_count_v<T>) {
+        return std::nullopt;
+    }
     return found;
 }
 

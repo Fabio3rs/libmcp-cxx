@@ -1,5 +1,6 @@
 #include <mcp/tasks.hpp>
 
+#include "bounded_json.hpp"
 #include "random_id.hpp"
 #include "protocol_messages.hpp"
 
@@ -78,6 +79,24 @@ bool valid_task_input_request(std::string_view key, const Json &request) {
     return true;
 }
 
+struct TaskBudget {
+    explicit TaskBudget(TaskStoreOptions config) : options(config) {}
+
+    bool replace(std::size_t previous, std::size_t next) {
+        std::scoped_lock lock(mutex);
+        const auto retained = used - previous;
+        if (next > options.max_stored_bytes - retained) {
+            return false;
+        }
+        used = retained + next;
+        return true;
+    }
+
+    const TaskStoreOptions options;
+    std::mutex mutex;
+    std::size_t used = 0;
+};
+
 } // namespace
 
 std::string detail::random_id() {
@@ -119,14 +138,48 @@ std::string detail::random_id() {
 }
 
 struct TaskHandle::State final : TaskExecution {
-    State(std::string id, std::chrono::milliseconds ttl)
-        : expires(Clock::now() + ttl) {
+    State(std::string id, std::chrono::milliseconds ttl,
+          std::shared_ptr<TaskBudget> storage_budget)
+        : expires(Clock::now() + ttl), budget(std::move(storage_budget)) {
         const auto created = timestamp();
         wire = {
             {"taskId", std::move(id)},  {"status", "working"},
             {"ttlMs", ttl.count()},     {"createdAt", created},
             {"lastUpdatedAt", created},
         };
+    }
+
+    ~State() override { budget->replace(stored_bytes, 0); }
+
+    // Measure each JSON value without materializing a serialized copy.
+    bool reserve(const Json &snapshot, const Json &answers,
+                 std::size_t key_bytes) {
+        using detail::protocol::bounded_json_size;
+        const auto limit = budget->options.max_stored_bytes;
+        if (key_bytes > limit) {
+            return false;
+        }
+        auto remaining = limit - key_bytes;
+        try {
+            for (const auto *field : {"result", "error", "inputRequests"}) {
+                if (const auto item = snapshot.find(field); item != snapshot.end()) {
+                    remaining -= bounded_json_size(*item, remaining);
+                }
+            }
+            if (!answers.empty()) {
+                remaining -= bounded_json_size(answers, remaining);
+            }
+        } catch (const detail::protocol::ResponseSizeLimit &) {
+            return false;
+        } catch (const Json::type_error &) {
+            return false;
+        }
+        const auto bytes = limit - remaining;
+        if (!budget->replace(stored_bytes, bytes)) {
+            return false;
+        }
+        stored_bytes = bytes;
+        return true;
     }
 
     std::stop_token stop_token() const override { return stop.get_token(); }
@@ -147,7 +200,7 @@ struct TaskHandle::State final : TaskExecution {
                 wire.at("status") == "input_required");
     }
 
-    void transition(std::string_view status) {
+    static void transition(Json &wire, std::string_view status) {
         wire.at("lastUpdatedAt") = timestamp();
         wire.at("status") = status;
         if (status != "input_required") {
@@ -166,6 +219,9 @@ struct TaskHandle::State final : TaskExecution {
     Json wire;
     Json responses = Json::object();
     std::set<std::string, std::less<>> issued_keys;
+    std::shared_ptr<TaskBudget> budget;
+    std::size_t stored_bytes = 0;
+    std::size_t issued_key_bytes = 0;
 };
 
 TaskHandle::TaskHandle(std::shared_ptr<TaskExecution> execution)
@@ -237,8 +293,21 @@ bool TaskHandle::State::complete(Json result) {
     if (!active()) {
         return false;
     }
-    wire.emplace("result", std::move(result));
-    transition("completed");
+    try {
+        (void)detail::protocol::bounded_json_size(
+            result, budget->options.max_result_bytes);
+    } catch (const detail::protocol::ResponseSizeLimit &) {
+        return false;
+    } catch (const Json::type_error &) {
+        return false;
+    }
+    auto next = wire;
+    next.emplace("result", std::move(result));
+    transition(next, "completed");
+    if (!reserve(next, responses, issued_key_bytes)) {
+        return false;
+    }
+    wire.swap(next);
     return true;
 }
 
@@ -247,19 +316,43 @@ bool TaskHandle::State::fail(int code, std::string message) {
     if (!active()) {
         return false;
     }
-    wire.emplace("error", Json{{"code", code}, {"message", std::move(message)}});
-    transition("failed");
+    auto next = wire;
+    next.emplace("error", Json{{"code", code}, {"message", std::move(message)}});
+    transition(next, "failed");
+    if (!reserve(next, responses, issued_key_bytes)) {
+        return false;
+    }
+    wire.swap(next);
     return true;
 }
 
 bool TaskHandle::State::request_input(std::string key, Json request) {
     std::scoped_lock lock(mutex);
-    if (!active() || !issued_keys.insert(key).second) {
+    if (!active() || issued_keys.size() >= budget->options.max_input_requests ||
+        key.size() > budget->options.max_stored_bytes - issued_key_bytes) {
         return false;
     }
-    auto &pending = *wire.emplace("inputRequests", Json::object()).first;
+    if (issued_keys.contains(key)) {
+        return false;
+    }
+    auto next = wire;
+    auto &pending = *next.emplace("inputRequests", Json::object()).first;
     pending.emplace(key, std::move(request));
-    transition("input_required");
+    transition(next, "input_required");
+    const auto bytes = issued_key_bytes + key.size();
+    // Allocate the key before charging the budget.
+    const auto entry = issued_keys.insert(std::move(key)).first;
+    try {
+        if (!reserve(next, responses, bytes)) {
+            issued_keys.erase(entry);
+            return false;
+        }
+    } catch (...) {
+        issued_keys.erase(entry);
+        throw;
+    }
+    issued_key_bytes = bytes;
+    wire.swap(next);
     return true;
 }
 
@@ -271,17 +364,17 @@ std::optional<Json> TaskHandle::State::take_response(std::string_view key) {
     }
     auto response = std::move(*it);
     responses.erase(it);
+    (void)reserve(wire, responses, issued_key_bytes);
     return response;
 }
 
 struct TaskStore::Impl {
     std::mutex mutex;
     std::map<std::string, std::shared_ptr<TaskHandle::State>> entries;
-    const std::size_t capacity;
-    const std::chrono::milliseconds ttl;
+    const std::shared_ptr<TaskBudget> budget;
 
-    Impl(std::size_t capacity, std::chrono::milliseconds ttl)
-        : capacity(capacity), ttl(ttl) {}
+    explicit Impl(TaskStoreOptions options)
+        : budget(std::make_shared<TaskBudget>(options)) {}
 
     std::condition_variable_any changed;
     std::jthread expiry_worker;
@@ -354,12 +447,16 @@ struct TaskStore::Impl {
 };
 
 TaskStore::TaskStore(std::size_t capacity, std::chrono::milliseconds ttl)
-    : impl_(std::make_unique<Impl>(capacity, ttl)) {
-    if ((capacity == 0U) || ttl.count() <= 0 ||
-        ttl >= std::chrono::duration_cast<std::chrono::milliseconds>(
+    : TaskStore(TaskStoreOptions{.capacity = capacity, .ttl = ttl}) {}
+
+TaskStore::TaskStore(TaskStoreOptions options)
+    : impl_(std::make_unique<Impl>(options)) {
+    if (options.capacity == 0 || options.max_result_bytes == 0 ||
+        options.max_stored_bytes == 0 || options.ttl.count() <= 0 ||
+        options.ttl >= std::chrono::duration_cast<std::chrono::milliseconds>(
                    Clock::time_point::max() - Clock::now())) {
         throw std::invalid_argument(
-            "Task capacity and TTL must be positive and representable");
+            "Task capacity, TTL and byte limits must be positive and representable");
     }
     impl_->expiry_worker = std::jthread(
         [state = impl_.get()](std::stop_token stop) { state->expire(stop); });
@@ -386,7 +483,7 @@ TaskStore::~TaskStore() {
 TaskHandle TaskStore::create(const AuthContext *auth,
                              std::vector<std::string> required_scopes,
                              std::optional<std::chrono::milliseconds> ttl) {
-    const auto lifetime = ttl.value_or(impl_->ttl);
+    const auto lifetime = ttl.value_or(impl_->budget->options.ttl);
     if (lifetime.count() <= 0 ||
         lifetime >= std::chrono::duration_cast<std::chrono::milliseconds>(
                         Clock::time_point::max() - Clock::now())) {
@@ -402,11 +499,11 @@ TaskHandle TaskStore::create(const AuthContext *auth,
     if (impl_->closing) {
         throw std::runtime_error("Task store is shutting down");
     }
-    if (impl_->entries.size() >= impl_->capacity) {
+    if (impl_->entries.size() >= impl_->budget->options.capacity) {
         throw std::runtime_error("Task store is full");
     }
     auto id = detail::random_id();
-    auto state = std::make_shared<TaskHandle::State>(id, lifetime);
+    auto state = std::make_shared<TaskHandle::State>(id, lifetime, impl_->budget);
     state->required_scopes = std::move(required_scopes);
     if (auth) {
         state->has_identity = true;
@@ -444,7 +541,8 @@ bool TaskStore::cancel(const std::string &id, const AuthContext *auth) {
         if (!state.active()) {
             return true;
         }
-        state.transition("cancelled");
+        TaskHandle::State::transition(state.wire, "cancelled");
+        (void)state.reserve(state.wire, state.responses, state.issued_key_bytes);
     }
     state.stop.request_stop();
     return true;
@@ -485,22 +583,21 @@ bool TaskStore::update(const std::string &id, const Json &responses,
     }
 
     // Build the new state before publishing either half of the update.
-    auto remaining = pending;
+    auto next = state.wire;
+    auto &remaining = next.at("inputRequests");
     auto accepted = state.responses;
     for (const auto &[key, value] : responses.items()) {
         if (remaining.erase(key) != 0) {
             accepted.emplace(key, value);
         }
     }
-    Json updated_at = timestamp();
-    Json status = remaining.empty() ? "working" : "input_required";
-    pending.swap(remaining);
-    if (pending.empty()) {
-        state.wire.erase("inputRequests");
+    const auto status = remaining.empty() ? "working" : "input_required";
+    TaskHandle::State::transition(next, status);
+    if (!state.reserve(next, accepted, state.issued_key_bytes)) {
+        return false;
     }
+    state.wire.swap(next);
     state.responses.swap(accepted);
-    state.wire.at("lastUpdatedAt").swap(updated_at);
-    state.wire.at("status").swap(status);
     return true;
 }
 } // namespace mcp

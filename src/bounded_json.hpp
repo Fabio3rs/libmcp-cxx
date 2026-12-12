@@ -13,7 +13,9 @@ class ResponseSizeLimit {};
 
 class BoundedJsonBuffer : public std::streambuf {
   public:
-    explicit BoundedJsonBuffer(std::size_t limit) : remaining_(limit) {}
+    explicit BoundedJsonBuffer(std::size_t limit, bool store = true)
+        : remaining_(limit), store_(store) {}
+    std::size_t remaining() const { return remaining_; }
     std::string take() { return std::move(text_); }
 
   private:
@@ -22,7 +24,9 @@ class BoundedJsonBuffer : public std::streambuf {
         if (bytes > remaining_) {
             throw ResponseSizeLimit{};
         }
-        text_.append(data, bytes);
+        if (store_) {
+            text_.append(data, bytes);
+        }
         remaining_ -= bytes;
         return count;
     }
@@ -36,6 +40,7 @@ class BoundedJsonBuffer : public std::streambuf {
     }
 
     std::size_t remaining_;
+    bool store_;
     std::string text_;
 };
 
@@ -45,6 +50,14 @@ inline std::string bounded_json(const Json &value, std::size_t limit) {
     output.exceptions(std::ios::badbit | std::ios::failbit);
     output << value;
     return buffer.take();
+}
+
+inline std::size_t bounded_json_size(const Json &value, std::size_t limit) {
+    BoundedJsonBuffer buffer(limit, false);
+    std::ostream output(&buffer);
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    output << value;
+    return limit - buffer.remaining();
 }
 
 inline SerializedResponse bounded_rpc(const Json &response, std::size_t limit) {

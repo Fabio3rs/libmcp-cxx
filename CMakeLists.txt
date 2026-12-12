@@ -231,8 +231,15 @@ if(MCP_BUILD_TESTS)
     add_executable(mcp_http_session_tests tests/http_session_tests.cpp)
     target_link_libraries(mcp_http_session_tests PRIVATE mcp::http)
     add_test(NAME http_session_idle_timeout COMMAND mcp_http_session_tests)
-    add_test(NAME http_finite_event_stream COMMAND mcp_http_session_tests sse)
-    set_tests_properties(http_session_idle_timeout http_finite_event_stream PROPERTIES TIMEOUT 15)
+    set_tests_properties(http_session_idle_timeout PROPERTIES TIMEOUT 15)
+    foreach(scenario IN ITEMS
+        finite_event_stream incremental_progress server_response_budget
+        post_admission subscriptions legacy_resource_subscriptions
+        cpp_subscription_client catalog_routing_cache catalog_request_context
+        legacy_reverse_input legacy_reverse_input_stream legacy_reconnect_limit)
+      add_test(NAME http_${scenario} COMMAND mcp_http_session_tests ${scenario})
+      set_tests_properties(http_${scenario} PROPERTIES TIMEOUT 15)
+    endforeach()
     if(MCP_ENABLE_HTTP_MTLS)
       find_package(Python3 REQUIRED COMPONENTS Interpreter)
       find_program(MCP_OPENSSL_CLI openssl REQUIRED)

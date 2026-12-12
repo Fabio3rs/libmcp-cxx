@@ -200,7 +200,10 @@ def main():
                 )
                 additional = [schema_scenario]
                 if role == "server" and revision == "2026-07-28":
-                    additional.append("http-custom-header-server-validation")
+                    additional.extend((
+                        "http-header-validation",
+                        "http-custom-header-server-validation",
+                    ))
                 print("Checking schema preservation and HTTP routing scenarios", flush=True)
                 failed |= not check_baseline(destination, role, additional, [], [], 0)
                 if role == "server" and revision == "2026-07-28":
