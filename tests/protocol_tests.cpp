@@ -5381,6 +5381,7 @@ int main(int argc, char **argv) {
                 test_typed_task_input_stage();
                 test_tasks();
                 test_task_store_budget();
+                test_dynamic_task_definition();
                 test_custom_task_storage();
             } else if (argc == 2 && group == "runtime_observers") {
                 test_request_observer();

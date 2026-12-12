@@ -492,6 +492,133 @@ void test_tasks() {
           "legacy typed task fallback wraps the scalar result for the client");
 }
 
+void test_dynamic_task_definition() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"task-definition", "1"};
+    server.enable_tasks(std::make_shared<mcp::TaskStore>());
+    std::optional<mcp::TaskHandle> handle;
+    unsigned submissions = 0;
+    const auto input = mcp::arguments().schema();
+    const mcp::Json output{{"type", "object"}, {"required", {"state"}},
+                           {"properties", {{"state", {{"type", "string"}}}}}};
+    const mcp::Json metadata{{"example/approval", true}};
+    auto tool = mcp::ToolDefinition::contextual(
+        "defer", input,
+        [&, state = std::make_unique<std::string>("pending")](
+            const mcp::RequestContext &, const mcp::Json &) {
+            ++submissions;
+            return mcp::ToolResult::structured({{"state", *state}});
+        },
+        output);
+    tool.title("Submit proposal").description("Request approval")
+        .read_only(false).metadata(metadata).require_scope("tasks:write");
+    tool.icons({mcp::Icon{.src = "https://example.com/approval.png"}});
+    const auto start = [&](mcp::TaskHandle task, const mcp::RequestContext &,
+                           const mcp::Json &) {
+        ++submissions;
+        handle = std::move(task);
+    };
+    for (auto ttl : {0ms, -1ms, std::chrono::milliseconds::max()}) {
+        bool rejected = false;
+        try {
+            server.add_task_tool(mcp::ToolDefinition::contextual("invalid", input, {}),
+                                 start, ttl);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        check(rejected, "The built-in store rejects invalid TTLs at registration");
+    }
+    server.add_task_tool(std::move(tool), start, 22s);
+    const mcp::AuthContext alice{
+        .subject = "alice", .issuer = "host", .scopes = {"tasks:write"}};
+    auto reduced = alice;
+    reduced.scopes.clear();
+    mcp::Session session;
+    const auto invoke = [&](std::string method, mcp::Json params,
+                            const mcp::AuthContext &auth, bool tasks = true) {
+        params["_meta"] = {
+            {"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+            {"io.modelcontextprotocol/clientInfo", {{"name", "test"}, {"version", "1"}}},
+            {"io.modelcontextprotocol/clientCapabilities", mcp::Json::object()}};
+        if (tasks) {
+            params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = {
+                {"extensions", {{"io.modelcontextprotocol/tasks", mcp::Json::object()}}}};
+        }
+        return *server.dispatch(session, request(std::move(method), std::move(params)),
+                                {}, &auth);
+    };
+    const auto listed = invoke("tools/list", mcp::Json::object(), alice)
+                            .at("result").at("tools").at(0);
+    check(listed.at("name") == "defer" && listed.at("title") == "Submit proposal" &&
+              listed.at("description") == "Request approval" &&
+              listed.at("inputSchema") == input && listed.at("outputSchema") == output &&
+              listed.at("annotations").at("readOnlyHint") == false &&
+              listed.at("_meta") == metadata &&
+              listed.at("icons").at(0).at("src") == "https://example.com/approval.png",
+          "Task registration preserves the full tool descriptor");
+    const auto fallback = invoke("tools/call", {{"name", "defer"}}, alice, false)
+                              .at("result");
+    check(fallback.at("resultType") == "complete" &&
+              fallback.at("structuredContent").at("state") == "pending" &&
+              submissions == 1 && !handle,
+          "The definition handler supplies the immediate result without creating a task");
+    mcp::Session legacy_session;
+    auto init = request("initialize", {
+        {"protocolVersion", "2025-11-25"},
+        {"clientInfo", {{"name", "legacy"}, {"version", "1"}}},
+        {"capabilities", {{"extensions", {
+            {"io.modelcontextprotocol/tasks", mcp::Json::object()}}}}}});
+    init["id"] = 0;
+    check(server.dispatch(legacy_session, init, {}, &alice)->contains("result"),
+          "Legacy initialization accepts extra extension settings");
+    (void)server.dispatch(legacy_session, {{"jsonrpc", "2.0"},
+                          {"method", "notifications/initialized"}}, {}, &alice);
+    const auto legacy_result = server.dispatch(
+        legacy_session, request("tools/call", {{"name", "defer"}}), {}, &alice)->at("result");
+    check(!legacy_result.contains("resultType") &&
+              legacy_result.at("structuredContent").at("state") == "pending" &&
+              submissions == 2 && !handle,
+          "Legacy initialization cannot negotiate modern Tasks");
+    const auto created = invoke("tools/call", {{"name", "defer"}}, alice).at("result");
+    const auto id = created.at("taskId").get<std::string>();
+    check(created.at("resultType") == "task" && created.at("ttlMs") == 22000 &&
+              handle && submissions == 3,
+          "Negotiation starts exactly one task with the configured TTL");
+    check(handle->request_input(mcp::FormElicitation{
+              "confirm", "Continue?",
+              {{"type", "object"}, {"properties", mcp::Json::object()}}}) &&
+              invoke("tasks/get", {{"taskId", id}}, alice).at("result")
+                  .at("status") == "input_required",
+          "The built-in store exposes intermediate state through tasks/get");
+    const mcp::Json update{
+        {"taskId", id},
+        {"inputResponses", {{"confirm", {{"action", "accept"},
+                                         {"content", mcp::Json::object()}}}}}};
+    check(invoke("tasks/get", {{"taskId", id}}, reduced).contains("error") &&
+              invoke("tasks/update", update, reduced).contains("error") &&
+              invoke("tasks/cancel", {{"taskId", id}}, reduced).contains("error") &&
+              !handle->stop_token().stop_requested(),
+          "Task operations recheck the scopes from the tool definition");
+    check(invoke("tasks/update", update, alice).contains("result"),
+          "The owner can still respond after a denied request");
+    const auto copy = *handle;
+    check(copy.complete_with_status(mcp::ToolResult::text("missing data")) ==
+              mcp::TaskCompletionStatus::invalid_result &&
+              handle->snapshot().at("status") == "working",
+          "A copied handle rejects unstructured success without consuming the task");
+    check(handle->complete(mcp::ToolResult::structured({{"state", "applied"}})) &&
+              invoke("tasks/get", {{"taskId", id}}, alice).at("result").at("result")
+                  .at("structuredContent").at("state") == "applied",
+          "A valid structured result can complete the same task");
+    const auto next = invoke("tools/call", {{"name", "defer"}}, alice).at("result");
+    check(submissions == 4 && handle->complete(mcp::ToolResult::error("Rejected")),
+          "Domain errors can complete a task with an output schema");
+    const auto failed = invoke("tasks/get", {{"taskId", next.at("taskId")}}, alice)
+                            .at("result");
+    check(failed.at("status") == "completed" && failed.at("result").at("isError") == true,
+          "Domain errors remain completed tool results");
+}
+
 void test_custom_task_storage() {
     using namespace std::chrono_literals;
     class Execution final : public mcp::TaskExecution {
@@ -592,10 +719,14 @@ void test_custom_task_storage() {
     mcp::Server server{"custom-tasks", "1"};
     server.enable_task_storage(storage);
     std::optional<mcp::TaskHandle> handle;
-    server.add_task_tool("defer", "", mcp::arguments().schema(),
-                         [&](mcp::TaskHandle task, const mcp::RequestContext &,
-                             const mcp::Json &) { handle = std::move(task); },
+    const auto start = [&](mcp::TaskHandle task, const mcp::RequestContext &,
+                           const mcp::Json &) { handle = std::move(task); };
+    server.add_task_tool("defer", "", mcp::arguments().schema(), start,
                          {"tasks:write"}, {}, 22s);
+    auto definition = mcp::ToolDefinition::contextual(
+        "structured", mcp::arguments().schema(), {}, mcp::Json{{"type", "object"}});
+    definition.require_scope("tasks:write");
+    server.add_task_tool(std::move(definition), start);
     const mcp::AuthContext alice{
         .subject = "alice", .issuer = "host", .scopes = {"tasks:write"}};
     auto bob = alice;
@@ -649,6 +780,14 @@ void test_custom_task_storage() {
               handle->stop_token().stop_requested() &&
               !handle->complete(mcp::ToolResult::text("too late")),
           "Custom task cancellation reaches application workers");
+    const auto structured = invoke("tools/call", {{"name", "structured"}}, alice).at("result");
+    check(structured.at("resultType") == "task" &&
+              storage->scopes == std::vector<std::string>{"tasks:write"} &&
+              handle->complete_with_status(mcp::ToolResult::text("missing data")) ==
+                  mcp::TaskCompletionStatus::invalid_result &&
+              storage->execution->wire.at("status") == "working" &&
+              handle->complete(mcp::ToolResult::structured(mcp::Json::object())),
+          "Custom storage receives only the valid completion for a structured tool");
 }
 
 } // namespace mcp_test

@@ -63,6 +63,8 @@ class MCP_CORE_API TaskHandle {
   private:
     struct State;
     std::shared_ptr<TaskExecution> execution_;
+    bool requires_structured_result_ = false;
+    friend class Server;
     friend class TaskStore;
 };
 
@@ -255,6 +257,8 @@ class MCP_CORE_API TaskStore : public TaskStorage {
                 const AuthContext *auth = nullptr) override;
 
   private:
+    friend class Server;
+    static void validate_ttl(std::chrono::milliseconds ttl);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

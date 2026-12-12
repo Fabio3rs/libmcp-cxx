@@ -1415,19 +1415,35 @@ message carries a `Content` block. Clients discover the templates through
 
 ```cpp
 server.enable_tasks(std::make_shared<mcp::TaskStore>());
-server.add_task_tool("refresh", "Refresh the catalog", mcp::arguments().schema(),
+auto refresh = mcp::ToolDefinition::contextual(
+    "refresh", mcp::arguments().schema(),
+    [&](const mcp::RequestContext&, const mcp::Json&) {
+        catalog.refresh();
+        return mcp::ToolResult::text("Ready");
+    });
+refresh.description("Refresh the catalog");
+server.add_task_tool(std::move(refresh),
     [&](mcp::TaskHandle task, const mcp::RequestContext&, const mcp::Json&) {
-        catalog.on_refreshed([task] { task.complete(mcp::ToolResult::text("Ready")); });
+        catalog.refresh_async([task] {
+            (void)task.complete(mcp::ToolResult::text("Ready"));
+        });
     });
 ```
 
-Here `catalog.on_refreshed` is an application-provided event source. The
+Here the application starts a refresh with `catalog.refresh_async` and
+invokes the callback when that refresh finishes. The
 starter must copy any arguments it needs after returning. The caller can
 pass client capabilities such as elicitation through
 `Client::set_request_capabilities`. Use `call_with_tasks` when prepared to
-handle both a complete result and a task handle. Supply a synchronous
-fallback to `add_task_tool` to support callers without the extension, including
-legacy peers. See the
+handle both a complete result and a task handle. When registering a
+`ToolDefinition` with a `Server::TaskStarter`, the definition's handler supplies the
+immediate fallback for callers without the extension, including legacy peers.
+The definition's required scopes also apply to subsequent Task operations.
+If the tool advertises an output schema, successful structured results from
+both paths must satisfy it. The SDK checks for the presence of
+`structuredContent`. The application validates its value against the schema.
+The built-in store checks explicit tool TTLs at registration and again at
+creation. Custom storage providers apply their own TTL policy. See the
 [support matrix and transport limits](docs/STATUS.md).
 
 Para armazenamento externo, implemente `TaskStorage` e registre a
@@ -1523,7 +1539,10 @@ a correlação e impedir seu reaproveitamento na mesma Task.
 `TaskHandle::complete_with_status` e `TypedTaskHandle::complete_with_status`
 devolvem `TaskCompletionStatus`. O store em memória distingue
 `completed`, `inactive` (estado terminal, expirado ou store fechado),
-`invalid_result`, `result_limit` e `storage_limit`. Um resultado de
+`invalid_result`, `result_limit` e `storage_limit`. Se a tool anuncia
+`outputSchema`, o handle rejeita uma conclusão de sucesso sem
+`structuredContent` com `invalid_result` antes de chamar o provedor.
+O mesmo handle admite uma nova tentativa enquanto a Task estiver ativa. Um resultado de
 tool com `isError` ainda é uma conclusão. Para solicitar novos inputs,
 use `request_input`. Cada rejeição preserva o estado anterior.
 Provedores externos com a interface booleana retornam `provider_rejected`

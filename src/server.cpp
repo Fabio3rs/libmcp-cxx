@@ -1360,6 +1360,11 @@ void Server::close_subscriptions() const {
     impl_->legacy_subscriptions.clear();
 }
 
+Server &Server::add_task_tool(ToolDefinition tool, TaskStarter start,
+                              std::optional<std::chrono::milliseconds> ttl) {
+    return register_dynamic_task_tool(std::move(tool), {}, std::move(start), {}, ttl);
+}
+
 Server &Server::add_task_tool(std::string name, std::string description,
                               Json input_schema, TaskStarter start,
                               std::vector<std::string> required_scopes,
@@ -1376,11 +1381,20 @@ Server &Server::add_interactive_task_tool(
     std::vector<std::string> required_scopes,
     ToolDefinition::ContextHandler fallback,
     std::optional<std::chrono::milliseconds> ttl) {
+    auto tool = ToolDefinition::contextual(
+        std::move(name), std::move(input_schema), std::move(fallback));
+    tool.description(std::move(description));
+    return register_dynamic_task_tool(std::move(tool), std::move(input_stage),
+                                      std::move(start), std::move(required_scopes), ttl);
+}
+
+Server &Server::register_dynamic_task_tool(
+    ToolDefinition tool, TaskInput input_stage, TaskStarter start,
+    std::vector<std::string> required_scopes,
+    std::optional<std::chrono::milliseconds> ttl) {
     if (!start) {
         throw std::invalid_argument("Missing task starter");
     }
-    auto tool = ToolDefinition::contextual(
-        std::move(name), std::move(input_schema), std::move(fallback));
     auto prepare = [start = std::move(start), input_stage = std::move(input_stage)](
                        const RequestContext &context, const Json &arguments)
                        mutable -> TaskPreparation {
@@ -1393,9 +1407,8 @@ Server &Server::add_interactive_task_tool(
             start(std::move(task), ctx, arguments);
         }};
     };
-    return register_task_tool(
-        std::move(tool).description(std::move(description)), std::move(prepare),
-        std::move(required_scopes), ttl);
+    return register_task_tool(std::move(tool), std::move(prepare),
+                              std::move(required_scopes), ttl);
 }
 
 Server &
@@ -1411,11 +1424,19 @@ Server::register_task_tool(ToolDefinition tool, PrepareTask prepare,
         throw std::logic_error(
             "Configure a task store before registering task tools");
     }
+    if (ttl && dynamic_cast<TaskStore *>(store.get())) {
+        TaskStore::validate_ttl(*ttl);
+    }
+    for (auto &scope : required_scopes) {
+        tool.require_scope(std::move(scope));
+    }
     tool.handler_ =
-        [store, ttl, scopes = required_scopes, prepare = std::move(prepare),
+        [store, ttl, scopes = tool.required_scopes_, prepare = std::move(prepare),
+         requires_structured_result = tool.output_.has_value(),
          fallback = std::move(tool.handler_)](const RequestContext &context,
                                               const Json &arguments) mutable {
-            if (!context.client_capabilities ||
+            if (context.version != ProtocolVersion::v2026_07_28 ||
+                !context.client_capabilities ||
                 !protocol::supports_tasks(*context.client_capabilities)) {
                 if (fallback) {
                     return fallback(context, arguments);
@@ -1430,6 +1451,7 @@ Server::register_task_tool(ToolDefinition tool, PrepareTask prepare,
                 throw std::runtime_error("Task start cancelled");
             }
             auto task = store->create(context.auth, scopes, ttl);
+            task.requires_structured_result_ = requires_structured_result;
             auto seed = task.snapshot();
             if (!protocol::valid_task(seed, false)) {
                 throw std::runtime_error("Task provider returned an invalid snapshot");
@@ -1446,9 +1468,6 @@ Server::register_task_tool(ToolDefinition tool, PrepareTask prepare,
             }
             return ToolResult::deferred(std::move(seed));
         };
-    for (auto &scope : required_scopes) {
-        tool.require_scope(std::move(scope));
-    }
     return add_tool(std::move(tool));
 }
 
@@ -2788,8 +2807,7 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
             if (result.state_ && result.state_->task) {
                 return success(*result.state_->task, "task");
             }
-            if (entry->descriptor.output_schema && !result.is_error() &&
-                !result.has_structured_content()) {
+            if (entry->descriptor.output_schema && result.missing_structured_result()) {
                 throw std::runtime_error("Missing structured result");
             }
             if (!modern && entry->descriptor.raw_legacy_schema &&

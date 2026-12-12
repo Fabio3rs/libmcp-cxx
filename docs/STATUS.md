@@ -36,8 +36,10 @@ cancelamento cooperativo no servidor. O cliente pode usar um executor do host
 para essas chamadas. O store de Tasks usa memória local,
 TTL e isolamento por identidade e scopes quando há autenticação. O registro
 tipado de Tasks usa `ToolContract` para entrada, conclusão e fallback. O cliente
-pode usar o mesmo contrato para negociar Tasks e decodificar o resultado. HTTP publica
-Protected Resource Metadata e desafios Bearer quando configurado. O SDK
+pode usar o mesmo contrato para negociar Tasks e decodificar o resultado. O
+registro dinâmico aceita um `ToolDefinition` completo e usa seu handler como
+fallback imediato. HTTP publica Protected Resource Metadata e desafios Bearer
+quando configurado. O SDK
 confere claims normalizados por um verificador externo de tokens ou aceita
 a identidade validada pelo host. O cache opcional de validações positivas
 é limitado por transporte, TTL e expiração do token. O host pode configurar desafios de step-up

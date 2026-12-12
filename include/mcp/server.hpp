@@ -289,6 +289,10 @@ class MCP_CORE_API Server {
 
     using TaskStarter = detail::move_only_function<void(
         TaskHandle, const RequestContext &, const Json &)>;
+    // The definition's handler is the immediate fallback. The starter may
+    // retain the handle and must own any arguments it uses after returning.
+    Server &add_task_tool(ToolDefinition tool, TaskStarter start,
+                          std::optional<std::chrono::milliseconds> ttl = {});
     Server &
     add_task_tool(std::string name, std::string description, Json input_schema,
                   TaskStarter start,
@@ -731,6 +735,10 @@ class MCP_CORE_API Server {
     using TaskPreparation = std::variant<InputRequired, PreparedTask>;
     using PrepareTask = detail::move_only_function<TaskPreparation(
         const RequestContext &, const Json &)>;
+    Server &register_dynamic_task_tool(
+        ToolDefinition tool, TaskInput input, TaskStarter start,
+        std::vector<std::string> required_scopes,
+        std::optional<std::chrono::milliseconds> ttl);
     Server &register_task_tool(ToolDefinition tool, PrepareTask prepare,
                                std::vector<std::string> required_scopes,
                                std::optional<std::chrono::milliseconds> ttl);

@@ -627,7 +627,15 @@ a autorização antes de devolver ou alterar o registro. A criação, a
 atualização de respostas e as transições terminais devem ser atômicas
 no backend, inclusive quando dois workers recebem a mesma conclusão.
 
+O servidor só cria Tasks para chamadas de 2026-07-28 que anunciam a
+extensão na própria requisição. Em 2025-11-25, o registro usa o fallback
+mesmo que o cliente tenha incluído a extensão no `initialize`.
+
 Um `TaskHandle` mantém o objeto de execução local ao processo.
+O handle entregue ao starter e suas cópias guardam a exigência de
+conteúdo estruturado quando a tool anuncia `outputSchema`. A verificação
+ocorre antes de publicar a conclusão no provedor. O host valida o valor
+contra o schema e aplica o mesmo contrato ao reconstruir handles externos.
 Um backend pode reconstruir esse objeto a partir da chave durável,
 mas o stop token só sinaliza workers daquele processo. Entre processos,
 o provedor precisa propagar o cancelamento por seu próprio mecanismo

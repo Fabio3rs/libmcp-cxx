@@ -245,7 +245,8 @@ bool TaskHandle::complete(const ToolResult &result) const {
 }
 
 TaskCompletionStatus TaskHandle::complete_with_status(const ToolResult &result) const {
-    if (!result.is_complete_result()) {
+    if (!result.is_complete_result() ||
+        (requires_structured_result_ && result.missing_structured_result())) {
         return TaskCompletionStatus::invalid_result;
     }
     auto payload = result.json();
@@ -479,12 +480,10 @@ TaskStore::TaskStore(std::size_t capacity, std::chrono::milliseconds ttl)
 
 TaskStore::TaskStore(TaskStoreOptions options)
     : impl_(std::make_unique<Impl>(options)) {
+    validate_ttl(options.ttl);
     if (options.capacity == 0 || options.max_result_bytes == 0 ||
-        options.max_stored_bytes == 0 || options.ttl.count() <= 0 ||
-        options.ttl >= std::chrono::duration_cast<std::chrono::milliseconds>(
-                   Clock::time_point::max() - Clock::now())) {
-        throw std::invalid_argument(
-            "Task capacity, TTL and byte limits must be positive and representable");
+        options.max_stored_bytes == 0) {
+        throw std::invalid_argument("Task capacity and byte limits must be positive");
     }
     impl_->expiry_worker = std::jthread(
         [state = impl_.get()](std::stop_token stop) { state->expire(stop); });
@@ -508,16 +507,20 @@ TaskStore::~TaskStore() {
     }
 }
 
-TaskHandle TaskStore::create(const AuthContext *auth,
-                             std::vector<std::string> required_scopes,
-                             std::optional<std::chrono::milliseconds> ttl) {
-    const auto lifetime = ttl.value_or(impl_->budget->options.ttl);
+void TaskStore::validate_ttl(std::chrono::milliseconds lifetime) {
     if (lifetime.count() <= 0 ||
         lifetime >= std::chrono::duration_cast<std::chrono::milliseconds>(
                         Clock::time_point::max() - Clock::now())) {
         throw std::invalid_argument(
             "Task TTL must be positive and representable");
     }
+}
+
+TaskHandle TaskStore::create(const AuthContext *auth,
+                             std::vector<std::string> required_scopes,
+                             std::optional<std::chrono::milliseconds> ttl) {
+    const auto lifetime = ttl.value_or(impl_->budget->options.ttl);
+    validate_ttl(lifetime);
     std::unique_lock lock(impl_->mutex);
     while (auto expired = impl_->extract_expired(Clock::now())) {
         lock.unlock();

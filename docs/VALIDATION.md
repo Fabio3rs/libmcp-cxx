@@ -1,8 +1,19 @@
 # Validação executada
 
+## Registro dinâmico de Tasks
+
+No Native Lab, os 123 testes da configuração HTTP com GCC 14 passaram.
+O caso `protocol.dynamic_task_definition` verifica o descritor, uma única
+submissão por chamada, o fallback legacy mesmo com a extensão presente no
+`initialize`, a autorização por scope e a conclusão após rejeição de um
+resultado sem conteúdo estruturado. Esse caso, `protocol.custom_task_storage`
+e o grupo `tasks` passaram com ASan e UBSan. O teste `module_import` passou
+com Clang 23.1.2. A matriz de conformidade das duas revisões correspondeu
+ao baseline fixado, incluindo o gate de Tasks.
+
 ## Execução independente dos testes de protocolo
 
-O mesmo executável oferece 71 casos independentes em CTest, com nomes
+O mesmo executável oferece 72 casos independentes em CTest, com nomes
 `protocol.<caso>`. O teste agregado `protocol` executa os casos
 disponíveis na ordem original. Os grupos existentes continuam
 disponíveis. O caso de `std::expected` é marcado como pulado quando a

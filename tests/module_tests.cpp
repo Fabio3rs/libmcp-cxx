@@ -2,6 +2,7 @@
 #include <expected>
 #endif
 #include <array>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -199,6 +200,16 @@ template <> struct mcp::reflect<reflection_test::Child> {
 static_assert(mcp::Reflected<reflection_test::Child>);
 
 int main() {
+    mcp::Server tasks{"tasks", "1"};
+    tasks.enable_tasks(std::make_shared<mcp::TaskStore>());
+    tasks.add_task_tool(
+        mcp::ToolDefinition::contextual("refresh", mcp::arguments().schema(), {}),
+        [](mcp::TaskHandle task, const mcp::RequestContext &, const mcp::Json &) {
+            (void)task.complete(mcp::ToolResult::text("Ready"));
+        });
+    if (tasks.list_tools().at("tools").at(0).at("name") != "refresh") {
+        return 1;
+    }
     mcp::Server subscriber{"subscriber", "1"};
     subscriber.set_catalog_limits(mcp::catalog_args::MaxItemsPerPage{16},
                                   mcp::catalog_args::MaxBytesPerPage{16384});

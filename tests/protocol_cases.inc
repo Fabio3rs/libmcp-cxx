@@ -2,6 +2,7 @@
 MCP_PROTOCOL_CASE(typed_task_input_stage, test_typed_task_input_stage)
 MCP_PROTOCOL_CASE(tasks, test_tasks)
 MCP_PROTOCOL_CASE(task_store_budget, test_task_store_budget)
+MCP_PROTOCOL_CASE(dynamic_task_definition, test_dynamic_task_definition)
 MCP_PROTOCOL_CASE(custom_task_storage, test_custom_task_storage)
 MCP_PROTOCOL_CASE(stdio_host_identity, test_stdio_host_identity)
 MCP_PROTOCOL_CASE(stdio_cancel, [] { test_stdio_cancel(); })

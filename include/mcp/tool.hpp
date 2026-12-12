@@ -229,6 +229,9 @@ class MCP_CORE_API ToolResult {
                std::optional<Json> structured);
     [[nodiscard]] Json wire_content() const;
     [[nodiscard]] bool is_complete_result() const noexcept;
+    [[nodiscard]] bool missing_structured_result() const noexcept {
+        return !is_error() && !has_structured_content();
+    }
     [[nodiscard]] Json to_wire() const &;
     [[nodiscard]] Json to_wire() &&;
     std::shared_ptr<State> state_;
