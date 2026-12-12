@@ -6,6 +6,8 @@
 #include <concepts>
 #include <cstddef>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -13,6 +15,80 @@
 #include <utility>
 
 namespace mcp {
+
+namespace detail {
+
+struct NamedParameter {
+    std::string name;
+    std::optional<Json> value;
+};
+
+template <class T>
+concept ParameterValue =
+    std::same_as<std::remove_cvref_t<T>, Json> ||
+    std::same_as<std::remove_cvref_t<T>, std::nullptr_t> ||
+    std::convertible_to<const std::remove_reference_t<T> &, std::string_view> ||
+    JsonWritableContract<SchemaDirection::Input, T>;
+
+} // namespace detail
+
+template <detail::ParameterValue T>
+[[nodiscard]] detail::NamedParameter param(std::string_view name, T &&value) {
+    if (name.empty()) {
+        throw std::invalid_argument("Parameter name must not be empty");
+    }
+    using Value = std::remove_cvref_t<T>;
+    detail::NamedParameter parameter{std::string(name), std::nullopt};
+    if constexpr (std::same_as<Value, Json> ||
+                  std::same_as<Value, std::nullptr_t>) {
+        parameter.value.emplace(std::forward<T>(value));
+    } else if constexpr (detail::JsonWritableContract<SchemaDirection::Input,
+                                                      T>) {
+        if constexpr (is_optional_v<Value>) {
+            if (!value) {
+                return parameter;
+            }
+        }
+        if constexpr (detail::is_presence_v<Value>) {
+            if (value.is_missing()) {
+                return parameter;
+            }
+        }
+        parameter.value.emplace(mcp::encode_input(value));
+    } else {
+        if constexpr (std::is_pointer_v<Value>) {
+            if (value == nullptr) {
+                throw std::invalid_argument("Null C string parameter");
+            }
+        }
+        parameter.value.emplace(
+            mcp::encode_input(std::string(std::string_view(value))));
+    }
+    return parameter;
+}
+
+template <class... Parameters>
+    requires(
+        std::same_as<std::remove_cvref_t<Parameters>, detail::NamedParameter> &&
+        ...)
+[[nodiscard]] Json params(Parameters &&...parameters) {
+    auto result = Json::object();
+    if constexpr (sizeof...(Parameters) > 0) {
+        std::set<std::string_view> names;
+        const auto add = [&]<class Parameter>(Parameter &&parameter) {
+            if (!names.emplace(parameter.name).second) {
+                throw std::invalid_argument("Duplicate parameter: " +
+                                            parameter.name);
+            }
+            if (parameter.value) {
+                result.emplace(parameter.name,
+                               *std::forward<Parameter>(parameter).value);
+            }
+        };
+        (add(std::forward<Parameters>(parameters)), ...);
+    }
+    return result;
+}
 
 template <class T>
 struct argument_descriptor

@@ -1,3 +1,4 @@
+#include <mcp/apps.hpp>
 #include <mcp/protocol.hpp>
 #include <mcp/server.hpp>
 #include <mcp/tool.hpp>
@@ -5,6 +6,7 @@
 #include <mcp/validation_error.hpp>
 
 #include "protocol_messages.hpp"
+#include "trace_context.hpp"
 #include "random_id.hpp"
 #include "resource_template.hpp"
 #include "schema_children.hpp"
@@ -12,9 +14,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -184,6 +190,111 @@ class MessageDomBuilder {
     std::vector<Frame> frames_;
     std::size_t max_depth_;
 };
+struct ProgressState {
+    std::mutex mutex;
+    Server::NotificationSink sink;
+    Json token;
+    std::stop_token stop;
+    std::optional<double> last;
+    std::optional<LogLevel> log_level;
+
+    bool log(LogLevel level, const Json &data, std::string_view logger) {
+        std::scoped_lock lock(mutex);
+        const auto &log_levels = detail::protocol::log_levels;
+        const auto index = static_cast<std::size_t>(level);
+        if (!sink || !log_level || stop.stop_requested() ||
+            level < *log_level || index >= log_levels.size()) {
+            return false;
+        }
+        auto note = detail::protocol::write_notification("notifications/message");
+        auto &params = note["params"];
+        params = {{"level", log_levels[index]}, {"data", data}};
+        if (!logger.empty()) {
+            params["logger"] = logger;
+        }
+        return sink(note);
+    }
+
+    bool report(double progress, std::optional<double> total,
+                std::string_view message) {
+        std::scoped_lock lock(mutex);
+        if (!sink || stop.stop_requested() || !std::isfinite(progress) ||
+            (last && progress <= *last) || (total && !std::isfinite(*total))) {
+            return false;
+        }
+        auto note =
+            detail::protocol::write_notification("notifications/progress");
+        auto &params = note["params"];
+        params = {{"progressToken", token}, {"progress", progress}};
+        if (total) {
+            params["total"] = *total;
+        }
+        if (!message.empty()) {
+            params["message"] = message;
+        }
+        if (!sink(note)) {
+            return false;
+        }
+        last = progress;
+        return true;
+    }
+};
+
+struct RequestProgress {
+    std::shared_ptr<ProgressState> state;
+
+    ~RequestProgress() {
+        if (state) {
+            std::scoped_lock lock(state->mutex);
+            state->sink = {};
+        }
+    }
+};
+
+bool matches_legacy_identity(const Session &session, const AuthContext *auth) {
+    if (!session.legacy_identity) {
+        return true;
+    }
+    const auto &identity = *session.legacy_identity;
+    return identity.authenticated == (auth != nullptr) &&
+           (!auth || (identity.issuer == auth->issuer &&
+                      identity.subject == auth->subject));
+}
+
+std::optional<CacheOperation> cache_operation(protocol::Method method) {
+    switch (method) {
+    case protocol::Method::discover: return CacheOperation::discover;
+    case protocol::Method::list_tools: return CacheOperation::list_tools;
+    case protocol::Method::list_prompts: return CacheOperation::list_prompts;
+    case protocol::Method::list_resources: return CacheOperation::list_resources;
+    case protocol::Method::list_resource_templates:
+        return CacheOperation::list_resource_templates;
+    case protocol::Method::read_resource: return CacheOperation::read_resource;
+    default: return std::nullopt;
+    }
+}
+
+CacheHint adjust_cache_hint(CacheHint hint, const AuthContext *auth,
+                           const Json &params) {
+    if (params.contains("inputResponses") || params.contains("requestState")) {
+        return {};
+    }
+    if (auth && (!auth->issuer.empty() || !auth->subject.empty() ||
+                 !auth->scopes.empty() || !auth->claims.empty() ||
+                 auth->expires_at)) {
+        hint.scope = CacheScope::private_;
+        if (auth->expires_at) {
+            const auto now = std::chrono::system_clock::now();
+            hint.ttl = *auth->expires_at <= now
+                           ? std::chrono::milliseconds::zero()
+                           : std::min(hint.ttl,
+                                      std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          *auth->expires_at - now));
+        }
+    }
+    return hint;
+}
+
 } // namespace
 
 struct ToolResult::State {
@@ -193,8 +304,12 @@ struct ToolResult::State {
 
     const std::vector<Content> content;
     const bool is_error;
+    bool has_supplied_content = false;
     std::optional<Json> structured;
+    std::optional<Json> error_details;
     std::optional<Json> task;
+    std::optional<Json> input_requests;
+    Json input_state;
     std::once_flag wire_once;
     Json wire;
 };
@@ -230,9 +345,46 @@ ToolResult ToolResult::error(std::string text) {
     return from_content(single_text_content(std::move(text)), true);
 }
 
+ToolResult ToolResult::error(std::string text, ToolErrorDetails details) {
+    if (details.code.empty()) {
+        throw std::invalid_argument("Tool error code must not be empty");
+    }
+    Json wire{{"code", std::move(details.code)},
+              {"details", std::move(details.details)}};
+    if (details.path) {
+        wire.emplace("path", std::move(*details.path));
+    }
+    auto result = error(std::move(text));
+    result.state_->error_details = std::move(wire);
+    return result;
+}
+
 ToolResult ToolResult::from_content(std::vector<Content> content,
                                     bool is_error) {
     return {std::move(content), is_error, std::nullopt};
+}
+
+ToolResult ToolResult::from_content(std::vector<Content> content,
+                                    Json structured, ProtocolVersion version) {
+    if (version == ProtocolVersion::v2025_11_25 && !structured.is_object()) {
+        throw std::invalid_argument("structuredContent must be an object");
+    }
+    ToolResult result(std::move(content), false, std::move(structured));
+    result.state_->has_supplied_content = true;
+    return result;
+}
+
+ToolResult ToolResult::input_required(InputRequired request) {
+    ToolResult result({}, false, std::nullopt);
+    result.state_->input_requests =
+        detail::protocol::write_input_requests(request);
+    result.state_->input_state = std::move(request.state);
+    return result;
+}
+
+ToolResult ToolResult::input_required(std::vector<FormElicitation> forms,
+                                      Json state) {
+    return input_required(InputRequired{std::move(forms), std::move(state)});
 }
 
 const std::vector<Content> &ToolResult::content() const noexcept {
@@ -256,7 +408,12 @@ Json ToolResult::wire_content() const {
     for (const auto &item : content()) {
         items.push_back(protocol::write_content(item));
     }
-    return {{"content", std::move(items)}, {"isError", is_error()}};
+    Json result{{"content", std::move(items)}, {"isError", is_error()}};
+    if (state_->error_details) {
+        result["_meta"] = {{protocol::tool_error_details_key,
+                            *state_->error_details}};
+    }
+    return result;
 }
 
 Json ToolResult::to_wire() const & {
@@ -310,17 +467,93 @@ Json parse_message(std::string_view bytes, std::size_t max_depth) {
     throw ParseError("Invalid JSON message");
 }
 
+struct detail::SubscriptionStream {
+    SubscriptionOptions limits;
+    Json id;
+    Json filter;
+    std::optional<std::chrono::system_clock::time_point> expires;
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    std::deque<std::pair<Json, std::size_t>> pending;
+    std::size_t pending_bytes = 0;
+    std::vector<std::string> legacy_uris;
+    std::size_t filter_bytes = 0;
+    bool closed = false;
+
+    void close() {
+        closed = true;
+        pending.clear();
+        pending_bytes = 0;
+        changed.notify_all();
+    }
+
+    void close_legacy() {
+        close();
+        legacy_uris.clear();
+        filter_bytes = 0;
+    }
+
+    void push(std::string_view method,
+              std::optional<std::string_view> uri) {
+        std::scoped_lock lock(mutex);
+        if (closed) {
+            return;
+        }
+        auto note = protocol::write_notification(method);
+        auto &params = note["params"];
+        if (!id.is_null()) {
+            params["_meta"] = {{protocol::subscription_id_key, id}};
+        }
+        if (uri) {
+            params["uri"] = *uri;
+        }
+        const auto bytes = note.dump().size();
+        if (pending.size() == limits.max_pending_events ||
+            bytes > limits.max_pending_bytes - pending_bytes) {
+            close();
+            return;
+        }
+        pending.emplace_back(std::move(note), bytes);
+        pending_bytes += bytes;
+        changed.notify_one();
+    }
+
+    std::optional<Json> next(std::stop_token stop) {
+        std::unique_lock lock(mutex);
+        const auto ready = [&] { return closed || !pending.empty(); };
+        if (expires) {
+            changed.wait_until(lock, stop, *expires, ready);
+        } else {
+            changed.wait(lock, stop, ready);
+        }
+        if (closed || stop.stop_requested() || pending.empty() ||
+            (expires && *expires <= std::chrono::system_clock::now())) {
+            return std::nullopt;
+        }
+        auto frame = std::move(pending.front());
+        pending.pop_front();
+        pending_bytes -= frame.second;
+        return std::move(frame.first);
+    }
+};
+
 struct Server::Impl {
     struct Entry {
         const protocol::ToolDescriptor descriptor;
         ToolDefinition::ContextHandler handler;
         const ToolExecution execution;
         const std::vector<std::string> required_scopes;
+        const std::vector<std::string> required_client_capabilities;
+        const std::vector<std::string> required_client_extensions;
         std::mutex mutex;
         Entry(protocol::ToolDescriptor tool, ToolDefinition::ContextHandler fn,
-              ToolExecution policy, std::vector<std::string> scopes)
+              ToolExecution policy, std::vector<std::string> scopes,
+              std::vector<std::string> required_capabilities,
+              std::vector<std::string> required_extensions)
             : descriptor(std::move(tool)), handler(std::move(fn)),
-              execution(policy), required_scopes(std::move(scopes)) {}
+              execution(policy), required_scopes(std::move(scopes)),
+              required_client_capabilities(std::move(required_capabilities)),
+              required_client_extensions(std::move(required_extensions)) {}
 
         bool permits(const AuthContext *auth) const {
             return detail::permits_scopes(auth, required_scopes);
@@ -328,21 +561,27 @@ struct Server::Impl {
 
         ToolResult invoke(const RequestContext &context,
                           const Json &arguments) {
-            if (execution == ToolExecution::Concurrent) {
-                return handler(context, arguments);
+            std::unique_lock lock(mutex, std::defer_lock);
+            if (execution != ToolExecution::Concurrent) {
+                // Serialized callbacks cannot recursively call their own tool.
+                lock.lock();
             }
-            // Serialized callbacks cannot recursively call their own tool.
-            std::scoped_lock lock(mutex);
+            if (context.stop_token.stop_requested()) {
+                return ToolResult::error("Request cancelled");
+            }
             return handler(context, arguments);
         }
     };
     using Completers = std::map<std::string, CompletionHandler, std::less<>>;
     bool has_completions = false;
+    bool logging = false;
+    RequestObserver request_observer;
+    std::map<CacheOperation, CacheHint> cache_hints;
     struct Prompt {
         Completers completions;
         Json descriptor;
         std::map<std::string, bool, std::less<>> required_arguments;
-        PromptHandler render;
+        InteractivePromptHandler render;
         std::vector<std::string> required_scopes;
         std::mutex mutex;
 
@@ -361,10 +600,10 @@ struct Server::Impl {
     std::map<std::string, std::unique_ptr<Prompt>, std::less<>> prompts;
     struct Resource {
         Json descriptor;
-        ResourceReader read;
+        InteractiveResourceReader read;
         std::vector<std::string> required_scopes;
         std::mutex mutex;
-        Resource(Json info, ResourceReader reader)
+        Resource(Json info, InteractiveResourceReader reader)
             : descriptor(std::move(info)), read(std::move(reader)) {}
     };
     std::map<std::string, std::unique_ptr<Resource>, std::less<>> resources;
@@ -372,12 +611,12 @@ struct Server::Impl {
         Completers completions;
         Json descriptor;
         detail::UriTemplate pattern;
-        ResourceTemplateReader read;
+        InteractiveResourceTemplateReader read;
         std::vector<std::string> required_scopes;
         std::mutex mutex;
 
         TemplateResource(Json info, std::string_view uri_template,
-                         ResourceTemplateReader reader,
+                         InteractiveResourceTemplateReader reader,
                          std::vector<std::string> scopes)
             : descriptor(std::move(info)), pattern(uri_template),
               read(std::move(reader)), required_scopes(std::move(scopes)) {}
@@ -389,7 +628,7 @@ struct Server::Impl {
         return !resources.empty() || !resource_templates.empty();
     }
     std::string name, version;
-    std::shared_ptr<TaskStore> tasks;
+    std::shared_ptr<TaskStorage> tasks;
     const ToolRegistration registration;
     std::atomic<bool> serving = false;
     mutable std::shared_mutex registry_mutex;
@@ -402,32 +641,318 @@ struct Server::Impl {
         const auto it = tools.find(name);
         return it == tools.end() ? nullptr : it->second.get();
     }
+    using Subscription = detail::SubscriptionStream;
+    std::optional<SubscriptionOptions> subscriptions_options;
+    Json extensions = Json::object();
+    mutable std::mutex subscriptions_mutex;
+    mutable std::vector<std::shared_ptr<Subscription>> subscriptions;
+    mutable std::vector<std::weak_ptr<Subscription>> legacy_subscriptions;
+    mutable bool subscriptions_closed = false;
+
+    // Caller holds subscriptions_mutex, which protects legacy membership.
+    bool subscription_capacity_available(std::size_t limit) const {
+        std::erase_if(legacy_subscriptions, [](const auto &entry) {
+            const auto stream = entry.lock();
+            return !stream || stream->closed || stream->legacy_uris.empty();
+        });
+        return subscriptions.size() < limit &&
+               legacy_subscriptions.size() < limit - subscriptions.size();
+    }
+
+    struct SubscriptionRegistration {
+        const Impl &server;
+        std::shared_ptr<Subscription> stream;
+        ~SubscriptionRegistration() {
+            std::scoped_lock lock(server.subscriptions_mutex);
+            std::erase(server.subscriptions, stream);
+        }
+    };
+
+    bool can_read_subscription_resource(std::string_view uri,
+                                        const AuthContext *auth) const {
+        if (const auto exact = resources.find(uri); exact != resources.end()) {
+            return detail::permits_scopes(auth, exact->second->required_scopes);
+        }
+        auto matching = 0;
+        for (const auto &[name, resource] : resource_templates) {
+            if (detail::permits_scopes(auth, resource->required_scopes) &&
+                resource->pattern.match(uri)) {
+                ++matching;
+                if (matching > 1) {
+                    return false;
+                }
+            }
+        }
+        return matching == 1;
+    }
+
+    Json subscription_filter(const Json &requested, const Session &session,
+                             const AuthContext *auth) const {
+        auto accepted = Json::object();
+        const auto flag = [&](const char *name, bool supported) {
+            if (supported && requested.value(name, false)) {
+                accepted[name] = true;
+            }
+        };
+        flag("toolsListChanged", true);
+        flag("promptsListChanged", !prompts.empty());
+        flag("resourcesListChanged", has_resources());
+        if (const auto uris = requested.find("resourceSubscriptions");
+            uris != requested.end()) {
+            auto allowed = Json::array();
+            for (const auto &value : *uris) {
+                const auto &uri = value.get_ref<const std::string &>();
+                if (can_read_subscription_resource(uri, auth) &&
+                    (!session.authorize_subscription_resource ||
+                     session.authorize_subscription_resource(uri)) &&
+                    std::ranges::find(allowed, value) == allowed.end()) {
+                    allowed.push_back(value);
+                }
+            }
+            if (!allowed.empty()) {
+                accepted["resourceSubscriptions"] = std::move(allowed);
+            }
+        }
+        return accepted;
+    }
+
+    void publish_subscription(std::string_view method, const char *flag,
+                              std::optional<std::string_view> uri = {}) const {
+        std::scoped_lock lock(subscriptions_mutex);
+        for (const auto &stream : subscriptions) {
+            if (const auto entry = stream->filter.find(flag);
+                entry != stream->filter.end() &&
+                (!uri || std::ranges::any_of(*entry, [&](const Json &value) {
+                    return value == *uri;
+                }))) {
+                stream->push(method, uri);
+            }
+        }
+        if (uri) {
+            std::erase_if(legacy_subscriptions, [&](const auto &entry) {
+                const auto stream = entry.lock();
+                if (!stream) {
+                    return true;
+                }
+                if (std::ranges::find(stream->legacy_uris, *uri) !=
+                    stream->legacy_uris.end()) {
+                    stream->push(method, uri);
+                }
+                return false;
+            });
+        }
+    }
+
+    using Principal = std::optional<std::pair<std::string, std::string>>;
+    struct InputRound {
+        protocol::Method method;
+        std::string operation;
+        std::string arguments;
+        std::string application_metadata;
+        Principal principal;
+        Json requests;
+        Json state;
+        Json answers = Json::object();
+        std::chrono::steady_clock::time_point expires;
+        std::size_t fixed_bytes = 0;
+    };
+    struct ResumedInput {
+        Json pending;
+        Json state;
+        Json answers;
+        Json missing_capabilities = Json::object();
+    };
+    mutable std::mutex input_mutex;
+    mutable std::map<std::string, InputRound, std::less<>> input_rounds;
+
+    static Principal input_principal(const AuthContext *auth) {
+        if (auth) {
+            return std::pair{auth->issuer, auth->subject};
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::string>
+    start_input_round(protocol::Method method, std::string_view operation,
+                      const Json &arguments, const Json &application_metadata,
+                      const AuthContext *auth, const Json &requests,
+                      const Json &state) const {
+        const auto now = std::chrono::steady_clock::now();
+        InputRound round{.method = method,
+                         .operation = std::string(operation),
+                         .arguments = arguments.dump(),
+                         .application_metadata = application_metadata.dump(),
+                         .principal = input_principal(auth),
+                         .requests = requests,
+                         .state = state,
+                         .expires = now + std::chrono::minutes(5)};
+        const auto principal_size =
+            auth ? auth->issuer.size() + auth->subject.size() : 0;
+        round.fixed_bytes = round.operation.size() + round.arguments.size() +
+                            round.application_metadata.size() + requests.dump().size() + state.dump().size() +
+                            principal_size;
+        if (round.fixed_bytes > detail::default_message_bytes - 2) {
+            return std::nullopt;
+        }
+        std::scoped_lock lock(input_mutex);
+        std::erase_if(input_rounds, [now](const auto &entry) {
+            return entry.second.expires <= now;
+        });
+        constexpr std::size_t capacity = 128;
+        if (input_rounds.size() >= capacity) {
+            return std::nullopt;
+        }
+        auto token = detail::random_id();
+        if (!input_rounds.emplace(token, std::move(round)).second) {
+            return std::nullopt;
+        }
+        return token;
+    }
+
+    std::optional<ResumedInput>
+    resume_input_round(std::string_view token, protocol::Method method,
+                       std::string_view operation, const Json &arguments,
+                       const Json &application_metadata, const AuthContext *auth,
+                       const Json &answers, const Json *capabilities) const {
+        const auto encoded_args = arguments.dump();
+        const auto encoded_metadata = application_metadata.dump();
+        const auto principal = input_principal(auth);
+        std::scoped_lock lock(input_mutex);
+        const auto found = input_rounds.find(token);
+        if (found == input_rounds.end()) {
+            return std::nullopt;
+        }
+        auto &round = found->second;
+        if (round.expires <= std::chrono::steady_clock::now()) {
+            input_rounds.erase(found);
+            return std::nullopt;
+        }
+        if (round.method != method || round.operation != operation ||
+            round.arguments != encoded_args ||
+            round.application_metadata != encoded_metadata || round.principal != principal) {
+            return std::nullopt;
+        }
+        auto missing =
+            protocol::missing_input_capabilities(round.requests, capabilities);
+        if (!missing.empty()) {
+            return ResumedInput{nullptr, nullptr, nullptr, std::move(missing)};
+        }
+        auto received = round.answers;
+        for (const auto &[key, answer] : answers.items()) {
+            const auto request = round.requests.find(key);
+            if (request == round.requests.end() || received.contains(key)) {
+                continue;
+            }
+            if (!protocol::valid_input_answer(*request, answer)) {
+                return std::nullopt;
+            }
+            received[key] = answer;
+        }
+        if (received.dump().size() >
+            detail::default_message_bytes - round.fixed_bytes) {
+            return std::nullopt;
+        }
+        if (received.size() < round.requests.size()) {
+            auto pending = Json::object();
+            for (const auto &[key, request] : round.requests.items()) {
+                if (!received.contains(key)) {
+                    pending[key] = request;
+                }
+            }
+            round.answers = std::move(received);
+            return ResumedInput{std::move(pending), nullptr, nullptr};
+        }
+        ResumedInput result{Json::object(), std::move(round.state),
+                            std::move(received)};
+        input_rounds.erase(found);
+        return result;
+    }
+
     struct CatalogCursor {
         std::string last_key;
         std::size_t generation;
-        Json partition;
+        std::string partition;
         std::chrono::steady_clock::time_point expires;
+
+        std::size_t stored_bytes() const noexcept {
+            return last_key.size() + partition.size();
+        }
     };
-    std::size_t page_size = 100;
+    CatalogLimits catalog_limits;
     mutable std::mutex cursor_mutex;
     mutable std::map<std::string, CatalogCursor, std::less<>> cursors;
+    mutable std::size_t cursor_bytes = 0;
 
-    template <class Catalog, class Select>
-    std::optional<Json>
-    catalog_page(std::string_view field, const Catalog &catalog,
-                 const Json &params, ProtocolVersion wire_version,
-                 const AuthContext *auth, Select select) const {
+    void configure_catalog(std::size_t items,
+                           std::optional<std::size_t> bytes = std::nullopt) {
+        if (items == 0 || (bytes && *bytes == 0)) {
+            throw std::invalid_argument("Catalog page limits must be positive");
+        }
+        std::unique_lock lock(registry_mutex);
+        if (serving.load() || sealed.load()) {
+            throw std::logic_error(
+                "Configure catalog pagination before serving requests");
+        }
+        catalog_limits.max_items_per_page = items;
+        if (bytes) {
+            catalog_limits.max_bytes_per_page = *bytes;
+        }
+    }
+
+    template <class Catalog, class Select, class Success,
+              class Visible = std::nullptr_t>
+    Json catalog_page(std::string_view field, const Catalog &catalog,
+                      const Json &params, ProtocolVersion wire_version,
+                      const AuthContext *auth, const RequestId &id,
+                      std::string_view cursor_error, Select select,
+                      const Success &success, const Json *capabilities,
+                      Visible visible = nullptr) const {
+        const auto invalid_cursor = [&] {
+            return rpc_error(protocol::write_id(id),
+                             protocol::error_code::invalid_params,
+                             std::string(cursor_error));
+        };
+        const auto over_budget = [&] {
+            return rpc_error(
+                protocol::write_id(id), protocol::error_code::internal_error,
+                "Catalog response exceeds the configured page byte limit");
+        };
+        const auto serialization_error = [&] {
+            return rpc_error(protocol::write_id(id),
+                             protocol::error_code::internal_error,
+                             "Could not serialize MCP response");
+        };
+        const auto size_of =
+            [](const Json &value) -> std::optional<std::size_t> {
+            try {
+                return value.dump().size();
+            } catch (const Json::type_error &) {
+                return std::nullopt;
+            }
+        };
         const auto listing = protocol::read_list_tools(params);
         if (!listing || !protocol::optional_object_member(params, "_meta")) {
-            return std::nullopt;
+            return invalid_cursor();
         }
         auto scopes = auth ? auth->scopes : std::vector<std::string>{};
         std::ranges::sort(scopes);
         scopes.erase(std::unique(scopes.begin(), scopes.end()), scopes.end());
-        const auto partition = Json::array(
-            {field, protocol_version_name(wire_version),
-             auth ? auth->issuer : "", auth ? auth->subject : "", scopes});
+        auto metadata = protocol::catalog_metadata(
+            params.value("_meta", Json::object()));
+        metadata.erase(std::string(protocol::capabilities_key));
+        std::string partition;
+        try {
+            partition = Json::array(
+                {field, protocol_version_name(wire_version), auth != nullptr,
+                 auth ? auth->issuer : "", auth ? auth->subject : "", scopes,
+                 capabilities ? *capabilities : Json::object(), std::move(metadata)})
+                            .dump();
+        } catch (const Json::type_error &) {
+            return invalid_cursor();
+        }
         const auto now = std::chrono::steady_clock::now();
+        const auto outgoing_expiry = now + std::chrono::minutes(5);
+        std::optional<std::chrono::steady_clock::time_point> incoming_expiry;
         auto item = catalog.begin();
         if (listing->cursor) {
             std::scoped_lock lock(cursor_mutex);
@@ -435,50 +960,122 @@ struct Server::Impl {
             if (found == cursors.end() || found->second.expires <= now ||
                 found->second.generation != catalog.size() ||
                 found->second.partition != partition) {
-                return std::nullopt;
+                return invalid_cursor();
             }
             item = catalog.upper_bound(found->second.last_key);
+            incoming_expiry = found->second.expires;
         }
-        auto entries = Json::array();
-        std::string last_key;
-        bool has_more = false;
-        for (; item != catalog.end(); ++item) {
-            const auto &entry = *item->second;
-            if (!detail::permits_scopes(auth, entry.required_scopes)) {
-                continue;
+        const auto wrap_page = [&](Json page) {
+            auto expiry = incoming_expiry;
+            if (page.contains("nextCursor")) {
+                expiry = expiry ? std::min(*expiry, outgoing_expiry)
+                                : outgoing_expiry;
             }
-            if (entries.size() == page_size) {
-                has_more = true;
+            std::optional<std::chrono::milliseconds> ttl_limit;
+            if (expiry) {
+                ttl_limit = std::max(
+                    std::chrono::milliseconds::zero(),
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        *expiry - std::chrono::steady_clock::now()));
+            }
+            return success(std::move(page), "complete", ttl_limit);
+        };
+        Json result{{std::string(field), Json::array()}};
+        const auto budget = catalog_limits.max_bytes_per_page;
+        const auto final_overhead = size_of(wrap_page(result));
+        if (!final_overhead) {
+            return serialization_error();
+        }
+        if (*final_overhead > budget) {
+            return over_budget();
+        }
+        result["nextCursor"] = std::string(detail::random_id_hex_size, '0');
+        const auto continued_overhead = size_of(wrap_page(result));
+        if (!continued_overhead) {
+            return serialization_error();
+        }
+        result.erase("nextCursor");
+        auto &entries = result.at(std::string(field));
+        std::size_t entries_bytes = 0;
+        // Try to finish without a cursor, and keep the prefix that fits one.
+        std::size_t continued_count = 0;
+        std::string last_key;
+        const auto next_visible = [&](auto first) {
+            return std::find_if(
+                first, catalog.end(), [&](const auto &candidate) {
+                    if constexpr (!std::is_same_v<Visible, std::nullptr_t>) {
+                        if (!visible(candidate.second->descriptor)) {
+                            return false;
+                        }
+                    }
+                    return detail::permits_scopes(
+                        auth, candidate.second->required_scopes);
+                });
+        };
+        item = next_visible(item);
+        while (item != catalog.end() &&
+               entries.size() < catalog_limits.max_items_per_page) {
+            const auto next = next_visible(std::next(item));
+            auto descriptor = select(item->second->descriptor);
+            const auto bytes = size_of(descriptor);
+            if (!bytes) {
+                return serialization_error();
+            }
+            const std::size_t comma = entries.empty() ? 0 : 1;
+            const auto remaining = budget - *final_overhead - entries_bytes;
+            if (comma > remaining || *bytes > remaining - comma) {
                 break;
             }
-            entries.push_back(select(entry.descriptor));
-            last_key = item->first;
+            entries.push_back(std::move(descriptor));
+            entries_bytes += comma + *bytes;
+            if (*continued_overhead <= budget &&
+                entries_bytes <= budget - *continued_overhead) {
+                continued_count = entries.size();
+                last_key = item->first;
+            }
+            item = next;
         }
-        Json result{{std::string(field), std::move(entries)}};
-        if (has_more) {
-            std::scoped_lock lock(cursor_mutex);
-            std::erase_if(cursors, [now](const auto &entry) {
-                return entry.second.expires <= now;
-            });
+        if (item != catalog.end()) {
+            if (continued_count == 0) {
+                return over_budget();
+            }
+            auto &array = entries.get_ref<Json::array_t &>();
+            array.resize(continued_count);
+            CatalogCursor cursor{std::move(last_key), catalog.size(),
+                                 std::move(partition),
+                                 outgoing_expiry};
             constexpr std::size_t max_cursors = 1024;
-            if (cursors.size() == max_cursors) {
+            constexpr std::size_t max_cursor_bytes = 16 * detail::default_message_bytes;
+            const auto bytes = cursor.stored_bytes();
+            if (bytes > max_cursor_bytes) {
+                return rpc_error(protocol::write_id(id),
+                                 protocol::error_code::invalid_params,
+                                 "Catalog cursor context exceeds the byte limit");
+            }
+            std::scoped_lock lock(cursor_mutex);
+            std::erase_if(cursors, [&](const auto &entry) {
+                if (entry.second.expires > now) {
+                    return false;
+                }
+                cursor_bytes -= entry.second.stored_bytes();
+                return true;
+            });
+            while (cursors.size() == max_cursors ||
+                   bytes > max_cursor_bytes - cursor_bytes) {
                 const auto oldest = std::ranges::min_element(
                     cursors, {},
                     [](const auto &entry) { return entry.second.expires; });
+                cursor_bytes -= oldest->second.stored_bytes();
                 cursors.erase(oldest);
             }
             const auto token = detail::random_id();
-            if (!cursors
-                     .emplace(token,
-                              CatalogCursor{std::move(last_key), catalog.size(),
-                                            partition,
-                                            now + std::chrono::minutes(5)})
-                     .second) {
+            if (!cursors.emplace(token, std::move(cursor)).second) {
                 throw std::runtime_error("Catalog cursor collision");
             }
+            cursor_bytes += bytes;
             result["nextCursor"] = token;
         }
-        return result;
+        return wrap_page(std::move(result));
     }
 
     // Published under registry_mutex after the last possible insertion.
@@ -504,18 +1101,19 @@ Server::Server(Server &&) noexcept = default;
 Server &Server::operator=(Server &&) noexcept = default;
 
 void Server::set_catalog_page_size(std::size_t size) {
-    if (size == 0) {
-        throw std::invalid_argument("Catalog page size must be positive");
-    }
-    std::unique_lock lock(impl_->registry_mutex);
-    if (impl_->serving.load() || impl_->sealed.load()) {
-        throw std::logic_error(
-            "Configure catalog pagination before serving requests");
-    }
-    impl_->page_size = size;
+    impl_->configure_catalog(size);
+}
+
+void Server::set_catalog_limits(CatalogLimits limits) {
+    impl_->configure_catalog(limits.max_items_per_page,
+                             limits.max_bytes_per_page);
 }
 
 void Server::enable_tasks(std::shared_ptr<TaskStore> store) {
+    enable_task_storage(std::move(store));
+}
+
+void Server::enable_task_storage(std::shared_ptr<TaskStorage> store) {
     if (!store) {
         throw std::invalid_argument("A task store is required");
     }
@@ -527,15 +1125,189 @@ void Server::enable_tasks(std::shared_ptr<TaskStore> store) {
     impl_->tasks = std::move(store);
 }
 
+void Server::enable_subscriptions(SubscriptionOptions options) {
+    if (!options.max_active || !options.max_pending_events ||
+        !options.max_pending_bytes || !options.max_resource_uris) {
+        throw std::invalid_argument("Subscription limits must be positive");
+    }
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Configure subscriptions before serving");
+    }
+    impl_->subscriptions_options = options;
+}
+
+void Server::register_extension(std::string id, Json settings) {
+    if (id.empty() || id == protocol::tasks_extension || !settings.is_object()) {
+        throw std::invalid_argument("Invalid server extension ID or settings");
+    }
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Register extensions before serving");
+    }
+    if (!impl_->extensions.emplace(std::move(id), std::move(settings)).second) {
+        throw std::invalid_argument("Server extension is already registered");
+    }
+}
+
+void Server::enable_logging() {
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Configure logging before serving");
+    }
+    impl_->logging = true;
+}
+
+void Server::set_cache_hint(CacheOperation operation, CacheHint hint) {
+    if (hint.ttl.count() < 0 ||
+        (hint.scope != CacheScope::private_ && hint.scope != CacheScope::public_) ||
+        operation < CacheOperation::discover || operation > CacheOperation::read_resource) {
+        throw std::invalid_argument("Invalid MCP cache hint");
+    }
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Configure cache hints before serving");
+    }
+    impl_->cache_hints.insert_or_assign(operation, hint);
+}
+
+void Server::set_request_observer(RequestObserver observer) {
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Configure the request observer before serving");
+    }
+    impl_->request_observer.swap(observer);
+    // An old callback can release host-owned state outside the registry lock.
+    lock.unlock();
+}
+
+void Server::notify_tools_changed() const {
+    impl_->publish_subscription("notifications/tools/list_changed",
+                                "toolsListChanged");
+}
+
+void Server::notify_prompts_changed() const {
+    impl_->publish_subscription("notifications/prompts/list_changed",
+                                "promptsListChanged");
+}
+
+void Server::notify_resources_changed() const {
+    impl_->publish_subscription("notifications/resources/list_changed",
+                                "resourcesListChanged");
+}
+
+void Server::notify_resource_updated(std::string_view uri) const {
+    impl_->publish_subscription("notifications/resources/updated",
+                                "resourceSubscriptions", uri);
+}
+
+void Server::prepare_legacy_subscriptions(Session &session) const {
+    if (impl_->subscriptions_options && impl_->has_resources()) {
+        auto stream = std::make_shared<Impl::Subscription>();
+        stream->limits = *impl_->subscriptions_options;
+        session.legacy_subscriptions = std::move(stream);
+    }
+}
+
+void Server::close_legacy_subscriptions(const Session &session) const {
+    const auto &stream = session.legacy_subscriptions;
+    if (!stream) {
+        return;
+    }
+    std::scoped_lock lock(impl_->subscriptions_mutex, stream->mutex);
+    stream->close_legacy();
+    std::erase_if(impl_->legacy_subscriptions, [&](const auto &entry) {
+        const auto active = entry.lock();
+        return !active || active == stream;
+    });
+}
+
+bool Server::take_legacy_notification(const Session &session, Json &notification,
+                                      const AuthContext *auth) const {
+    notification = nullptr;
+    if (detail::identity_expired(auth) || !matches_legacy_identity(session, auth)) {
+        return false;
+    }
+    const auto &stream = session.legacy_subscriptions;
+    if (!stream) {
+        return false;
+    }
+    std::scoped_lock lock(impl_->subscriptions_mutex, stream->mutex);
+    if (impl_->subscriptions_closed || stream->closed) {
+        return false;
+    }
+    while (!stream->pending.empty()) {
+        auto [note, bytes] = std::move(stream->pending.front());
+        stream->pending.pop_front();
+        stream->pending_bytes -= bytes;
+        const auto &uri = note.at("params").at("uri").get_ref<const std::string &>();
+        if (impl_->can_read_subscription_resource(uri, auth)) {
+            notification = std::move(note);
+            break;
+        }
+    }
+    return true;
+}
+
+void Server::close_subscriptions() const {
+    std::scoped_lock lock(impl_->subscriptions_mutex);
+    impl_->subscriptions_closed = true;
+    for (const auto &stream : impl_->subscriptions) {
+        std::scoped_lock stream_lock(stream->mutex);
+        stream->close();
+    }
+    for (const auto &entry : impl_->legacy_subscriptions) {
+        if (const auto stream = entry.lock()) {
+            std::scoped_lock stream_lock(stream->mutex);
+            stream->close_legacy();
+        }
+    }
+    impl_->legacy_subscriptions.clear();
+}
+
 Server &Server::add_task_tool(std::string name, std::string description,
                               Json input_schema, TaskStarter start,
                               std::vector<std::string> required_scopes,
                               ToolDefinition::ContextHandler fallback,
                               std::optional<std::chrono::milliseconds> ttl) {
+    return add_interactive_task_tool(
+        std::move(name), std::move(description), std::move(input_schema),
+        {}, std::move(start), std::move(required_scopes), std::move(fallback), ttl);
+}
+
+Server &Server::add_interactive_task_tool(
+    std::string name, std::string description, Json input_schema,
+    TaskInput input_stage, TaskStarter start,
+    std::vector<std::string> required_scopes,
+    ToolDefinition::ContextHandler fallback,
+    std::optional<std::chrono::milliseconds> ttl) {
     if (!start) {
         throw std::invalid_argument("Missing task starter");
     }
-    std::shared_ptr<TaskStore> store;
+    auto tool = ToolDefinition::contextual(
+        std::move(name), std::move(input_schema), std::move(fallback));
+    auto prepare = [start = std::move(start), input_stage = std::move(input_stage)](
+                       const RequestContext &context, const Json &arguments)
+                       mutable -> TaskPreparation {
+        if (input_stage) {
+            if (auto request = input_stage(context, arguments)) {
+                return std::move(*request);
+            }
+        }
+        return PreparedTask{[&start, &arguments](TaskHandle task, const RequestContext &ctx) {
+            start(std::move(task), ctx, arguments);
+        }};
+    };
+    return register_task_tool(
+        std::move(tool).description(std::move(description)), std::move(prepare),
+        std::move(required_scopes), ttl);
+}
+
+Server &
+Server::register_task_tool(ToolDefinition tool, PrepareTask prepare,
+                           std::vector<std::string> required_scopes,
+                           std::optional<std::chrono::milliseconds> ttl) {
+    std::shared_ptr<TaskStorage> store;
     {
         std::shared_lock lock(impl_->registry_mutex);
         store = impl_->tasks;
@@ -544,10 +1316,10 @@ Server &Server::add_task_tool(std::string name, std::string description,
         throw std::logic_error(
             "Configure a task store before registering task tools");
     }
-    auto handler =
-        [store, ttl, scopes = required_scopes, start = std::move(start),
-         fallback = std::move(fallback)](const RequestContext &context,
-                                         const Json &arguments) mutable {
+    tool.handler_ =
+        [store, ttl, scopes = required_scopes, prepare = std::move(prepare),
+         fallback = std::move(tool.handler_)](const RequestContext &context,
+                                              const Json &arguments) mutable {
             if (!context.client_capabilities ||
                 !protocol::supports_tasks(*context.client_capabilities)) {
                 if (fallback) {
@@ -555,10 +1327,22 @@ Server &Server::add_task_tool(std::string name, std::string description,
                 }
                 throw TaskCapabilityRequired{};
             }
+            auto preparation = prepare(context, arguments);
+            if (auto *request = std::get_if<InputRequired>(&preparation)) {
+                return ToolResult::input_required(std::move(*request));
+            }
+            if (context.stop_token.stop_requested()) {
+                throw std::runtime_error("Task start cancelled");
+            }
             auto task = store->create(context.auth, scopes, ttl);
-            auto seed = store->snapshot(task);
+            auto seed = task.snapshot();
+            if (!protocol::valid_task(seed, false)) {
+                throw std::runtime_error("Task provider returned an invalid snapshot");
+            }
             try {
-                start(task, context, arguments);
+                auto task_context = context;
+                task_context.progress_reporter = {};
+                std::get<PreparedTask>(preparation)(task, task_context);
             } catch (const ToolError &error) {
                 (void)task.complete(ToolResult::error(error.what()));
             } catch (...) {
@@ -567,16 +1351,30 @@ Server &Server::add_task_tool(std::string name, std::string description,
             }
             return ToolResult::deferred(std::move(seed));
         };
-    auto tool = ToolDefinition::contextual(
-        std::move(name), std::move(input_schema), std::move(handler));
     for (auto &scope : required_scopes) {
         tool.require_scope(std::move(scope));
     }
-    return add_tool(std::move(tool).description(std::move(description)));
+    return add_tool(std::move(tool));
 }
 
 Server &Server::add_raw_prompt(PromptDescriptor descriptor,
                                PromptHandler render,
+                               std::vector<std::string> required_scopes) {
+    if (!render) {
+        throw std::invalid_argument("Prompt requires a handler");
+    }
+    return add_interactive_prompt(
+        std::move(descriptor),
+        [render = std::move(render)](const RequestContext &context,
+                                     const Json &arguments) mutable {
+            return render(context, arguments);
+        },
+        std::move(required_scopes));
+}
+
+Server &
+Server::add_interactive_prompt(PromptDescriptor descriptor,
+                               InteractivePromptHandler render,
                                std::vector<std::string> required_scopes) {
     if (descriptor.name.empty() || !render) {
         throw std::invalid_argument("Prompt requires a name and handler");
@@ -632,6 +1430,21 @@ Server &Server::add_raw_prompt(PromptDescriptor descriptor,
 
 Server &Server::add_resource(ResourceLink descriptor, ResourceReader read,
                              std::vector<std::string> required_scopes) {
+    if (!read) {
+        throw std::invalid_argument("Resource requires a reader");
+    }
+    return add_interactive_resource(
+        std::move(descriptor),
+        [read = std::move(read)](const RequestContext &context) mutable {
+            return read(context);
+        },
+        std::move(required_scopes));
+}
+
+Server &
+Server::add_interactive_resource(ResourceLink descriptor,
+                                 InteractiveResourceReader read,
+                                 std::vector<std::string> required_scopes) {
     if (descriptor.name.empty() || descriptor.uri.empty() || !read) {
         throw std::invalid_argument("Resource requires a name, URI and reader");
     }
@@ -657,6 +1470,22 @@ Server &
 Server::add_resource_template(ResourceTemplate descriptor,
                               ResourceTemplateReader read,
                               std::vector<std::string> required_scopes) {
+    if (!read) {
+        throw std::invalid_argument("Resource template requires a reader");
+    }
+    return add_interactive_resource_template(
+        std::move(descriptor),
+        [read = std::move(read)](const RequestContext &context,
+                                 std::string_view uri,
+                                 const Json &arguments) mutable {
+            return read(context, uri, arguments);
+        },
+        std::move(required_scopes));
+}
+
+Server &Server::add_interactive_resource_template(
+    ResourceTemplate descriptor, InteractiveResourceTemplateReader read,
+    std::vector<std::string> required_scopes) {
     if (descriptor.name.empty() || !read) {
         throw std::invalid_argument(
             "Resource template requires a name and reader");
@@ -780,6 +1609,8 @@ Server &Server::register_tools(std::span<ToolDefinition> tools) {
             .input_schema = std::move(tool.input_),
             .output_schema = std::move(tool.output_),
             .annotations = std::move(tool.annotations_),
+            .icons = std::move(tool.icons_),
+            .metadata = std::move(tool.metadata_),
             .legacy_value_envelope = tool.legacy_value_envelope_,
             .raw_legacy_schema = std::move(raw_legacy_schema),
         };
@@ -787,7 +1618,9 @@ Server &Server::register_tools(std::span<ToolDefinition> tools) {
                          std::make_unique<Impl::Entry>(
                              std::move(descriptor), std::move(tool.handler_),
                              tool.execution_,
-                             std::move(tool.required_scopes_)));
+                             std::move(tool.required_scopes_),
+                             std::move(tool.required_client_capabilities_),
+                             std::move(tool.required_client_extensions_)));
     }
 
     std::unique_lock lock(impl_->registry_mutex);
@@ -869,7 +1702,83 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
 std::optional<Json> Server::dispatch(Session &session, const Json &request,
                                      std::stop_token stop_token,
                                      const AuthContext *auth) const {
+    return dispatch(session, request, std::move(stop_token), auth, {});
+}
+
+std::optional<Json> Server::dispatch(Session &session, const Json &request,
+                                     std::stop_token stop_token,
+                                     const AuthContext *auth,
+                                     NotificationSink notify) const {
     begin_serving();
+    if (!impl_->request_observer) {
+        return dispatch_message(session, request, std::move(stop_token), auth,
+                                std::move(notify));
+    }
+    const auto envelope = protocol::read_envelope(request);
+    const auto *call = std::get_if<protocol::Request>(&envelope);
+    if (!call) {
+        return dispatch_message(session, request, std::move(stop_token), auth,
+                                std::move(notify));
+    }
+    const auto &[method, name, params] = call->operation;
+    const auto meta = params.find("_meta");
+    const bool modern = method == protocol::Method::discover ||
+                        (meta != params.end() && meta->contains(protocol::version_key));
+    const bool known = method != protocol::Method::unknown ||
+                       name == "logging/setLevel" ||
+                       name == "resources/subscribe" || name == "resources/unsubscribe";
+    RequestObservation event{
+        .method = known ? name : "unknown",
+        .version = modern ? ProtocolVersion::v2026_07_28 : session.version,
+        .elapsed = {},
+        .outcome = RequestOutcome::internal_error,
+    };
+    const auto started = std::chrono::steady_clock::now();
+    const auto report = [&] {
+        event.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started);
+        event.stop_requested = stop_token.stop_requested();
+        try {
+            impl_->request_observer(event);
+        } catch (...) {
+            // Observability must not alter the protocol exchange.
+        }
+    };
+    std::optional<Json> response;
+    try {
+        response = dispatch_message(session, request, stop_token, auth,
+                                    std::move(notify));
+    } catch (...) {
+        report();
+        throw;
+    }
+    if (!response) {
+        event.outcome = RequestOutcome::no_response;
+    } else if (const auto error = response->find("error"); error != response->end()) {
+        event.outcome = RequestOutcome::protocol_error;
+        event.rpc_error_code = error->at("code").get<std::int64_t>();
+    } else {
+        const auto &result = response->at("result");
+        const auto type = result.find("resultType");
+        const auto failed = result.find("isError");
+        if (type != result.end() && *type == "input_required") {
+            event.outcome = RequestOutcome::input_required;
+        } else if (type != result.end() && *type == "task") {
+            event.outcome = RequestOutcome::task;
+        } else if (failed != result.end() && *failed == true) {
+            event.outcome = RequestOutcome::tool_error;
+        } else {
+            event.outcome = RequestOutcome::complete;
+        }
+    }
+    report();
+    return response;
+}
+
+std::optional<Json> Server::dispatch_message(Session &session, const Json &request,
+                                            std::stop_token stop_token,
+                                            const AuthContext *auth,
+                                            NotificationSink notify) const {
     const auto message = protocol::read_envelope(request);
     if (const auto *error = std::get_if<protocol::RpcError>(&message)) {
         return rpc_error(error->id ? protocol::write_id(*error->id)
@@ -878,7 +1787,9 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
     }
     if (const auto *notification =
             std::get_if<protocol::Notification>(&message)) {
-        if (notification->operation.method == protocol::Method::initialized &&
+        if (!detail::identity_expired(auth) &&
+            matches_legacy_identity(session, auth) &&
+            notification->operation.method == protocol::Method::initialized &&
             notification->operation.params.is_object() &&
             session.phase == Session::Phase::initialized) {
             session.phase = Session::Phase::ready;
@@ -895,6 +1806,12 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
     const auto fail = [&id](int code, std::string message) {
         return rpc_error(protocol::write_id(id), code, std::move(message));
     };
+    if (detail::identity_expired(auth)) {
+        return fail(-32000, "MCP identity expired");
+    }
+    if (!matches_legacy_identity(session, auth)) {
+        return fail(-32001, "MCP session identity does not match");
+    }
     if (!params.is_object()) {
         return fail(detail::protocol::error_code::invalid_params,
                     "params must be an object");
@@ -905,6 +1822,7 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         (meta != params.end() && meta->contains(protocol::version_key));
     const Json *capabilities = nullptr;
     const Json *client_info = nullptr;
+    std::optional<LogLevel> requested_log_level;
     if (modern) {
         if (session.phase != Session::Phase::fresh) {
             return fail(detail::protocol::error_code::invalid_request,
@@ -953,17 +1871,34 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
             }
             client_info = &*info;
         }
+        if (const auto level = meta->find(protocol::log_level_key);
+            level != meta->end()) {
+            if (!level->is_string() ||
+                !(requested_log_level =
+                      protocol::read_log_level(level->get_ref<const std::string &>()))) {
+                return fail(protocol::error_code::invalid_params,
+                            "Invalid request logging level");
+            }
+        }
     }
-    const auto success = [&](Json result, std::string_view type = "complete") {
+    const auto operation = modern ? cache_operation(method) : std::nullopt;
+    CacheHint hint;
+    if (operation) {
+        if (const auto configured = impl_->cache_hints.find(*operation);
+            configured != impl_->cache_hints.end()) {
+            hint = adjust_cache_hint(configured->second, auth, params);
+        }
+    }
+    const auto success = [&](Json result, std::string_view type = "complete",
+                             std::optional<std::chrono::milliseconds> ttl_limit =
+                                 std::nullopt) {
         if (modern) {
-            if (method == protocol::Method::discover ||
-                method == protocol::Method::list_tools ||
-                method == protocol::Method::list_prompts ||
-                method == protocol::Method::list_resources ||
-                method == protocol::Method::list_resource_templates ||
-                method == protocol::Method::read_resource) {
-                result.emplace("ttlMs", 0);
-                result.emplace("cacheScope", "private");
+            if (operation && type == "complete") {
+                const auto ttl = ttl_limit ? std::min(hint.ttl, *ttl_limit)
+                                           : hint.ttl;
+                result.emplace("ttlMs", ttl.count());
+                result.emplace("cacheScope",
+                               hint.scope == CacheScope::public_ ? "public" : "private");
             }
             result.get_ref<Json::object_t &>().insert_or_assign("resultType",
                                                                 type);
@@ -977,9 +1912,14 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
     };
     if (method == protocol::Method::discover) {
         Json advertised{{"tools", Json::object()}};
+        if (impl_->logging) {
+            advertised.emplace("logging", Json::object());
+        }
+        if (!impl_->extensions.empty()) {
+            advertised.emplace("extensions", impl_->extensions);
+        }
         if (impl_->tasks) {
-            advertised.emplace("extensions",
-                               protocol::task_capabilities().at("extensions"));
+            advertised["extensions"][protocol::tasks_extension] = Json::object();
         }
         if (!impl_->prompts.empty()) {
             advertised.emplace("prompts", Json::object());
@@ -990,10 +1930,105 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         if (impl_->has_resources()) {
             advertised.emplace("resources", Json::object());
         }
+        if (session.can_listen && impl_->subscriptions_options) {
+            advertised["tools"]["listChanged"] = true;
+            if (advertised.contains("prompts")) {
+                advertised["prompts"]["listChanged"] = true;
+            }
+            if (advertised.contains("resources")) {
+                advertised["resources"] = {{"listChanged", true},
+                                           {"subscribe", true}};
+            }
+        }
         return success({
             {"supportedVersions", protocol::supported_versions()},
             {"capabilities", std::move(advertised)},
         });
+    }
+    if (method == protocol::Method::listen) {
+        if (!modern || !session.can_listen || !impl_->subscriptions_options ||
+            !notify) {
+            return fail(protocol::error_code::method_not_found,
+                        "Subscriptions are unavailable on this transport");
+        }
+        const auto &limits = *impl_->subscriptions_options;
+        const auto filter = params.find("notifications");
+        if (filter == params.end() || !protocol::valid_subscription_filter(
+                                          *filter, limits.max_resource_uris)) {
+            return fail(protocol::error_code::invalid_params,
+                        "Invalid subscription filter");
+        }
+        auto stream = std::make_shared<Impl::Subscription>();
+        stream->limits = limits;
+        stream->id = protocol::write_id(id);
+        stream->filter = impl_->subscription_filter(*filter, session, auth);
+        stream->expires = auth ? auth->expires_at : std::nullopt;
+        auto ack = protocol::write_notification(
+            "notifications/subscriptions/acknowledged");
+        const Json meta{{protocol::subscription_id_key, stream->id}};
+        ack["params"] = {{"_meta", meta}, {"notifications", stream->filter}};
+        if (ack.dump().size() > limits.max_pending_bytes) {
+            return fail(protocol::error_code::invalid_params,
+                        "Subscription acknowledgment exceeds the configured "
+                        "byte limit");
+        }
+        {
+            std::scoped_lock lock(impl_->subscriptions_mutex);
+            if (impl_->subscriptions_closed) {
+                return fail(protocol::error_code::internal_error,
+                            "Subscriptions have been closed");
+            }
+            if (!impl_->subscription_capacity_available(limits.max_active)) {
+                return fail(protocol::error_code::internal_error,
+                            "Subscription capacity exhausted");
+            }
+            impl_->subscriptions.push_back(stream);
+        }
+        const Impl::SubscriptionRegistration registration{*impl_, stream};
+        if (stop_token.stop_requested() ||
+            (stream->expires &&
+             *stream->expires <= std::chrono::system_clock::now())) {
+            return std::nullopt;
+        }
+        if (!notify(ack)) {
+            return fail(protocol::error_code::internal_error,
+                        "Could not send subscription acknowledgment");
+        }
+        while (auto note = stream->next(stop_token)) {
+            if (session.authorize_subscription) {
+                try {
+                    if (!session.authorize_subscription()) {
+                        break;
+                    }
+                } catch (...) {
+                    // Treat provider failure as revocation.
+                    break;
+                }
+            }
+            if (const auto *uri = protocol::read_string(note->at("params"), "uri")) {
+                try {
+                    if (!impl_->can_read_subscription_resource(*uri, auth) ||
+                        (session.authorize_subscription_resource &&
+                         !session.authorize_subscription_resource(*uri))) {
+                        continue;
+                    }
+                } catch (...) {
+                    continue;
+                }
+            }
+            if (stop_token.stop_requested() ||
+                (stream->expires &&
+                 *stream->expires <= std::chrono::system_clock::now()) ||
+                !notify(*note)) {
+                return std::nullopt;
+            }
+        }
+        if (stop_token.stop_requested() ||
+            (stream->expires &&
+             *stream->expires <= std::chrono::system_clock::now())) {
+            return std::nullopt;
+        }
+        return success({{"_meta", meta}});
     }
     if (!modern && method == protocol::Method::ping) {
         return protocol::write_success(id, Json::object());
@@ -1010,18 +2045,25 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                         "capabilities and clientInfo");
         }
         const auto version = ProtocolVersion::v2025_11_25;
-        auto reply = protocol::write_success(
-            id, protocol::write_result(protocol::InitializeResult{
-                    .version = version,
-                    .capabilities =
-                        {
-                            .tools = protocol::ToolsCapability{false},
-                            .resources = impl_->has_resources(),
-                            .prompts = !impl_->prompts.empty(),
-                            .completions = impl_->has_completions,
-                        },
-                    .server = {.name = impl_->name, .version = impl_->version},
-                }));
+        auto result = protocol::write_result(protocol::InitializeResult{
+            .version = version,
+            .capabilities = {
+                .tools = protocol::ToolsCapability{false},
+                .resources = impl_->has_resources(),
+                .prompts = !impl_->prompts.empty(),
+                .completions = impl_->has_completions,
+                .logging = impl_->logging,
+                .resource_subscriptions = static_cast<bool>(session.legacy_subscriptions),
+            },
+            .server = {.name = impl_->name, .version = impl_->version},
+        });
+        if (!impl_->extensions.empty()) {
+            result["capabilities"]["extensions"] = impl_->extensions;
+        }
+        auto reply = protocol::write_success(id, std::move(result));
+        session.legacy_client_capabilities = initialize->capabilities.advertised;
+        session.legacy_identity = Session::LegacyIdentity{
+            auth != nullptr, auth ? auth->issuer : "", auth ? auth->subject : ""};
         session.version = version;
         session.phase = Session::Phase::initialized;
         return reply;
@@ -1029,6 +2071,76 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
     if (!modern && session.phase != Session::Phase::ready) {
         return fail(detail::protocol::error_code::resource_not_found,
                     "Complete initialize and notifications/initialized first");
+    }
+    if (!modern) {
+        capabilities = &session.legacy_client_capabilities;
+    }
+    if (!modern && session.legacy_subscriptions &&
+        (method_name == "resources/subscribe" ||
+         method_name == "resources/unsubscribe")) {
+        const auto *uri = protocol::read_string(params, "uri");
+        if (!uri || uri->empty() ||
+            !protocol::optional_object_member(params, "_meta")) {
+            return fail(protocol::error_code::invalid_params,
+                        "Invalid resource subscription");
+        }
+        const bool subscribe = method_name == "resources/subscribe";
+        if (subscribe &&
+            (!impl_->can_read_subscription_resource(*uri, auth) ||
+             (session.authorize_subscription_resource &&
+              !session.authorize_subscription_resource(*uri)))) {
+            return fail(protocol::error_code::resource_not_found,
+                        "Resource not found");
+        }
+        const auto &stream = session.legacy_subscriptions;
+        std::scoped_lock lock(impl_->subscriptions_mutex, stream->mutex);
+        auto &uris = stream->legacy_uris;
+        const auto existing = std::ranges::find(uris, *uri);
+        if (!subscribe) {
+            if (existing != uris.end()) {
+                stream->filter_bytes -= uri->size();
+                uris.erase(existing);
+                std::erase_if(stream->pending, [&](const auto &frame) {
+                    if (frame.first.at("params").at("uri") != *uri) {
+                        return false;
+                    }
+                    stream->pending_bytes -= frame.second;
+                    return true;
+                });
+            }
+            return success(Json::object());
+        }
+        if (impl_->subscriptions_closed || stream->closed) {
+            return fail(protocol::error_code::internal_error,
+                        "Subscriptions have been closed");
+        }
+        if (existing == uris.end()) {
+            if (uris.size() >= stream->limits.max_resource_uris ||
+                uri->size() > stream->limits.max_pending_bytes - stream->filter_bytes) {
+                return fail(protocol::error_code::invalid_params,
+                            "Resource subscription limit reached");
+            }
+            if (uris.empty()) {
+                if (!impl_->subscription_capacity_available(stream->limits.max_active)) {
+                    return fail(protocol::error_code::internal_error,
+                                "Subscription capacity exhausted");
+                }
+                impl_->legacy_subscriptions.push_back(stream);
+            }
+            uris.emplace_back(*uri);
+            stream->filter_bytes += uri->size();
+        }
+        return success(Json::object());
+    }
+    if (!modern && impl_->logging && method_name == "logging/setLevel") {
+        const auto *level = protocol::read_string(params, "level");
+        const auto parsed = level ? protocol::read_log_level(*level) : std::nullopt;
+        if (!parsed) {
+            return fail(protocol::error_code::invalid_params,
+                        "Invalid logging level");
+        }
+        session.log_level = *parsed;
+        return protocol::write_success(id, Json::object());
     }
     const auto missing_tasks = [&] {
         if (!modern) {
@@ -1043,6 +2155,13 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                     });
         return error;
     };
+    const auto missing_input_capability = [&](Json required) {
+        auto error = fail(protocol::error_code::missing_capability,
+                          "Missing required client capability");
+        error.at("error")["data"] = {
+            {"requiredCapabilities", std::move(required)}};
+        return error;
+    };
     if (modern && impl_->tasks &&
         (method == protocol::Method::get_task ||
          method == protocol::Method::update_task ||
@@ -1055,20 +2174,33 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
             return fail(detail::protocol::error_code::invalid_params,
                         "Missing taskId");
         }
-        if (method == protocol::Method::get_task) {
-            if (auto snapshot = impl_->tasks->get(*task_id, auth)) {
-                return success(std::move(*snapshot));
+        try {
+            if (method == protocol::Method::get_task) {
+                if (auto snapshot = impl_->tasks->get(*task_id, auth)) {
+                    if (!protocol::valid_task(*snapshot, true) ||
+                        snapshot->at("taskId") != *task_id) {
+                        return fail(protocol::error_code::internal_error,
+                                    "Task provider returned an invalid snapshot");
+                    }
+                    return success(std::move(*snapshot));
+                }
+            } else if (method == protocol::Method::cancel_task) {
+                if (impl_->tasks->cancel(*task_id, auth)) {
+                    return success(Json::object());
+                }
+            } else {
+                const auto responses = params.find("inputResponses");
+                if (responses != params.end() && responses->is_object() &&
+                    std::ranges::all_of(*responses, [](const Json &response) {
+                        return response.is_object();
+                    }) &&
+                    impl_->tasks->update(*task_id, *responses, auth)) {
+                    return success(Json::object());
+                }
             }
-        } else if (method == protocol::Method::cancel_task) {
-            if (impl_->tasks->cancel(*task_id, auth)) {
-                return success(Json::object());
-            }
-        } else {
-            const auto responses = params.find("inputResponses");
-            if (responses != params.end() &&
-                impl_->tasks->update(*task_id, *responses, auth)) {
-                return success(Json::object());
-            }
+        } catch (...) {
+            return fail(protocol::error_code::internal_error,
+                        "Task provider failed");
         }
         return fail(detail::protocol::error_code::invalid_params,
                     "Invalid task request or unknown taskId");
@@ -1080,16 +2212,35 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         if (!impl_->sealed.load(std::memory_order_acquire)) {
             lock.lock();
         }
-        auto page = impl_->catalog_page(
-            "tools", impl_->tools, params, wire_version, auth,
-            [wire_version](const auto &descriptor) {
-                return protocol::write_tool(descriptor, wire_version);
+        const bool apps_supported = capabilities && apps::supports(*capabilities);
+        return impl_->catalog_page(
+            "tools", impl_->tools, params, wire_version, auth, id,
+            "Invalid tool catalog cursor",
+            [wire_version, apps_supported](const auto &descriptor) {
+                auto tool = protocol::write_tool(descriptor, wire_version);
+                if (!apps_supported) {
+                    const auto metadata = tool.find("_meta");
+                    if (metadata != tool.end() && metadata->erase("ui") &&
+                        metadata->empty()) {
+                        tool.erase(metadata);
+                    }
+                }
+                return tool;
+            },
+            success, capabilities, [apps_supported](const auto &descriptor) {
+                if (apps_supported || !descriptor.metadata) {
+                    return true;
+                }
+                const auto ui = descriptor.metadata->find("ui");
+                if (ui == descriptor.metadata->end()) {
+                    return true;
+                }
+                const auto visibility = ui->find("visibility");
+                return visibility == ui->end() || !visibility->is_array() ||
+                       std::ranges::any_of(*visibility, [](const Json &entry) {
+                           return entry == "model";
+                       });
             });
-        if (!page) {
-            return fail(protocol::error_code::invalid_params,
-                        "Invalid tool catalog cursor");
-        }
-        return success(std::move(*page));
     }
     Json app_meta;
     if (modern && (method == protocol::Method::complete ||
@@ -1102,7 +2253,28 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
     if (modern) {
         visible_meta = &app_meta;
     }
-    const RequestContext context{
+    RequestProgress progress;
+    const auto log_level =
+        impl_->logging ? (modern ? requested_log_level : session.log_level)
+                       : std::nullopt;
+    bool report_progress = false;
+    if (notify && meta != params.end() && meta->is_object()) {
+        const auto token = meta->find("progressToken");
+        if (token != meta->end() && protocol::read_id(*token)) {
+            progress.state = std::make_shared<ProgressState>();
+            progress.state->token = *token;
+            report_progress = true;
+        }
+    }
+    if (notify && log_level && !progress.state) {
+        progress.state = std::make_shared<ProgressState>();
+    }
+    if (progress.state) {
+        progress.state->sink = std::move(notify);
+        progress.state->stop = stop_token;
+        progress.state->log_level = log_level;
+    }
+    RequestContext context{
         .id = id,
         .version = modern ? ProtocolVersion::v2026_07_28 : session.version,
         .metadata = visible_meta,
@@ -1110,6 +2282,93 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         .client_capabilities = capabilities,
         .client_info = client_info,
         .auth = auth,
+        .trace = meta != params.end() && meta->is_object()
+                     ? detail::trace::read(*meta) : std::nullopt,
+    };
+    if (report_progress) {
+        context.progress_reporter =
+            [state = std::weak_ptr<ProgressState>(progress.state)](
+                double value, std::optional<double> total,
+                std::string_view message) {
+                if (auto current = state.lock()) {
+                    return current->report(value, total, message);
+                }
+                return false;
+            };
+    }
+    if (progress.state && log_level) {
+        context.log_reporter =
+            [state = std::weak_ptr<ProgressState>(progress.state)](
+                LogLevel level, const Json &data, std::string_view logger) {
+                if (auto current = state.lock()) {
+                    return current->log(level, data, logger);
+                }
+                return false;
+            };
+    }
+    const auto resume_input =
+        [&](std::string_view name, const Json &arguments,
+            std::optional<Impl::ResumedInput> &resumed) -> std::optional<Json> {
+        const auto token = params.find("requestState");
+        const auto answers = params.find("inputResponses");
+        if (token != params.end() || answers != params.end()) {
+            if (!modern || token == params.end() || !token->is_string() ||
+                token->get_ref<const std::string &>().size() !=
+                    detail::random_id_hex_size ||
+                (answers != params.end() && !answers->is_object())) {
+                return fail(protocol::error_code::invalid_params,
+                            "Invalid input continuation");
+            }
+            if (context.stop_token.stop_requested()) {
+                return fail(protocol::error_code::internal_error,
+                            "Request cancelled");
+            }
+            resumed = impl_->resume_input_round(
+                token->get_ref<const std::string &>(), method, name, arguments,
+                app_meta, auth,
+                answers == params.end() ? protocol::empty_object() : *answers,
+                capabilities);
+            if (!resumed) {
+                return fail(protocol::error_code::invalid_params,
+                            "Invalid input continuation");
+            }
+            if (!resumed->missing_capabilities.empty()) {
+                return missing_input_capability(std::move(resumed->missing_capabilities));
+            }
+            if (!resumed->pending.empty()) {
+                return success({{"requestState", *token},
+                                {"inputRequests", std::move(resumed->pending)}},
+                               "input_required");
+            }
+            context.request_state = &resumed->state;
+            context.input_responses = &resumed->answers;
+        }
+        return std::nullopt;
+    };
+    const auto publish_input = [&](std::string_view name, const Json &arguments,
+                                   Json requests, const Json &state) {
+        if (!modern) {
+            return fail(protocol::error_code::invalid_params,
+                        "Operation requires modern elicitation");
+        }
+        auto missing =
+            protocol::missing_input_capabilities(requests, capabilities);
+        if (!missing.empty()) {
+            return missing_input_capability(std::move(missing));
+        }
+        if (context.stop_token.stop_requested()) {
+            return fail(protocol::error_code::internal_error,
+                        "Request cancelled");
+        }
+        const auto next = impl_->start_input_round(method, name, arguments,
+                                                   app_meta, auth, requests, state);
+        if (!next) {
+            return fail(protocol::error_code::internal_error,
+                        "Could not store input continuation");
+        }
+        return success(
+            {{"requestState", *next}, {"inputRequests", std::move(requests)}},
+            "input_required");
     };
     if (method == protocol::Method::complete && impl_->has_completions) {
         const auto request = protocol::read_completion_request(params);
@@ -1130,6 +2389,10 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                 return success(protocol::write_completion_result({}));
             }
             std::scoped_lock lock(entry.mutex);
+            if (context.stop_token.stop_requested()) {
+                return fail(protocol::error_code::internal_error,
+                            "Request cancelled");
+            }
             return success(protocol::write_completion_result(
                 handler->second(context, request->value, request->context)));
         };
@@ -1159,13 +2422,9 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         }
     }
     if (method == protocol::Method::list_prompts && !impl_->prompts.empty()) {
-        auto page = impl_->catalog_page("prompts", impl_->prompts, params,
-                                        wire_version, auth, std::identity{});
-        if (!page) {
-            return fail(protocol::error_code::invalid_params,
-                        "Invalid prompt catalog cursor");
-        }
-        return success(std::move(*page));
+        return impl_->catalog_page(
+            "prompts", impl_->prompts, params, wire_version, auth, id,
+            "Invalid prompt catalog cursor", std::identity{}, success, capabilities);
     }
     if (method == protocol::Method::get_prompt && !impl_->prompts.empty()) {
         const auto *name = protocol::read_string(params, "name");
@@ -1174,12 +2433,6 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
             !protocol::optional_object_member(params, "arguments")) {
             return fail(protocol::error_code::invalid_params,
                         "Invalid prompts/get parameters");
-        }
-        if (modern && (params.contains("requestState") ||
-                       params.contains("inputResponses"))) {
-            return fail(
-                protocol::error_code::invalid_params,
-                "This prompt does not accept multi-round-trip requests");
         }
         const auto entry = impl_->prompts.find(*name);
         if (entry == impl_->prompts.end() ||
@@ -1197,11 +2450,26 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
                         "descriptor");
         }
         try {
-            PromptResult result;
+            std::optional<Impl::ResumedInput> resumed;
+            if (auto response = resume_input(*name, arguments, resumed)) {
+                return response;
+            }
+            InteractiveResult<PromptResult> rendered;
             {
                 std::scoped_lock lock(prompt.mutex);
-                result = prompt.render(context, arguments);
+                if (context.stop_token.stop_requested()) {
+                    return fail(protocol::error_code::internal_error,
+                                "Request cancelled");
+                }
+                rendered = prompt.render(context, arguments);
             }
+            if (auto *required = std::get_if<InputRequired>(&rendered)) {
+                return publish_input(
+                    *name, arguments,
+                    protocol::write_input_requests(*required),
+                    required->state);
+            }
+            auto &result = std::get<PromptResult>(rendered);
             auto messages = Json::array();
             for (const auto &message : result.messages) {
                 const auto *role =
@@ -1225,24 +2493,16 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         }
     }
     if (method == protocol::Method::list_resources && impl_->has_resources()) {
-        auto page = impl_->catalog_page("resources", impl_->resources, params,
-                                        wire_version, auth, std::identity{});
-        if (!page) {
-            return fail(protocol::error_code::invalid_params,
-                        "Invalid resource catalog cursor");
-        }
-        return success(std::move(*page));
+        return impl_->catalog_page(
+            "resources", impl_->resources, params, wire_version, auth, id,
+            "Invalid resource catalog cursor", std::identity{}, success, capabilities);
     }
     if (method == protocol::Method::list_resource_templates &&
         impl_->has_resources()) {
-        auto page =
-            impl_->catalog_page("resourceTemplates", impl_->resource_templates,
-                                params, wire_version, auth, std::identity{});
-        if (!page) {
-            return fail(protocol::error_code::invalid_params,
-                        "Invalid resource template catalog cursor");
-        }
-        return success(std::move(*page));
+        return impl_->catalog_page(
+            "resourceTemplates", impl_->resource_templates, params,
+            wire_version, auth, id, "Invalid resource template catalog cursor",
+            std::identity{}, success, capabilities);
     }
     if (method == protocol::Method::read_resource && impl_->has_resources()) {
         const auto *uri = protocol::read_string(params, "uri");
@@ -1260,9 +2520,29 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
             return error;
         };
         const auto render = [&](auto &entry, auto &&reader) {
+            const auto &arguments = protocol::empty_object();
+            std::optional<Impl::ResumedInput> resumed;
+            if (auto response = resume_input(*uri, arguments, resumed)) {
+                return *response;
+            }
+            InteractiveResult<std::vector<ResourceContents>> rendered;
+            {
+                std::scoped_lock lock(entry.mutex);
+                if (context.stop_token.stop_requested()) {
+                    return fail(protocol::error_code::internal_error,
+                                "Request cancelled");
+                }
+                rendered = reader();
+            }
+            if (auto *required = std::get_if<InputRequired>(&rendered)) {
+                return publish_input(
+                    *uri, arguments,
+                    protocol::write_input_requests(*required),
+                    required->state);
+            }
             auto contents = Json::array();
-            std::scoped_lock lock(entry.mutex);
-            for (const auto &value : reader()) {
+            for (const auto &value :
+                 std::get<std::vector<ResourceContents>>(rendered)) {
                 contents.push_back(protocol::write_resource_contents(value));
             }
             return success({{"contents", std::move(contents)}});
@@ -1304,19 +2584,103 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
         }
     }
     if (method == protocol::Method::call_tool) {
+        if (!modern && params.contains("task")) {
+            return fail(detail::protocol::error_code::invalid_params,
+                        "Legacy task parameters are unsupported");
+        }
         const auto invocation = protocol::read_call_tool(params);
         if (!invocation) {
             return fail(detail::protocol::error_code::invalid_params,
                         "tools/call requires name and optional object "
-                        "arguments and _meta; tasks unsupported");
+                        "arguments and _meta");
         }
         auto *entry = impl_->find_tool(invocation->name);
         if (entry == nullptr || !entry->permits(auth)) {
             return fail(detail::protocol::error_code::invalid_params,
                         "Unknown tool: " + std::string(invocation->name));
         }
+        if (!entry->required_client_capabilities.empty() && !modern) {
+            return fail(protocol::error_code::invalid_params,
+                        "Tool requires per-request client capabilities");
+        }
+        if (!entry->required_client_capabilities.empty() ||
+            !entry->required_client_extensions.empty()) {
+            auto missing = Json::object();
+            for (const auto &required : entry->required_client_capabilities) {
+                const auto value = capabilities->find(required);
+                if (value == capabilities->end() || !value->is_object()) {
+                    missing.emplace(required, Json::object());
+                }
+            }
+            const auto extensions = capabilities->find("extensions");
+            const auto &settings =
+                extensions != capabilities->end() && extensions->is_object()
+                    ? *extensions : protocol::empty_object();
+            for (const auto &id : entry->required_client_extensions) {
+                const auto value = settings.find(id);
+                if (value == settings.end() || !value->is_object()) {
+                    missing["extensions"][id] = Json::object();
+                }
+            }
+            if (!missing.empty()) {
+                auto error = fail(modern ? protocol::error_code::missing_capability
+                                         : protocol::error_code::invalid_params,
+                                  "Missing required client capability");
+                error.at("error")["data"] =
+                    {{"requiredCapabilities", std::move(missing)}};
+                return error;
+            }
+        }
         try {
+            std::optional<Impl::ResumedInput> resumed;
+            if (auto response = resume_input(invocation->name,
+                                             invocation->arguments, resumed)) {
+                return response;
+            }
             auto result = entry->invoke(context, invocation->arguments);
+            Json legacy_answers;
+            Json legacy_state;
+            for (unsigned round = 0;
+                 !modern && session.legacy_input_exchange && result.state_ &&
+                 result.state_->input_requests; ++round) {
+                const auto &requests = *result.state_->input_requests;
+                if (round >= 10 || context.stop_token.stop_requested() ||
+                    !protocol::missing_input_capabilities(requests, capabilities).empty()) {
+                    return success(ToolResult::error(
+                        "Legacy client input is unavailable").to_wire());
+                }
+                auto answers = Json::object();
+                for (const auto &[key, request] : requests.items()) {
+                    const auto &method = request.at("method").get_ref<const std::string &>();
+                    const auto params = request.find("params");
+                    if (method == "elicitation/create" && params->at("mode") == "url") {
+                        return success(ToolResult::error(
+                            "URL elicitation requires the modern protocol").to_wire());
+                    }
+                    auto answer = session.legacy_input_exchange(
+                        method, params == request.end() ? protocol::empty_object()
+                                                        : *params,
+                        context.stop_token);
+                    if (!answer || !protocol::valid_input_answer(request, *answer)) {
+                        return success(ToolResult::error(
+                            "Legacy client input did not complete").to_wire());
+                    }
+                    answers.emplace(key, std::move(*answer));
+                }
+                legacy_answers = std::move(answers);
+                legacy_state = std::move(result.state_->input_state);
+                context.input_responses = &legacy_answers;
+                context.request_state = &legacy_state;
+                if (context.stop_token.stop_requested()) {
+                    return success(ToolResult::error("Request cancelled").to_wire());
+                }
+                result = entry->invoke(context, invocation->arguments);
+            }
+            if (result.state_ && result.state_->input_requests) {
+                return publish_input(invocation->name, invocation->arguments,
+                                     *result.state_->input_requests,
+                                     result.state_->input_state);
+            }
             if (result.state_ && result.state_->task) {
                 return success(*result.state_->task, "task");
             }
@@ -1326,8 +2690,15 @@ std::optional<Json> Server::dispatch(Session &session, const Json &request,
             }
             if (!modern && entry->descriptor.raw_legacy_schema &&
                 result.state_ && result.state_->structured) {
-                result = ToolResult::structured(
-                    Json{{"value", *result.state_->structured}});
+                Json wrapped{{"value", *result.state_->structured}};
+                if (result.state_->has_supplied_content) {
+                    auto content = result.content();
+                    content.emplace_back(TextContent{wrapped.dump()});
+                    result = ToolResult::from_content(
+                        std::move(content), std::move(wrapped), wire_version);
+                } else {
+                    result = ToolResult::structured(std::move(wrapped));
+                }
             }
             auto wire = std::move(result).to_wire();
             if (!modern && wire.contains("structuredContent") &&

@@ -193,7 +193,9 @@ que valide a credencial e retorne `AuthContext` com emissor e sujeito, ou
 callback e limita o acesso a loopback. O modo `Remote` exige autenticação,
 `allowed_hosts` e uma declaração de TLS direto ou de terminação TLS por proxy
 com `trusted_proxy_peers` explícitos. O consumidor continua responsável pelo
-listener e pela implantação TLS. Para Bearer estático com rotação, inclua
+listener e pela implantação TLS. Para TLS direto, o SDK exige uma build com
+OpenSSL e um listener `httplib::SSLServer` válido ao montar o endpoint.
+Para Bearer estático com rotação, inclua
 `<mcp/http_bearer.hpp>`, vincule `OpenSSL::Crypto` e atribua ao callback o
 resultado de `mcp::auth::bearer_token(token, identity)`. As cópias do provider
 compartilham a credencial atualizada por `rotate`. Use `.require_scope()`
@@ -212,12 +214,21 @@ mount alongside the example's `/health` route.
 
 ### Paginação e prompts no cliente
 
-O servidor pagina tools, resources e prompts em ambas as revisões.
-`Server::set_catalog_page_size(size)` configura o limite antes de servir
-requisições (100 por padrão). Passe o `nextCursor` da resposta como `cursor`
+O servidor pagina tools, resources, Resource Templates e prompts em ambas as revisões.
+Antes de servir requisições, use `Server::set_catalog_limits({100, 512 * 1024})`
+ou combine `catalog_args::MaxItemsPerPage` e `MaxBytesPerPage`. O orçamento de bytes
+mede a resposta JSON-RPC compacta em UTF-8, incluindo envelope e cursor.
+Quando um descritor não cabe sozinho, a listagem retorna erro JSON-RPC.
+`Server::set_catalog_page_size(size)` altera somente o limite de itens
+(100 por padrão). Passe o `nextCursor` da resposta como `cursor`
 na próxima chamada da mesma listagem. Os cursores expiram em cinco
-minutos, são vinculados à identidade e são invalidados se o catálogo
-mudar. Reinicie a listagem se um cursor for rejeitado.
+minutos e são vinculados à identidade, aos scopes, às capabilities e
+aos metadados de aplicação da primeira página. Mudanças no catálogo
+também os invalidam. O servidor pode descartar cursores antigos quando
+atinge seu limite de entradas ou bytes. Em MCP 2026-07-28, o TTL de
+cache de uma página que usa ou emite um cursor fica limitado ao tempo
+restante de validade dos cursores. Reinicie a listagem se um cursor
+for rejeitado.
 
 O cliente C++ oferece `Client::list_prompts(cursor)` e
 `Client::get_prompt(name, arguments)`, preservando os campos da resposta.
@@ -256,18 +267,471 @@ auto result = client.complete({
 });
 ```
 
+### Configuração de transportes
+
+```cpp
+mcp::HttpTransport transport{
+    server,
+    mcp::http_args::LocalOnly{},
+    mcp::http_args::AllowedHosts{"localhost:8080"},
+    mcp::http_args::Authenticate{provider}};
+```
+
+Os modificadores de HTTP e stdio preenchem `HttpOptions` e `StdioOptions`
+da esquerda para a direita. As duas formas passam pela mesma validação.
+Os modificadores incluídos substituem o valor anterior de cada campo
+que configuram. `TrustedProxy` configura a opção de TLS e a lista de peers
+do proxy. Para configuração própria, receba o struct correspondente por
+referência mutável e retorne `void`.
+
+```cpp
+mcp::run_stdio(server, mcp::stdio_args::MaxConcurrentRequests{4});
+```
+
+Um host que já autenticou o peer pode passar um `AuthContext` em
+`StdioOptions::identity` ou usar `mcp::stdio_args::Identity{identity}`.
+A identidade vale para aquele stream. Ela é usada nas verificações de
+scope e de propriedade de Tasks. Se houver expiração, o servidor verifica
+o prazo antes de cada dispatch, inclusive nas requisições enfileiradas.
+Operações já iniciadas preservam o cancelamento cooperativo. O host é
+responsável por autenticar a origem antes de fornecer a identidade.
+Transportes próprios que chamam `Server::dispatch` diretamente também
+têm a expiração do `AuthContext` verificada antes da operação. Em
+MCP 2025-11-25, o dispatcher vincula a sessão ao issuer e ao subject
+do `initialize`, ou ao modo anônimo quando o host não fornece identidade.
+Os scopes são avaliados em cada requisição.
+
+O host também pode definir `StdioOptions::authorize` ou usar
+`mcp::stdio_args::Authorize` para decidir por requisição. O callback
+recebe a identidade fornecida pelo host, ou um ponteiro nulo para um
+stream anônimo, e o envelope JSON-RPC. Uma decisão negativa impede o
+dispatch. Uma exceção resulta em erro interno sem expor detalhes do
+provedor. A política pode ser chamada em workers diferentes e precisa
+ser segura para uso concorrente quando o pool está habilitado.
+
+`StdioOptions::executor` ou `mcp::stdio_args::Executor` permite usar o
+executor do host. Configure também `max_concurrent_requests` com um
+valor positivo. O limite inclui as requisições aceitas que ainda estão
+na fila do host. O executor recebe trabalho sem locks internos do
+runtime e retorna `true` ao aceitar ou `false` ao rejeitar. Se executar
+inline, o leitor fica ocupado até o callback retornar.
+
+Ao encerrar a entrada, o runtime deixa de iniciar trabalho agendado,
+sinaliza o cancelamento das operações em execução e aguarda essas
+operações antes de retornar. O host pode descartar o trabalho pendente ou
+executar depois as funções que já estavam em sua fila. Uma falha de
+escrita também fecha a admissão e sinaliza os workers, mesmo enquanto
+a entrada continua bloqueada. Se o stream pertence ao host, o retorno
+de `run_stdio` ainda depende de a leitura desbloquear.
+
+### Modificadores de registro
+
+```cpp
+server.add_tool(
+    mcp::make_tool<GetProjectContract>(get_project),
+    mcp::tool_args::RequireScope{"project:read"},
+    mcp::tool_args::ReadOnly{},
+    mcp::tool_args::Concurrent{});
+```
+
+`Server::add_tool` e `ToolGroup::add` aceitam modificadores que recebem
+`ToolDefinition&` e retornam `void`. Eles são aplicados da esquerda para a
+direita antes do registro. `RequireScope` acumula requisitos. Título,
+descrição, ícones, metadados e política de execução substituem o valor
+anterior. Cada modificador de annotation altera seu próprio campo.
+Annotations descrevem a ferramenta. A autorização usa os scopes e as
+políticas do host. `tool_args::RequireScope` também pode ser passado ao
+registrar Prompts, resources e Resource Templates, incluindo variantes
+interativas. Vários modificadores acumulam scopes na mesma lista usada
+pela forma posicional. Esses registros também aceitam modificadores
+que recebem o descritor e retornam `void`. `Title` e `Description` valem
+para os três descritores. `Icons` vale para Prompts e resources, e
+`Metadata` preenche o campo `_meta` dos resources.
+
+Antes de servir, `Server::register_extension(id, settings)` publica a
+capability de uma extensão implementada pelo host. Ela aparece em
+`initialize` no protocolo legado e em `server/discover` no moderno.
+Tasks continuam configuradas pela API de Tasks.
+
+Antes de conectar, use `Client::set_client_extensions()` para anunciar
+um mapa de IDs de extensão e seus objetos de configuração. O cliente
+envia esse mapa no `initialize` legado ou nas capabilities padrão por
+requisição moderna. Na revisão moderna, `RequestCapabilities` continua
+podendo substituir os padrões para uma chamada.
+
+Para exigir uma extensão ao executar uma tool, use
+`tool_args::RequireClientExtension{id}`. O servidor verifica o anúncio
+do cliente no handshake legado ou na própria chamada moderna.
+A autorização continua sendo aplicada pelas políticas e scopes da operação.
+
+### Opções por chamada
+
+Chamadas tipadas, `BoundTool` e operações de Resources, Prompts,
+Completion e Tasks aceitam `CallOptions` ou modificadores. Chamadas
+dinâmicas síncronas e assíncronas também aceitam as duas formas.
+`client.bind<Input, Output>(name, ...)` aceita opções para a busca no
+catálogo. O prazo e o limite de bytes abrangem todas as páginas dessa
+busca. As chamadas posteriores pelo `BoundTool` recebem suas próprias
+opções. Quando o transporte consulta o catálogo antes de uma chamada,
+essa consulta usa os metadados, as capabilities por requisição, o prazo
+e o orçamento de resposta da própria chamada.
+
+```cpp
+using namespace std::chrono_literals;
+
+auto result = client.call<GetProjectContract>(
+    arguments, mcp::call_args::Timeout{5s},
+    mcp::call_args::StopToken{stop_source.get_token()});
+```
+
+Um modificador próprio recebe `mcp::CallOptions&` e retorna `void`.
+Os modificadores recebem uma configuração local, na ordem dos argumentos.
+`Timeout`, `Deadline` e `StopToken` substituem o valor anterior do seu
+campo. Quando há timeout e deadline, vale o prazo que expirar primeiro. A
+composição acontece antes de iniciar a chamada, inclusive nas chamadas
+assíncronas, e permite modificadores móveis e de cópia desabilitada.
+
+Use `mcp::call_args::MaxResponseSize{bytes}` ou
+`CallOptions::max_response_bytes` para limitar os bytes recebidos pela
+chamada, incluindo notificações e rodadas MRTR. O limite é cumulativo
+para as requisições do mesmo método do cliente, como a travessia de um
+catálogo. Em HTTP, conta bytes do corpo, inclusive o framing SSE. Em
+stdio, conta os bytes de cada mensagem JSON até o delimitador de linha.
+Transportes customizados podem contabilizar no leitor. Quando não o
+fazem, o cliente usa o tamanho do JSON serializado após o recebimento.
+O limite por chamada se soma aos limites do transporte e o excesso
+gera `CallError::Kind::response_too_large`.
+
+Use `mcp::call_args::Metadata` para enviar um objeto de metadados da
+aplicação em `_meta` nas duas revisões. O cliente rejeita chaves
+reservadas pelo protocolo antes de enviar a chamada.
+`mcp::call_args::OnNotification` recebe o envelope JSON das notificações
+encontradas durante a chamada e pode ser combinado com os callbacks tipados
+de progresso e log. O callback é síncrono, deve retornar sem reentrar no
+mesmo cliente e suas exceções são isoladas da chamada.
+
+No MCP `2026-07-28`, `mcp::call_args::RequestCapabilities` ou
+`CallOptions::request_capabilities` substitui as capabilities configuradas
+por `Client::set_request_capabilities` para a operação. Um objeto vazio
+suprime os defaults. O SDK complementa esse objeto com as capabilities
+dos callbacks instalados para a chamada e com a extensão de Tasks quando
+a operação a negocia. No MCP `2025-11-25`, as capabilities são
+negociadas na inicialização.
+
+Em chamadas dinâmicas, `param` codifica o valor imediatamente e possui
+o nome e o JSON resultante. `params` reúne os parâmetros em um objeto.
+Nomes vazios e duplicados são rejeitados, inclusive quando um valor
+duplicado seria omitido. `std::optional` vazio e `presence<T>` ausente
+omitem o campo. Passe `nullptr`, um JSON nulo ou `presence<T>{nullptr}`
+para enviar `null` explicitamente.
+
+```cpp
+auto result = client.call_dynamic(
+    "parameter.set_value",
+    mcp::params(mcp::param("parameter", parameter_id), mcp::param("value", 900)),
+    mcp::call_args::Timeout{5s});
+```
+
+### Erros de domínio
+
+Uma tool tipada pode retornar `std::expected<Output, Error>`.
+Especialize `tool_error_traits<Error>` com `message(error)` e,
+opcionalmente, `details(error)` retornando `mcp::ToolErrorDetails`.
+Para uma tool dinâmica ou uma Task, passe os mesmos dados explicitamente
+em `ToolResult::error(message, details)`.
+
+O resultado mantém `isError` e um bloco de texto. O código de domínio,
+o caminho opcional e os dados escolhidos pela aplicação seguem em
+`_meta["io.github.fabio3rs.libmcp-cxx/toolError"]`, fora do schema de
+sucesso. Em C++, use `CallError::tool_error_details()` para ler esses
+dados. As exceções inesperadas continuam usando a mensagem genérica.
+
+### Validade de catálogos e recursos
+
+No MCP `2026-07-28`, use
+`Server::set_cache_hint(operation, {.ttl = duration, .scope = scope})`
+antes de servir para anunciar a validade de resultados completos de
+descoberta, listagem e leitura de recursos. O default é TTL zero e scope
+privado. O host só deve escolher scope público quando o resultado for
+compartilhável entre clientes. Respostas vinculadas a uma identidade
+permanecem privadas e o TTL é limitado pela expiração da credencial.
+Resultados de leituras retomadas por MRTR usam TTL zero.
+
+O cliente expõe o aviso em `ToolListPage::cache_hint` e em
+`read_cache_hint(result)` para resultados JSON. A aplicação decide se
+e onde armazena os resultados. Respostas legadas não incluem esses campos.
+[MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog).
+
+### Tracing
+
+Use `mcp::call_args::Trace{context}` ou `CallOptions::trace` para enviar
+`traceparent`, `tracestate` e `baggage` em `_meta`. O handler lê os
+campos validados em `RequestContext::trace`. Essa projeção descarta campos
+inválidos, e aceita `tracestate` apenas junto com um
+`traceparent` válido. O host continua responsável por criar spans e
+escolher quais dados de `baggage` podem cruzar o transporte.
+Para baggage, o SDK aceita até 64 membros e 8192 bytes.
+[MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic#_meta).
+
+### Métricas do dispatcher
+
+Configure `Server::set_request_observer(callback)` antes de servir.
+O callback recebe o método MCP, a revisão, a duração, o desfecho, o
+código JSON-RPC quando existe e o estado do stop token. O evento contém
+apenas dados do dispatcher. Rejeições feitas pelo transporte, antes
+do dispatch, ficam fora dessa medição.
+
+O callback executa na thread que despachou a requisição. Pode executar
+simultaneamente em várias threads e deve copiar os campos que guardar
+além do callback. Exceções do observador são isoladas. O host pode encaminhar
+as medições ao backend que já usa.
+
+### Logging em MCP
+
+Ative `Server::enable_logging()` antes de atender requisições. O cliente
+define o nível mínimo da sessão com `logging/setLevel`. Durante uma
+operação, `RequestContext::log(level, data, logger)` emite uma notificação
+estruturada em stdio ou no stream HTTP daquela requisição. O método devolve
+`false` quando a notificação é filtrada ou a requisição já terminou.
+No cliente C++, use `Client::set_log_level()` e passe
+`mcp::call_args::OnLog` à chamada para receber mensagens tipadas.
+Em MCP 2026-07-28, passe o nível na própria chamada, por exemplo,
+`mcp::call_args::OnLog{callback, mcp::LogLevel::Warning}`. Também é
+possível combinar `OnLog{callback}` e `call_args::LogLevel{level}` em
+qualquer ordem. `call_args::LogLevel{std::nullopt}` limpa o nível. Sem nível
+na requisição, o servidor moderno suprime os logs dessa operação.
+Esse mecanismo está depreciado na revisão moderna.
+
+### Chamadas stdio simultâneas
+
+Em um transporte stdio por descritores POSIX nonblocking ou handles Windows
+overlapped, defina `StdioOptions::max_parallel_client_requests` ou passe
+`mcp::stdio_args::MaxParallelClientRequests{limite}` ao construir o transporte. `Client::call_async` e sua variante tipada compartilham os mesmos
+pipes e o leitor correlaciona respostas pelo ID numérico JSON-RPC e progresso
+pelo `progressToken`. Respostas sem um ID numérico em voo são descartadas.
+O limite vale para chamadas assíncronas em voo, e `max_in_flight_bytes`
+limita os frames recebidos que aguardam consumo.
+Um único coordenador deve iniciar chamadas e fechar o cliente. Os descritores
+ou handles emprestados devem permanecer abertos até o encerramento do cliente
+e de suas operações.
+
+Notificações e requisições do servidor sem correlação são entregues
+apenas quando há um único pedido aguardando resposta. Para
+operações legadas que dependem de requisições reversas, use uma chamada
+por vez. O adaptador para `std::istream` e `std::ostream` continua síncrono.
+
 ### Chamadas HTTP simultâneas
 
+Em MCP 2026-07-28, `HttpClientOptions::max_tool_catalog_bytes` limita a
+16 MiB, por padrão, a soma dos descritores de tools serializados em uma
+travessia paginada. Uma primeira página válida reinicia essa contagem.
+O limite por resposta continua em `HttpClientOptions::max_body_bytes`.
+O cliente reutiliza os schemas enquanto as capabilities e os metadados
+de aplicação da chamada corresponderem aos usados para consultar o
+catálogo. Campos de progresso, tracing e logging podem variar entre
+chamadas com o mesmo catálogo.
+
 Crie `HttpClientTransport` com uma factory de conexões e invoque
-`Client::call_async` após conectar. Cada chamada usa uma conexão própria,
+`Client::call_async` ou `Client::call_async<Contract>` após conectar.
+A forma tipada devolve um `std::future<TypedCallResult<Output>>` e aplica
+o mesmo decoder da chamada síncrona. Cada chamada usa uma conexão própria,
 com IDs únicos no cliente lógico, e aceita `CallOptions`. A factory deve
 sempre usar o mesmo endpoint e a mesma política de credenciais e TLS.
 `HttpClientOptions::max_async_requests` limita as chamadas assíncronas
 em voo. Use um único coordenador para iniciar chamadas e fechar o cliente.
+Mantenha os futures até as operações terminarem. Descartar o último future
+de uma chamada em execução pode bloquear.
+`Client` também aceita um `ClientExecutor` no construtor. O executor
+recebe uma função, retorna `true` ao aceitar e pode executá-la inline ou
+colocá-la em sua fila. Nesse modo, descartar o future não espera a tarefa.
+Com esse executor, `Client::call_async_then` e
+`Client::call_async_then<Contract>` entregam um `CallOutcome<T>` ao callback.
+Passe `CallOptions` ou os modificadores da chamada, como `Timeout` e
+`StopToken`, depois do callback.
+O resultado é uma variante com o valor da operação ou um `std::exception_ptr`.
+A conclusão pode ocorrer inline, na tarefa agendada ou na thread que cancela
+uma chamada em fila. Para atualizar uma interface, encaminhe o resultado ao
+event loop da aplicação. O callback não deve reentrar no mesmo cliente.
+Falhas anteriores à submissão são lançadas ao chamador. Exceções do
+callback ficam contidas. O encerramento aguarda as conexões, e um callback
+já iniciado pode continuar após o retorno de `close()`. Cancelar uma
+chamada em fila pode executar o callback antes de retornar de
+`request_stop()` ou de `close()`. Para corrotinas, adapte a conclusão ao
+scheduler da aplicação, que controla a thread e o momento de retomada.
+O limite inclui chamadas em fila. Cancelamento ou `close()` resolve os
+futures das chamadas pendentes mesmo se o executor ainda não tiver
+executado as funções. Com HTTP, a factory abre a conexão na tarefa
+agendada e deve estar preparada para executar em paralelo.
 `Client::close(timeout)` interrompe chamadas em voo, aguarda suas conexões
 e encerra a sessão legada. Se o prazo expirar, a operação retorna `false`
-e pode ser repetida. O prazo de uma chamada individual começa quando ela
-entra em execução.
+e pode ser repetida. Callbacks síncronos do host precisam devolver o
+controle antes que o SDK possa reportar a expiração. Se um deles consumir
+o prazo, o SDK adia o início do encerramento do transporte para a próxima
+tentativa. O prazo de uma chamada individual começa quando ela
+entra em execução, incluindo o tempo gasto na factory de conexão quando
+ela roda na tarefa agendada. Um `Deadline` absoluto é verificado antes de
+chamar essa factory.
+
+### Descoberta OAuth no servidor HTTP
+
+Os modificadores HTTP `ProtectedResource`, `VerifyAccessToken`,
+`RequiredOAuthScopes` e `ValidationCache` configuram a proteção OAuth no
+mesmo `HttpOptions` usado pelo construtor direto.
+
+Em um endpoint HTTPS protegido, configure `HttpOptions::oauth_resource`
+com a URL pública do endpoint, as URLs HTTPS dos authorization servers e,
+opcionalmente, os scopes. O caminho da URL pública deve corresponder ao
+caminho passado para `mount`. Use URLs canônicas com caminho simples, sem
+query, fragmento ou segmentos relativos.
+
+O transporte publica o documento em
+`/.well-known/oauth-protected-resource` seguido pelo caminho do endpoint.
+A rota de descoberta aceita requisições sem credenciais e aplica a política
+de implantação HTTP. Respostas 401 incluem `resource_metadata` no desafio
+Bearer e podem anunciar `initial_scopes`. Com `HttpOptions::oauth_verify_token`,
+um provider externo valida a autenticidade e o estado ativo do token usando
+JWT/JWKS ou introspecção. O callback devolve `OAuthTokenClaims` e a biblioteca
+confere o issuer contra `authorization_servers`, a audiência contra a URL
+exata do recurso, a expiração obrigatória, o início da validade quando
+presente, o subject e o formato dos scopes. O callback recebe uma view do
+token válida apenas durante a chamada.
+
+O cache de validação fica desabilitado por padrão. Para habilitá-lo,
+configure `HttpOptions::oauth_validation_cache` com TTL positivo, limite de
+entradas e um callback de fingerprint criptográfico. O cache é privado de cada
+transporte e guarda identidades validadas até o TTL ou a expiração do token,
+o que ocorrer primeiro. Falhas voltam ao provedor na próxima chamada e a
+autorização da operação continua sendo avaliada a cada requisição. Escolha
+o TTL de acordo com o prazo tolerável para detectar uma revogação.
+[RFC 7662 §4](https://www.rfc-editor.org/rfc/rfc7662.html#section-4).
+
+Uma operação já admitida recebe o contexto de identidade da requisição.
+Revogar um token ou retirar um scope afeta as próximas operações após a
+revalidação. Se a aplicação precisa interromper trabalho de domínio já
+iniciado, deve sinalizá-lo cooperativamente. Para consultar ou modificar uma
+Task por ID, a nova requisição passa pela autenticação e pela autorização,
+e o store confere o proprietário e os scopes gravados na criação.
+O `TaskStore` também rejeita uma identidade expirada em acessos diretos
+por ID. A validade da credencial limita o acesso, e a Task segue sua
+própria política de cancelamento e expiração.
+
+Como alternativa, `HttpOptions::authenticate` permite que o host faça toda
+a validação da credencial e devolva o `AuthContext`. Configure um único
+provider no endpoint.
+
+Para step-up no servidor, `HttpOptions::oauth_required_scopes` recebe a
+identidade e o envelope de um POST e devolve todos os scopes exigidos para
+a operação. Se algum faltar, o transporte retorna `403` com
+`insufficient_scope` e os scopes exigidos, antes do dispatch.
+`HttpOptions::authorize` é aplicado primeiro e pode negar a operação
+sem revelar scopes.
+
+No cliente HTTP, `401` ou uma recusa HTTP `403` gera
+`HttpAuthorizationError`. Se o `403` carregar um erro JSON-RPC moderno
+válido e não trouxer um desafio `insufficient_scope`, o cliente preserva
+o erro JSON-RPC. A exceção HTTP expõe o status e os desafios Bearer
+analisados, com `resource_metadata`,
+scopes e código de erro quando presentes. Trate as URLs do desafio como
+entrada externa e aplique a política de rede antes de acessá-las.
+Depois de obter novas credenciais, a aplicação decide se deve repetir a
+operação.
+
+Inclua `<mcp/http_oauth.hpp>` para descoberta explícita no cliente.
+`discover_oauth_resource` usa a URL do desafio quando presente ou consulta
+os caminhos well-known. `discover_oauth_authorization_server` aceita um
+emissor anunciado pelo recurso e tenta OAuth Metadata e OpenID Connect
+Discovery na ordem do MCP. O SDK confere os identificadores por igualdade
+exata e rejeita metadados assinados cuja assinatura ele não pode validar.
+
+`OAuthDiscoveryOptions` exige uma política de URLs e um adaptador para
+GET sem credenciais. O adaptador verifica o certificado e o hostname,
+aplica a política aos endereços resolvidos e ao peer efetivo, limita o
+corpo recebido e desabilita redirecionamentos. O SDK também verifica o
+status, o MIME type e o tamanho do documento. As funções retornam
+metadados para a aplicação iniciar a autorização.
+
+`OAuthCodeFlow` cria uma tentativa de Authorization Code com PKCE S256
+para um cliente público com ID conhecido. A aplicação abre
+`authorization_url()` e recebe o callback no redirect URI registrado.
+Use `parse_oauth_code_response()` com a query bruta, sem o prefixo `?`,
+para rejeitar parâmetros duplicados e encaminhar os campos a `exchange()`.
+O SDK vincula o código ao
+estado e ao emissor, inclui o resource indicator tanto na autorização
+quanto na troca e consome a tentativa antes do POST de tokens. A troca
+usa um adaptador fornecido pelo host, com TLS verificado e sem redirects.
+
+O redirect URI pode usar HTTPS ou HTTP em loopback literal. Para o
+hash SHA-256, use a build com OpenSSL ou forneça o callback de uma
+biblioteca criptográfica da aplicação.
+
+`exchange_credentials()` devolve os tokens vinculados ao emissor,
+recurso, client ID e token endpoint usados na troca. Passe o registro
+e os metadados atuais a `refresh_oauth_credentials()`. A função retorna
+um novo registro após uma troca bem-sucedida, preservando o refresh
+token anterior quando a resposta omite esse campo. Se o emissor deixar
+de ser anunciado, ou se o token endpoint mudar, inicie uma nova autorização.
+`OAuthTokenError::invalid_grant()` permite distinguir um grant rejeitado
+de outras falhas HTTP. Em caso de resposta incerta, a biblioteca deixa
+a decisão sobre uma nova autorização com a aplicação.
+
+Para solicitar acesso offline, configure `OAuthCodeOptions::request_offline_access`
+e declare `OAuthPublicClientMetadata::request_refresh` ao preparar o cadastro ou
+o documento do cliente. O SDK inclui `offline_access` na autorização e na
+troca de código somente se o emissor o anunciar. O refresh token, quando
+emitido, é retornado com os demais tokens.
+
+Clientes confidenciais pré-registrados podem fornecer
+`OAuthTokenExchangeOptions::client_secret` na troca do código e no refresh.
+Configure o emissor, o client ID, o endpoint exato e o método do cadastro.
+O método `Basic` usa `post_with_authorization`, enquanto `Post` envia o
+segredo no formulário pelo adaptador `post`. Mantenha o segredo no
+armazenamento seguro da aplicação e use um adaptador TLS sem redirects.
+`register_oauth_confidential_client()` também permite fazer cadastro dinâmico
+legado opt-in com um desses métodos. Persista o registro e o segredo retornado
+no armazenamento seguro. O SDK verifica o método e os redirects confirmados
+pelo emissor e aplica a expiração do segredo quando informada.
+
+Para um desafio `insufficient_scope` do recurso atual, passe o desafio e
+as credenciais a `oauth_step_up_resource()`. O resultado pode ser usado
+em um novo `OAuthCodeFlow` com o emissor original e a união dos scopes
+solicitados anteriormente com os scopes do desafio. Persista
+`OAuthCredentials::requested_scopes` junto das credenciais. A aplicação
+decide quando pedir autorização ao usuário e se pode repetir a operação MCP.
+
+`OAuthCredentialStore` é uma interface para o armazenamento seguro do
+host. A aplicação fornece uma instância por conta, coordena refreshes
+concorrentes e salva os tokens rotacionados.
+
+Em uma build HTTP com OpenSSL, `make_oauth_http_client_transport()`
+cria conexões HTTPS para a URL do recurso na chave. O transporte consulta
+o store antes de cada envio, inclusive nas chamadas paralelas e ao
+encerrar uma sessão legada. Ele recusa credenciais incompatíveis ou
+expiradas e envia o token no header `Authorization`. Redirecionamentos
+ficam desabilitados. O host ainda controla quando renovar a credencial
+e quando repetir uma chamada. No cliente moderno, os descritores do
+catálogo são vinculados à credencial usada para obtê-los. A troca do
+token invalida os schemas em cache, inclusive nos transportes usados
+por chamadas assíncronas. Se o token mudar entre a consulta e o envio
+da tool, a chamada falha localmente antes de enviar a operação.
+Se o recurso OAuth identifica a origem inteira e o MCP atende em outro
+caminho, configure `OAuthHttpClientOptions::endpoint` com a URL HTTPS
+desse endpoint na mesma origem. A chave da credencial continua usando o
+identificador do recurso. No servidor, um recurso de origem inteira
+publica os metadados no caminho `/.well-known/oauth-protected-resource`.
+
+A factory aceita `OAuthHttpClientOptions` ou os modificadores de
+`oauth_http_args` para configurar o transporte, o arquivo de CA e o
+endpoint. Ambas as formas validam o endpoint contra o recurso associado
+à credencial.
+
+`make_oauth_client_metadata_document()` gera o JSON que a aplicação
+publica na própria URL HTTPS. `resolve_oauth_public_client()` usa primeiro
+um cadastro prévio do emissor atual, depois um Client ID Metadata Document
+quando anunciado pelo servidor e, por último, Dynamic Client Registration
+(DCR) quando a aplicação fornece o adaptador POST. DCR envia o tipo de
+aplicação `native` ou `web` e valida os redirect URIs retornados.
+O cadastro pode ser passado a `OAuthCodeFlow`, que confere o emissor e o
+redirect URI antes de gerar a URL de autorização.
 
 ### mTLS opcional do libmcp-cxx
 
@@ -572,7 +1036,9 @@ prompts in both dated revisions. The existing client `initialize(name, version)`
 handshake. Use `connect(ProtocolVersion::v2026_07_28, name, version)` for
 modern discovery or `connect_auto(name, version)` to probe first. On stdio,
 `StdioOptions::discovery_timeout` defaults to three seconds. A silent peer
-then receives one legacy handshake. On modern HTTP, the client looks up a
+then receives one legacy handshake. If a modern discovery error explicitly
+lists the requested revision as supported, the client retries discovery
+once with a fresh request ID. On modern HTTP, the client looks up a
 tool's schema before its first call and mirrors parameters annotated with
 `x-mcp-header` into `Mcp-Param-*` headers. A typed
 integer returned as `{"value":42}` in a legacy session becomes `42` on a
@@ -580,6 +1046,228 @@ modern request. Both decode to the same C++ value. Raw tools can declare a
 scalar or composite output schema and return its semantic value with
 `ToolResult::structured(value, ProtocolVersion::v2026_07_28)`. The registry
 projects that schema and value into the legacy envelope when needed.
+
+### Progresso por requisição
+
+Em um handler, `RequestContext::report_progress(progress, total, message)`
+emite `notifications/progress` quando a requisição traz
+`params._meta.progressToken`. `total` e `message` são opcionais. O retorno
+indica se a atualização foi enviada. O progresso deve aumentar a cada
+atualização e termina com a resposta ou o cancelamento. A escrita usa o
+mesmo fluxo serializado das respostas e respeita o limite de mensagem de
+stdio. No Streamable HTTP, a primeira notificação abre uma resposta SSE
+no próprio POST. Se o handler termina sem emitir progresso, a resposta
+continua sendo JSON. O servidor usa um slot de saída por requisição e
+limita o tamanho de cada evento de progresso a `HttpOptions::max_body_bytes`.
+Se a conexão cair durante o stream, o transporte sinaliza o stop token
+do handler.
+[Progresso em 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/progress)
+e [em 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/progress).
+
+O cliente C++ pode solicitar progresso com `CallOptions::on_progress` ou
+com `mcp::call_args::OnProgress`. Cada chamada gera seu próprio token.
+O callback recebe `ProgressUpdate` em ordem, na thread da chamada
+síncrona ou no worker da chamada assíncrona. No HTTP a entrega ocorre
+à medida que os eventos SSE chegam. O callback deve retornar sem reentrar
+no mesmo cliente. O deadline da chamada continua valendo durante o stream,
+e o limite de resposta HTTP é cumulativo.
+
+Ao configurar o HTTP por modificadores, use `MaxBodyBytes`,
+`MaxSessions` e `SessionTtl` para os limites de corpo e de sessões, e
+`AllowedOrigins` e `Authorize` para as políticas do endpoint.
+Em stdio, `stdio_args::LegacyInputTimeout` configura o prazo de pedidos
+reversos quando o servidor usa seu pool de workers.
+
+O servidor HTTP limita a profundidade do JSON recebido a 64 por padrão.
+Use `HttpOptions::max_json_depth` ou `http_args::MaxJsonDepth` para ajustar
+esse limite por transporte. O parser rejeita mensagens acima do limite
+antes do dispatch.
+
+O servidor Streamable HTTP limita cada corpo JSON-RPC e cada frame SSE
+com `HttpOptions::max_response_bytes` ou `http_args::MaxResponseBytes`.
+Quando a opção é omitida, vale `max_body_bytes`. Se o resultado exceder
+o limite, o transporte tenta devolver um erro JSON-RPC com o mesmo ID.
+Quando nem esse erro cabe, o HTTP responde com corpo vazio ou encerra
+o stream SSE já aberto. Em stdio, `StdioOptions::max_response_bytes` ou
+`stdio_args::MaxResponseBytes` limita cada mensagem enviada pelo servidor,
+sem contar a quebra de linha. O padrão é `max_message_bytes`. Se nem o erro
+JSON-RPC couber, o servidor encerra com status 3, o mesmo usado para falhas
+de escrita.
+
+Com execução concorrente em stdio, `max_in_flight_bytes` ou
+`stdio_args::MaxInFlightBytes` limita a soma dos bytes de entrada das
+requisições admitidas, sem contar os delimitadores de linha. O padrão é
+16 MiB. O limite complementa o número máximo de requisições em voo.
+
+O servidor HTTP admite até 64 operações POST MCP em andamento por
+transporte. Configure `HttpOptions::max_in_flight_requests` ou
+`http_args::MaxInFlightRequests` para ajustar o limite. Streams SSE
+abertos por POST ocupam uma vaga enquanto a operação está em execução. Quando o limite é atingido, novas
+operações recebem HTTP 503. Respostas autenticadas a pedidos reversos
+em sessões legadas ainda podem concluir operações em andamento.
+O cliente C++ reporta HTTP 429 e 503 em POST como
+`CallError::Kind::unavailable`, com o status em `code()`.
+A próxima chamada pode usar o mesmo cliente. O SDK não reenvia o POST.
+GET, DELETE e o listener continuam sob a política de implantação do host.
+
+### Subscriptions em HTTP
+
+Antes de servir, habilite `Server::enable_subscriptions()` para aceitar
+`subscriptions/listen` no Streamable HTTP do MCP `2026-07-28`. O primeiro
+evento do POST SSE confirma os tipos e URIs aceitos. O servidor aplica
+os scopes do recurso e, se configurada, a política HTTP de leitura para
+cada URI. O SDK encerra o stream quando a credencial expira.
+Passe `SubscriptionOptions` ou os modificadores de `subscription_args` a
+`enable_subscriptions` para configurar inscrições ativas, URIs por filtro
+e o orçamento da fila de eventos em itens e bytes. `MaxActive` é um
+limite por servidor, compartilhado por streams modernos e sessões legadas
+com pelo menos uma URI inscrita.
+
+A aplicação publica mudanças com `notify_tools_changed()`,
+`notify_prompts_changed()`, `notify_resources_changed()` e
+`notify_resource_updated(uri)`. `SubscriptionOptions` limita streams
+ativos, URIs por filtro e eventos pendentes por quantidade e bytes.
+Uma fila saturada encerra o stream para que o cliente possa atualizar
+seu catálogo e reinscrever-se. Antes de parar o listener HTTP, chame
+`close_subscriptions()` para concluir os streams e fechar a admissão.
+Antes de cada entrega, a escuta moderna consulta novamente a política
+de autorização do host. Se ela revogar a assinatura, o stream termina.
+Se ela revogar apenas a leitura de um recurso, atualizações desse recurso
+são omitidas, e as outras notificações continuam. A identidade e o prazo
+de validade usados são os que foram autenticados na abertura do stream.
+[Subscriptions no MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions).
+
+No MCP `2025-11-25`, a mesma configuração habilita
+`resources/subscribe` e `resources/unsubscribe` no servidor HTTP. O cliente
+abre um GET SSE autenticado com o ID da sessão negociada para receber
+`notifications/resources/updated`. Cada sessão admite um listener. A fila
+é limitada e a entrega termina quando a sessão ou a credencial expira.
+[Subscriptions no MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/server/resources#subscriptions).
+
+No cliente C++, use `subscribe_resource(uri)` e
+`unsubscribe_resource(uri)` para alterar as assinaturas dessa sessão.
+`listen_resource_updates(callback, options)` abre o GET e entrega eventos
+`ResourceUpdated`. Cancele a escuta com `CallOptions::stop_token` antes
+de voltar a usar o cliente. O encerramento da escuta deixa as assinaturas
+ativas até que sejam removidas ou que a sessão expire.
+
+O cliente C++ expõe `Client::listen(filter, callback, options)`.
+O callback recebe primeiro `SubscriptionAcknowledged` com o filtro aceito,
+seguido de eventos tipados como `ToolsListChanged` e `ResourceUpdated`.
+A chamada ocupa a conexão HTTP até encerrar. Use uma conexão separada
+para outras operações e um `stop_token` para cancelar. A conclusão
+normal retorna `SubscriptionEnd::complete`. O cancelamento local retorna
+`SubscriptionEnd::stopped`. Uma desconexão sem conclusão gera erro.
+Durante a assinatura, o limite de resposta HTTP vale por evento SSE.
+
+### Elicitação via MRTR
+
+Em MCP `2026-07-28`, uma tool pode retornar
+`ToolResult::input_required(forms, state)`. Cada `FormElicitation` identifica
+o formulário, explica a solicitação e fornece seu JSON Schema. O SDK
+mantém o estado da aplicação no servidor e envia um identificador opaco.
+A retomada valida a identidade, o método, o alvo, os argumentos e os
+metadados de aplicação originais. O contexto de tracing pode mudar
+entre rodadas.
+Cada identificador expira após cinco minutos e é consumido antes de
+invocar o handler com todas as respostas. O servidor mantém até 128
+identificadores ativos e limita o estado serializado de cada rodada.
+Respostas parciais retornam apenas os formulários pendentes.
+
+Prompts e recursos podem retornar `InputRequired` como alternativa ao
+resultado final em `InteractiveResult<T>`. Use `interactive_prompt`
+para declarar argumentos tipados, ou `add_interactive_prompt` com um
+descritor dinâmico. Para leitura, use `add_interactive_resource` ou
+`add_interactive_resource_template`. O cliente usa a mesma opção
+`OnElicitation` em `get_prompt`, `read_resource` e chamadas de tools.
+
+O handler retomado recebe `RequestContext::request_state` e
+`RequestContext::input_responses`. A biblioteca valida o envelope de cada
+resposta. Valide os valores do formulário antes de usá-los na operação.
+Formulários servem para dados comuns, como opções ou confirmação. Para
+segredos e credenciais, o protocolo requer elicitação por URL.
+
+No cliente, forneça `CallOptions::on_elicitation` ou
+`mcp::call_args::OnElicitation` para apresentar o formulário e recolher
+uma decisão de aceitar, recusar ou cancelar. O cliente anuncia suporte
+a formulário e repete a chamada com um novo ID e o estado recebido.
+São permitidas até dez rodadas por padrão. O callback pertence à aplicação,
+que fornece a interface de interação. O handler pode retornar
+um resultado alternativo na revisão `2025-11-25`.
+[MRTR](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)
+e [Elicitação](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation).
+
+Para elicitação por URL, inclua uma `UrlElicitation` em
+`InputRequired::urls`. O cliente habilita esse modo com `OnUrlElicitation`,
+cujo callback retorna somente aceitar, recusar ou cancelar. O SDK valida
+a URL HTTPS e entrega o endereço completo à aplicação, sem fazer
+requisição ou abrir o navegador. Antes de navegar, a aplicação deve
+mostrar o endereço completo, identificar o servidor e obter consentimento
+explícito. A página externa deve confirmar que seu usuário é o mesmo que
+iniciou a operação MCP. O handler deve verificar a conclusão externa antes
+de prosseguir. O aceite confirma apenas o consentimento para navegação.
+[Regras de segurança da elicitação por URL](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation#safe-url-handling).
+
+### Resources de MCP Apps
+
+Inclua `<mcp/apps.hpp>` ou use `import mcp`. Use
+`mcp::apps::add_resource` para publicar HTML fornecido pela aplicação
+em uma URI `ui://`, com o MIME da extensão e scopes de leitura.
+A aplicação pode fornecer uma string HTML ou um `mcp::apps::ResourceRenderer`
+que recebe o contexto de cada leitura autorizada. Nos dois casos,
+a metadata do descritor acompanha a resposta.
+`mcp::apps::read_resource` lê HTML e metadados e permite limitar os bytes
+decodificados. CSP, permissões e apresentação são aplicadas pelo host.
+Registre a extensão com `server.register_extension(std::string(mcp::apps::extension_id))`
+e associe a tool ao resource com o modificador
+`mcp::apps::ToolUi{.resource_uri = "ui://example/panel"}`.
+No cliente, anuncie `mcp::apps::client_extensions()` com
+`set_client_extensions` e leia a associação com `mcp::apps::read_tool_ui`.
+Clientes sem a extensão recebem o catálogo sem associações de UI e podem
+chamar as tools visíveis ao modelo para obter o resultado comum, incluindo
+texto e conteúdo estruturado. Use scopes para controlar acesso.
+[Exemplo interativo com o host de referência](examples/mcp_apps/README.md) ·
+[Referência fixada de MCP Apps](docs/SOURCES.md#mcp-apps).
+
+### Conteúdo multimodal
+
+`ImageContent::from_bytes`, `AudioContent::from_bytes` e
+`BlobResourceContents::from_bytes` recebem bytes do formato já produzido
+pela aplicação, como PNG ou WAV. `encoded_size()` mede o campo Base64
+sem o envelope JSON. `decode_bytes(max_bytes)` rejeita Base64 inválido
+com `std::invalid_argument` e verifica o limite do resultado antes de
+alocar, lançando `std::length_error` se necessário.
+[RFC 4648](https://www.rfc-editor.org/rfc/rfc4648.html#section-4).
+
+Uma tool tipada pode retornar `MultimodalResult<T>`, com `T` como tipo
+de saída do contrato. O schema descreve `T` e o cliente tipado continua
+a recebê-lo como `value`. Os blocos de conteúdo permanecem na resposta:
+
+```cpp
+return mcp::multimodal_result(view_metadata)
+    .text("Isometric view")
+    .image(png_bytes, "image/png");
+```
+
+No cliente, `result.content_at(index)` projeta o bloco de uma chamada
+tipada. A ordem e o JSON original continuam disponíveis em `response`.
+Para resources, `client.read_resource_typed(uri, ...)` devolve os itens
+tipados em `contents` e preserva o JSON recebido em `response`.
+Para Prompts, `client.get_prompt_typed(name, arguments, ...)` preserva
+o papel e a ordem de cada mensagem. Se o conteúdo de uma mensagem for
+desconhecido, o campo tipado fica vazio e o JSON permanece em `response`.
+Para respostas dinâmicas, `decode_content(block)` converte um bloco JSON em
+`Content`, e `decode_resource_contents(item)` converte a entrada de
+`resources/read` em `ResourceContents`. Tipos de bloco desconhecidos
+retornam `std::nullopt`, mantendo o JSON original disponível. Blocos
+conhecidos malformados lançam `std::invalid_argument`. Use
+`decode_bytes(max_bytes)` para obter os bytes com um limite de alocação.
+
+Para uma tool dinâmica, use
+`ToolResult::from_content(blocks, structured, version)`.
+Na revisão de 2025, a forma tipada inclui um bloco de texto com o valor
+estruturado serializado. A aplicação continua responsável por gerar ou
+interpretar o formato de mídia.
 
 Register a prompt before serving. The argument names come from `mcp::args`.
 A `std::string` parameter is required. An omitted `std::optional<std::string>`
@@ -617,7 +1305,9 @@ message carries a `Content` block. Clients discover the templates through
   such as name resolution can still delay its return. A raw stdio stream
   does not provide interruptible reads. On POSIX use
   `stdio_client_transport(read_fd, write_fd)` with distinct nonblocking
-  descriptors for interruptible tool calls. After timeout or cancellation
+  descriptors. On Windows, pass distinct byte-mode named pipe `HANDLE`s
+  opened with `FILE_FLAG_OVERLAPPED` on the SDK side. The application
+  owns the pipe handles and the child process. After timeout or cancellation
   during a read, the client attempts a cancellation notification and retires
   that stream. The application owns the descriptors and can reconnect with a
   new transport.
@@ -646,6 +1336,120 @@ handle both a complete result and a task handle. Supply a synchronous
 fallback to `add_task_tool` to support callers without the extension, including
 legacy peers. See the
 [support matrix and transport limits](docs/STATUS.md).
+
+Para armazenamento externo, implemente `TaskStorage` e registre a
+instância com `Server::enable_task_storage(storage)`. A criação devolve
+um `TaskHandle` construído com o `TaskExecution` do provedor. O handle
+continua disponível para conclusão externa, cancelamento cooperativo e
+troca de input. O SDK fornece a representação de um resultado MCP
+completo ao chamar `TaskExecution::complete`.
+
+Use `TaskHandle::request_input(FormElicitation{...})`, ou os tipos
+`UrlElicitation`, `RootsRequest` e `SamplingRequest`, para publicar
+inputs no formato MCP. No armazenamento em memória, uma resposta
+inválida para uma chave pendente rejeita o lote inteiro. Respostas
+parciais válidas mantêm as outras solicitações pendentes, e chaves
+desconhecidas ou já atendidas são ignoradas.
+
+No cliente, passe um snapshot de `get_task()` para
+`answer_task_inputs(snapshot, modifiers...)`. Use os callbacks
+`OnElicitation`, `OnUrlElicitation`, `OnRoots` e `OnSampling` para
+responder aos tipos pendentes. O cliente valida o conjunto antes de
+enviar um único `tasks/update`. A aplicação escolhe quando consultar a
+Task e deve deduplicar os inputs que já apresentou. Para enviar apenas
+algumas respostas, use `update_task`.
+
+O provedor deve aplicar propriedade e scopes em operações por ID, além
+de implementar TTL, cancelamento, sincronização e consumo de respostas
+uma única vez. Use `valid_task_input_response(request, response)` para
+reutilizar a validação dos inputs padrão. As chamadas podem ocorrer em paralelo. `TaskStore`
+continua sendo o armazenamento em memória incluído no SDK.
+
+Tools may declare a top-level capability with
+`ToolDefinition::require_client_capability()` or
+`mcp::tool_args::RequireClientCapability`. MCP 2026-07-28 rejects a missing
+declaration before invoking the tool.
+
+For form elicitation, the SDK checks accepted content against required
+fields, types, lengths, numeric bounds and enum choices before sending
+or resuming the request. Applications can still apply domain validation
+and validate string formats such as email addresses.
+
+The MCP 2026-07-28 compatibility path supports `roots/list` inside MRTR.
+Use `InputRequired::roots` on the server and `mcp::call_args::OnRoots` on
+the client. The host chooses which directories to disclose. The SDK validates
+file URIs without opening or authorizing filesystem paths. Roots is deprecated
+in this revision.
+
+For modern sampling, the server includes a `SamplingRequest` in
+`InputRequired::sampling`. The client handles it with
+`mcp::call_args::OnSampling`, whose callback receives the request key and
+JSON parameters and returns a sampling result. The application controls
+approval and model execution. Tool use and context inclusion require
+explicit callback options. Sampling is deprecated in MCP 2026-07-28.
+
+On MCP 2025-11-25 stdio, install `LegacyInputHandlers` with
+`Client::set_legacy_input_handlers()` before connecting. The client
+advertises the installed form elicitation, roots and sampling handlers
+and answers server requests while waiting for the original RPC result.
+On the stdio server, set a positive `StdioOptions::legacy_input_timeout`
+and enable the built-in worker pool with `max_concurrent_requests`.
+Tools can then return `InputRequired` for a legacy client that advertised
+the relevant capabilities. The server waits up to the configured timeout
+for each reverse request and resumes the tool after validating the reply.
+On the legacy HTTP server, `HttpOptions::legacy_input_timeout` similarly
+opts in to reverse requests on the tool's POST SSE stream. Configure the
+host's HTTP workers to service response POSTs while streams are open.
+`max_legacy_input_streams` bounds concurrent input streams per session.
+For the legacy C++ HTTP client, install the same handlers and construct
+`HttpClientTransport` with a connection factory. The client uses a fresh
+connection with the same endpoint and credentials for each reverse-response
+POST. This handles requests on the original POST stream. Set
+`HttpClientOptions::legacy_input_get_stream` to also open a separate GET
+stream for the duration of a call. Callbacks can run on the listener
+thread and must not re-enter the same client.
+
+When a legacy POST SSE stream drops after delivering an event ID, the
+client can resume via GET and `Last-Event-ID` after the advertised
+`retry` interval. `max_legacy_stream_reconnects` defaults to two. The
+original POST is sent once, and the call deadline still applies.
+
+Configure o store em memória com `TaskStoreOptions` ou com
+`task_store_args::Capacity` e `task_store_args::Ttl`. A capacidade e o
+TTL padrão mantêm os mesmos valores do construtor posicional.
+
+For a synchronous MRTR phase before task creation, use
+`Server::add_interactive_task_tool` or pass an input stage as the last
+argument to `add_task_tool<Contract>`. The typed stage receives
+`const RequestContext&` and `const Contract::Input&` after decoding.
+For a no-argument contract, the stage receives only the context.
+Return `InputRequired` to collect input before allocating a Task, or
+`std::nullopt` to start it.
+The starter can read the final round from `RequestContext::input_responses`.
+Copy any data needed by the worker before returning from the starter.
+
+Use `Server::add_task_tool<Contract>(starter, fallback)` for a typed
+tool. The starter receives `TypedTaskHandle<Contract::Output>`, the request
+context and the decoded `Contract::Input` by value. A contract with void
+input omits that argument. Input decoding happens before the task is
+allocated. The handle can be retained and completed with
+`complete(output)`, or `complete()` for a void output.
+`complete(std::expected<Output, E>)` uses the same `tool_error_traits<E>`
+as a synchronous tool. An error completes the Task with a tool error result.
+Use `fail(code, message)` for a Task-level failure. For a non-void output,
+`complete(MultimodalResult<Output>)` preserves the content blocks alongside
+the typed value. The optional
+fallback is a synchronous implementation of the same contract and applies
+the usual result encoding for the client's protocol revision.
+
+On the client, `call_with_tasks<Contract>` returns a variant containing
+either an immediate `TypedCallResult<Output>` or a `RemoteTask` with an
+ID. Pass the ID to `get_task<Contract>` to obtain a snapshot. It preserves
+the original task response for status, input requests, and task errors.
+A completed successful tool call also provides a decoded result. A
+completed tool-level error raises `CallError::Kind::tool`, as in a
+synchronous call. The caller controls when to poll.
+[Tasks extension, 2026-07-28](https://modelcontextprotocol.github.io/ext-tasks/specification/2026-07-28/tasks.html).
 
 - O [baseline de conformidade oficial](tests/conformance/README.md) cobre as
   duas revisões, nos papéis de cliente e servidor.

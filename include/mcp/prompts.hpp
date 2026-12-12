@@ -74,6 +74,25 @@ concept PromptCallback =
     (std::same_as<typename callable_traits<F>::result_type, PromptMessage> ||
      std::same_as<typename callable_traits<F>::result_type, PromptResult>);
 
+template <class F, std::size_t... I>
+consteval bool supports_interactive_prompt(std::index_sequence<I...>) {
+    using Params = callable_traits<F>::parameter_types;
+    return std::same_as<typename Params::template get<0>,
+                        const RequestContext &> &&
+           (PromptParameter<typename Params::template get<I + 1>> && ...) &&
+           std::invocable<
+               std::decay_t<F> &, const RequestContext &,
+               std::remove_cvref_t<typename Params::template get<I + 1>>...> &&
+           std::convertible_to<typename callable_traits<F>::result_type,
+                               InteractiveResult<PromptResult>>;
+}
+
+template <class F, std::size_t N>
+concept InteractivePromptCallback =
+    MatchingArity<callable_traits<F>, N + 1> &&
+    std::constructible_from<std::decay_t<F>, F> &&
+    supports_interactive_prompt<F>(std::make_index_sequence<N>{});
+
 template <class T> T prompt_value(const Json &args, const std::string &name) {
     if constexpr (std::same_as<T, std::optional<std::string>>) {
         if (!args.contains(name)) {
@@ -83,30 +102,38 @@ template <class T> T prompt_value(const Json &args, const std::string &name) {
     return args.at(name).get<std::string>();
 }
 
-template <class F, std::size_t N, std::size_t... I>
+template <bool Interactive = false, class F, std::size_t N, std::size_t... I>
 auto bind_prompt(PromptDescriptor &descriptor, argument_names<N> names,
                  F &&callback, std::index_sequence<I...> /*unused*/) {
     using Params = callable_traits<F>::parameter_types;
+    constexpr std::size_t offset = Interactive ? 1 : 0;
     (descriptor.arguments.push_back(PromptArgument{
          .name = names.values[I],
-         .required =
-             std::same_as<std::remove_cvref_t<typename Params::template get<I>>,
-                          std::string>,
+         .required = std::same_as<
+             std::remove_cvref_t<typename Params::template get<I + offset>>,
+             std::string>,
      }),
      ...);
     return [names = std::move(names), fn = std::forward<F>(callback)](
-               const RequestContext &,
-               const Json &args) mutable -> PromptResult {
-        auto result = std::invoke(
-            fn,
-            prompt_value<std::remove_cvref_t<typename Params::template get<I>>>(
-                args, names.values[I])...);
-        if constexpr (std::same_as<decltype(result), PromptMessage>) {
-            PromptResult single;
-            single.messages.push_back(std::move(result));
-            return single;
+               const RequestContext &context, const Json &args) mutable {
+        if constexpr (Interactive) {
+            return InteractiveResult<PromptResult>(
+                std::invoke(fn, context,
+                            prompt_value<std::remove_cvref_t<
+                                typename Params::template get<I + offset>>>(
+                                args, names.values[I])...));
         } else {
-            return result;
+            auto result =
+                std::invoke(fn, prompt_value<std::remove_cvref_t<
+                                    typename Params::template get<I + offset>>>(
+                                    args, names.values[I])...);
+            if constexpr (std::same_as<decltype(result), PromptMessage>) {
+                PromptResult single;
+                single.messages.push_back(std::move(result));
+                return single;
+            } else {
+                return result;
+            }
         }
     };
 }

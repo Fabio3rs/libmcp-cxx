@@ -54,6 +54,16 @@ jobs:
         run: |
           read -r -a flags <<< "$VERIFY_FLAGS"
           python scripts/verify.py --python-sdk --build-dir build/ci --archives-dir build/packages "${flags[@]}"
+      - name: Verify installed SDK from an external Qt consumer
+        if: matrix.variant == 'shared'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev
+          cmake --install build/ci --config Release --prefix "$PWD/build/qt-sdk"
+          cmake -S examples/qt_consumer -B build/qt-consumer -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/build/qt-sdk"
+          cmake --build build/qt-consumer --parallel 2
+          ctest --test-dir build/qt-consumer --output-on-failure --no-tests=error
       - name: Build and test CPack source archives
         if: matrix.variant == 'http'
         run: |
@@ -62,13 +72,16 @@ jobs:
           if [[ -f build/ci/_deps/mcp_json-build/nlohmann/json.hpp ]]; then
             dependencies+=("-DMCP_JSON_SOURCE_DIR=$PWD/build/ci/_deps/mcp_json-build")
           fi
+          if [[ -f build/ci/_deps/mcp_httplib-src/httplib.h ]]; then
+            dependencies+=("-DMCP_HTTPLIB_SOURCE_DIR=$PWD/build/ci/_deps/mcp_httplib-src")
+          fi
           for archive in build/packages/*-Source.tar.gz build/packages/*-Source.zip; do
             unpacked="$(mktemp -d "$RUNNER_TEMP/mcp-source.XXXXXX")"
             cmake -E chdir "$unpacked" cmake -E tar xf "$PWD/$archive"
             source=("$unpacked"/*-Source)
             (cd "${source[0]}" && sha256sum --check --quiet SHA256SUMS)
             cmake -S "${source[0]}" -B "$unpacked/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DMCP_BUILD_EXAMPLES=OFF -DMCP_BUILD_TESTS=ON "${dependencies[@]}"
+              -DMCP_ENABLE_HTTP=ON -DMCP_BUILD_EXAMPLES=OFF -DMCP_BUILD_TESTS=ON "${dependencies[@]}"
             cmake --build "$unpacked/build" --parallel 2
             ctest --test-dir "$unpacked/build" --output-on-failure
           done
@@ -79,6 +92,30 @@ jobs:
             build/packages/*.tar.gz
             build/packages/*.zip
           if-no-files-found: error
+
+  http-mtls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        linkage: [static, shared]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install OpenSSL
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev openssl
+      - name: Verify HTTP with mutual TLS and installed consumers
+        env:
+          CC: gcc-14
+          CXX: g++-14
+          LINKAGE: ${{ matrix.linkage }}
+        run: |
+          flags=()
+          if [[ "$LINKAGE" == shared ]]; then flags+=(--shared); fi
+          python scripts/verify.py --http --mtls "${flags[@]}" \
+            --build-dir build/ci-mtls --archives-dir build/ci-mtls/packages
 
   modules:
     runs-on: ubuntu-24.04
@@ -120,6 +157,56 @@ jobs:
             "${libcxx_flags[@]}"
           python3 scripts/verify.py --http --shared --subproject \
             --build-dir build/module-libcxx --archives-dir build/module-libcxx/packages
+
+  windows-qt-mingw:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea3d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-qt6-base
+      - name: Verify the installed SDK from a Qt MinGW consumer
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/ci-qt-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++ -DMCP_ENABLE_HTTP=ON -DMCP_BUILD_SHARED=ON \
+            -DMCP_BUILD_TESTS=OFF -DMCP_BUILD_EXAMPLES=OFF -DMCP_INSTALL=ON
+          cmake --build build/ci-qt-mingw --parallel 2
+          stage="$PWD/build/ci-qt-mingw-stage"
+          cmake --install build/ci-qt-mingw --prefix "$stage"
+          cmake -S examples/qt_consumer -B build/ci-qt-mingw-consumer -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ \
+            "-DCMAKE_PREFIX_PATH=$stage"
+          cmake --build build/ci-qt-mingw-consumer --parallel 2
+          PATH="$stage/bin:$PATH" ctest --test-dir build/ci-qt-mingw-consumer \
+            --output-on-failure --no-tests=error
+
+  windows-msvc:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Verify shared SDK and installed consumers with MSVC
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build/ci-msvc -G "Visual Studio 18 2026" -A x64 -DMCP_ENABLE_HTTP=ON -DMCP_BUILD_SHARED=ON
+          python scripts/verify.py --http --shared --build-dir build/ci-msvc --archives-dir build/ci-msvc/packages
 
   portable-packages:
     runs-on: ${{ matrix.os }}
@@ -213,7 +300,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        with-http: ["False", "True"]
+        include:
+          - with-http: "False"
+            with-http-mtls: "False"
+          - with-http: "True"
+            with-http-mtls: "False"
+          - with-http: "True"
+            with-http-mtls: "True"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -228,6 +321,8 @@ jobs:
           CC: gcc-14
           CXX: g++-14
           WITH_HTTP: ${{ matrix.with-http }}
+          WITH_HTTP_MTLS: ${{ matrix.with-http-mtls }}
         run: |
           conan profile detect
-          conan create . -s compiler.cppstd=23 -o "&:with_http=$WITH_HTTP" --build=missing
+          conan create . -s compiler.cppstd=23 -o "&:with_http=$WITH_HTTP" \
+            -o "&:with_http_mtls=$WITH_HTTP_MTLS" --build=missing

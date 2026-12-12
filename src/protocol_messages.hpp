@@ -1,5 +1,8 @@
 #pragma once
 
+#include <charconv>
+#include <array>
+
 #include <mcp/server.hpp>
 
 #include <cmath>
@@ -15,6 +18,20 @@
 #include <vector>
 
 namespace mcp::detail::protocol {
+
+inline constexpr std::string_view log_level_key = "io.modelcontextprotocol/logLevel";
+
+inline constexpr std::array<std::string_view, 8> log_levels{
+    "debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"};
+
+inline std::optional<LogLevel> read_log_level(std::string_view name) {
+    for (std::size_t i = 0; i < log_levels.size(); ++i) {
+        if (log_levels[i] == name) {
+            return static_cast<LogLevel>(i);
+        }
+    }
+    return std::nullopt;
+}
 
 namespace error_code {
 inline constexpr int parse_error = -32700;
@@ -90,21 +107,6 @@ struct SerializedResponse {
     bool fallback = false;
 };
 
-inline SerializedResponse serialize_response(const Json &response) {
-    try {
-        return {.text = response.dump()};
-    } catch (const Json::type_error &) {
-        // Request IDs come from validated wire messages. Retain the ID and
-        // keep the serializer diagnostic out of the response.
-        return {
-            .text = rpc_error(response.at("id"), error_code::internal_error,
-                              "Could not serialize MCP response")
-                        .dump(),
-            .fallback = true,
-        };
-    }
-}
-
 enum class Method : unsigned char {
     discover,
     ping,
@@ -121,8 +123,14 @@ enum class Method : unsigned char {
     get_task,
     update_task,
     cancel_task,
+    listen,
     unknown,
 };
+
+inline bool supports_input_required(Method method) {
+    return method == Method::call_tool || method == Method::get_prompt ||
+           method == Method::read_resource;
+}
 
 inline Method read_method(std::string_view name) {
     if (name == "server/discover") {
@@ -136,6 +144,9 @@ inline Method read_method(std::string_view name) {
     }
     if (name == "notifications/initialized") {
         return Method::initialized;
+    }
+    if (name == "subscriptions/listen") {
+        return Method::listen;
     }
     if (name == "tasks/get") {
         return Method::get_task;
@@ -311,6 +322,8 @@ struct ServerCapabilities {
     bool resources = false;
     bool prompts = false;
     bool completions = false;
+    bool logging = false;
+    bool resource_subscriptions = false;
 };
 struct InitializeRequest {
     std::string_view requested_version;
@@ -378,6 +391,598 @@ inline bool supports_tasks(const Json &capabilities) {
            extensions->at(tasks_extension).is_object();
 }
 
+inline constexpr std::string_view tool_error_details_key =
+    "io.github.fabio3rs.libmcp-cxx/toolError";
+
+inline constexpr std::string_view subscription_id_key =
+    "io.modelcontextprotocol/subscriptionId";
+
+inline bool valid_subscription_filter(const Json &filter,
+                                      std::size_t max_resource_uris) {
+    if (!filter.is_object()) {
+        return false;
+    }
+    for (const auto *key :
+         {"toolsListChanged", "promptsListChanged", "resourcesListChanged"}) {
+        if (const auto flag = filter.find(key);
+            flag != filter.end() && !flag->is_boolean()) {
+            return false;
+        }
+    }
+    const auto uris = filter.find("resourceSubscriptions");
+    return uris == filter.end() ||
+           (uris->is_array() && uris->size() <= max_resource_uris &&
+            std::ranges::all_of(*uris, [](const Json &uri) {
+                return uri.is_string() &&
+                       !uri.get_ref<const std::string &>().empty();
+            }));
+}
+
+inline bool valid_form_schema(const Json &schema) {
+    const auto *type = read_string(schema, "type");
+    const auto properties = schema.find("properties");
+    return type && *type == "object" && properties != schema.end() &&
+           properties->is_object();
+}
+
+inline bool valid_url_ip_literal(std::string_view address) {
+    constexpr std::string_view hex = "0123456789abcdefABCDEF";
+    const auto groups = [&](std::string_view part) -> std::optional<unsigned> {
+        unsigned count = 0;
+        while (!part.empty()) {
+            const auto colon = part.find(':');
+            const auto group = part.substr(0, colon);
+            if (group.empty() || group.size() > 4 ||
+                group.find_first_not_of(hex) != std::string_view::npos) {
+                return std::nullopt;
+            }
+            ++count;
+            if (colon == std::string_view::npos) {
+                break;
+            }
+            part.remove_prefix(colon + 1);
+            if (part.empty()) {
+                return std::nullopt;
+            }
+        }
+        return count;
+    };
+    const auto compressed = address.find("::");
+    if (compressed == std::string_view::npos) {
+        return groups(address) == 8U;
+    }
+    const auto before = groups(address.substr(0, compressed));
+    const auto after = groups(address.substr(compressed + 2));
+    return before && after && *before + *after < 8;
+}
+
+inline bool valid_url_domain(std::string_view host) {
+    constexpr std::string_view alnum =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    if (host.ends_with('.')) {
+        host.remove_suffix(1);
+    }
+    if (host.empty() || host.ends_with('.')) {
+        return false;
+    }
+    for (;;) {
+        const auto dot = host.find('.');
+        const auto label = host.substr(0, dot);
+        if (label.empty() || label.size() > 63 ||
+            !alnum.contains(label.front()) || !alnum.contains(label.back()) ||
+            label.find_first_not_of("abcdefghijklmnopqrstuvwxyz"
+                                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") !=
+                std::string_view::npos) {
+            return false;
+        }
+        if (dot == std::string_view::npos) {
+            return true;
+        }
+        host.remove_prefix(dot + 1);
+    }
+}
+
+inline bool valid_elicitation_url(std::string_view url) {
+    constexpr std::string_view scheme = "https://";
+    constexpr std::string_view url_chars =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        "-._~:/?#[]@!$&'()*+,;=%";
+    if (!url.starts_with(scheme) ||
+        url.find_first_not_of(url_chars) != std::string_view::npos) {
+        return false;
+    }
+    const auto target = url.substr(scheme.size());
+    const auto authority = target.substr(0, target.find_first_of("/?#"));
+    const bool literal = authority.starts_with('[');
+    const auto separator = authority.find(literal ? ']' : ':');
+    if (literal) {
+        if (separator == std::string_view::npos ||
+            !valid_url_ip_literal(authority.substr(1, separator - 1))) {
+            return false;
+        }
+    } else if (!valid_url_domain(authority.substr(0, separator))) {
+        return false;
+    }
+    if (separator != std::string_view::npos) {
+        auto port = authority.substr(separator + (literal ? 1 : 0));
+        if (!literal || !port.empty()) {
+            if (!port.starts_with(':')) {
+                return false;
+            }
+            port.remove_prefix(1);
+            unsigned number = 0;
+            const auto [end, error] =
+                std::from_chars(port.data(), port.data() + port.size(), number);
+            if (error != std::errc{} || end != port.data() + port.size() ||
+                number == 0 || number > 65535) {
+                return false;
+            }
+        }
+    }
+    constexpr std::string_view hex = "0123456789abcdefABCDEF";
+    for (auto i = url.find('%'); i != std::string_view::npos;
+         i = url.find('%', i + 3)) {
+        const auto escape = url.substr(i + 1, 2);
+        if (escape.size() != 2 ||
+            escape.find_first_not_of(hex) != std::string_view::npos) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool valid_sampling_content(const Json &content, bool tools) {
+    const auto valid_block = [&](const Json &block) {
+        const auto *type = read_string(block, "type");
+        if (!type) {
+            return false;
+        }
+        if (*type == "text") {
+            return read_string(block, "text") != nullptr;
+        }
+        if (*type == "image" || *type == "audio") {
+            return read_string(block, "data") && read_string(block, "mimeType");
+        }
+        if (tools && *type == "tool_use") {
+            return read_string(block, "id") && read_string(block, "name") &&
+                   block.contains("input") && block.at("input").is_object();
+        }
+        return tools && *type == "tool_result" && read_string(block, "toolUseId") &&
+               block.contains("content") && block.at("content").is_array();
+    };
+    return content.is_array() ? std::ranges::all_of(content, valid_block)
+                              : valid_block(content);
+}
+
+inline bool valid_sampling_params(const Json &params) {
+    const auto messages = params.find("messages");
+    const auto max_tokens = params.find("maxTokens");
+    if (messages == params.end() || !messages->is_array() ||
+        max_tokens == params.end() || !max_tokens->is_number_integer() ||
+        *max_tokens <= 0) {
+        return false;
+    }
+    if (const auto *context = read_string(params, "includeContext");
+        params.contains("includeContext") &&
+        (!context || (*context != "none" && *context != "thisServer" &&
+                      *context != "allServers"))) {
+        return false;
+    }
+    if (const auto tools = params.find("tools");
+        tools != params.end() &&
+        (!tools->is_array() ||
+         !std::ranges::all_of(*tools, [](const Json &tool) {
+             return read_string(tool, "name") && tool.contains("inputSchema") &&
+                    tool.at("inputSchema").is_object();
+         }))) {
+        return false;
+    }
+    if (const auto choice = params.find("toolChoice");
+        choice != params.end() && !choice->is_object()) {
+        return false;
+    }
+    return std::ranges::all_of(*messages, [](const Json &message) {
+        const auto *role = read_string(message, "role");
+        const auto content = message.find("content");
+        return role && (*role == "user" || *role == "assistant") &&
+               content != message.end() && valid_sampling_content(*content, true);
+    });
+}
+
+inline bool sampling_needs_tools(const Json &params) {
+    return params.contains("tools") || params.contains("toolChoice") ||
+           std::ranges::any_of(params.at("messages"), [](const Json &message) {
+               return !valid_sampling_content(message.at("content"), false);
+           });
+}
+
+inline bool sampling_needs_context(const Json &params) {
+    const auto *context = read_string(params, "includeContext");
+    return context && *context != "none";
+}
+
+inline bool valid_sampling_answer(const Json &answer, const Json &params) {
+    const auto *role = read_string(answer, "role");
+    const auto content = answer.find("content");
+    return role && (*role == "assistant" || *role == "user") &&
+           read_string(answer, "model") &&
+           (!answer.contains("stopReason") || read_string(answer, "stopReason")) &&
+           content != answer.end() &&
+           valid_sampling_content(*content, sampling_needs_tools(params));
+}
+
+inline Json write_input_requests(InputRequired &input) {
+    auto requests = Json::object();
+    for (auto &form : input.forms) {
+        if (form.key.empty() || form.message.empty() ||
+            !valid_form_schema(form.schema) || requests.contains(form.key)) {
+            throw std::invalid_argument("Invalid form elicitation");
+        }
+        requests[form.key] = {
+            {"method", "elicitation/create"},
+            {"params",
+             {{"mode", "form"},
+              {"message", std::move(form.message)},
+              {"requestedSchema", std::move(form.schema)}}},
+        };
+    }
+    for (auto &link : input.urls) {
+        if (link.key.empty() || link.message.empty() ||
+            !valid_elicitation_url(link.url) || requests.contains(link.key)) {
+            throw std::invalid_argument("Invalid URL elicitation");
+        }
+        requests[link.key] = {
+            {"method", "elicitation/create"},
+            {"params",
+             {{"mode", "url"},
+              {"message", std::move(link.message)},
+              {"url", std::move(link.url)}}},
+        };
+    }
+    for (const auto &roots : input.roots) {
+        if (roots.key.empty() || requests.contains(roots.key)) {
+            throw std::invalid_argument("Invalid roots input request");
+        }
+        requests[roots.key] = {{"method", "roots/list"}};
+    }
+    for (auto &sampling : input.sampling) {
+        if (sampling.key.empty() || requests.contains(sampling.key) ||
+            !valid_sampling_params(sampling.params)) {
+            throw std::invalid_argument("Invalid sampling input request");
+        }
+        requests[sampling.key] = {{"method", "sampling/createMessage"},
+                                  {"params", std::move(sampling.params)}};
+    }
+    if (requests.empty()) {
+        throw std::invalid_argument(
+            "At least one input request is required");
+    }
+    return requests;
+}
+
+inline bool supports_elicitation(const Json *capabilities,
+                                 std::string_view mode) {
+    if (!capabilities) {
+        return false;
+    }
+    const auto elicitation = capabilities->find("elicitation");
+    if (elicitation == capabilities->end() || !elicitation->is_object()) {
+        return false;
+    }
+    const auto entry = elicitation->find(mode);
+    return (elicitation->empty() && mode == "form") ||
+           (entry != elicitation->end() && entry->is_object());
+}
+
+inline Json missing_input_capabilities(const Json &requests,
+                                       const Json *capabilities) {
+    auto missing = Json::object();
+    for (const auto &request : requests) {
+        if (request.at("method") == "sampling/createMessage") {
+            const auto &params = request.at("params");
+            const auto &caps = capabilities ? *capabilities : empty_object();
+            const auto sampling = caps.find("sampling");
+            const bool declared = sampling != caps.end() && sampling->is_object();
+            if (!declared) {
+                missing["sampling"] = Json::object();
+            }
+            for (const auto &[name, needed] :
+                 {std::pair{"tools", sampling_needs_tools(params)},
+                  std::pair{"context", sampling_needs_context(params)}}) {
+                if (needed && (!declared || !sampling->contains(name) ||
+                               !sampling->at(name).is_object())) {
+                    missing["sampling"][name] = Json::object();
+                }
+            }
+            continue;
+        }
+        if (request.at("method") == "roots/list") {
+            if (!capabilities || !capabilities->contains("roots") ||
+                !capabilities->at("roots").is_object()) {
+                missing["roots"] = Json::object();
+            }
+            continue;
+        }
+        const auto &mode =
+            request.at("params").at("mode").get_ref<const std::string &>();
+        if (!supports_elicitation(capabilities, mode)) {
+            missing["elicitation"][mode] = Json::object();
+        }
+    }
+    return missing;
+}
+
+inline std::optional<SamplingRequest> read_sampling_request(std::string key,
+                                                           const Json &request) {
+    const auto *method = read_string(request, "method");
+    const auto params = request.find("params");
+    if (key.empty() || !method || *method != "sampling/createMessage" ||
+        params == request.end() || !valid_sampling_params(*params)) {
+        return std::nullopt;
+    }
+    return SamplingRequest{std::move(key), *params};
+}
+
+inline std::optional<RootsRequest> read_roots_request(std::string key,
+                                                       const Json &request) {
+    const auto *method = read_string(request, "method");
+    const auto params = request.find("params");
+    if (key.empty() || !method || *method != "roots/list" ||
+        (params != request.end() && !params->is_object())) {
+        return std::nullopt;
+    }
+    return RootsRequest{std::move(key)};
+}
+
+inline bool valid_root_uri(std::string_view uri) {
+    if (!uri.starts_with("file://") ||
+        uri.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                              "0123456789-._~!$&'()*+,;=:@/%[]") != uri.npos) {
+        return false;
+    }
+    uri.remove_prefix(7);
+    const auto slash = uri.find('/');
+    if (slash == uri.npos || (slash != 0 && !valid_url_domain(uri.substr(0, slash)))) {
+        return false;
+    }
+    const auto path = uri.substr(slash);
+    std::string decoded;
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        auto byte = static_cast<unsigned char>(path[i]);
+        if (byte == '%') {
+            const auto digits = path.substr(i + 1, 2);
+            unsigned value{};
+            const auto [end, error] = std::from_chars(
+                digits.data(), digits.data() + digits.size(), value, 16);
+            if (digits.size() != 2 || error != std::errc{} ||
+                end != digits.data() + digits.size() || value < 0x20 ||
+                value == 0x7f || value == '/' || value == '\\' || value == '%') {
+                return false;
+            }
+            byte = static_cast<unsigned char>(value);
+            i += 2;
+        }
+        decoded.push_back(static_cast<char>(byte));
+    }
+    return !decoded.starts_with("//") && !decoded.ends_with("/.") &&
+           !decoded.ends_with("/..") && !decoded.contains("/./") &&
+           !decoded.contains("/../");
+}
+
+inline bool valid_roots_answer(const Json &answer) {
+    const auto roots = answer.find("roots");
+    return roots != answer.end() && roots->is_array() &&
+           std::ranges::all_of(*roots, [](const Json &root) {
+               const auto *uri = read_string(root, "uri");
+               return uri && valid_root_uri(*uri) &&
+                      (!root.contains("name") || read_string(root, "name"));
+           });
+}
+
+inline Json write_roots_answer(std::vector<Root> roots) {
+    auto entries = Json::array();
+    for (auto &root : roots) {
+        Json entry{{"uri", std::move(root.uri)}};
+        if (root.name) {
+            entry["name"] = std::move(*root.name);
+        }
+        entries.push_back(std::move(entry));
+    }
+    return {{"roots", std::move(entries)}};
+}
+
+inline std::optional<FormElicitation>
+read_form_elicitation(std::string key, const Json &request) {
+    const auto *method = read_string(request, "method");
+    const auto params = request.find("params");
+    if (key.empty() || !method || *method != "elicitation/create" ||
+        params == request.end() || !params->is_object()) {
+        return std::nullopt;
+    }
+    const auto *message = read_string(*params, "message");
+    const auto mode = params->find("mode");
+    const auto schema = params->find("requestedSchema");
+    if (!message || schema == params->end() || !valid_form_schema(*schema) ||
+        (mode != params->end() && *mode != "form")) {
+        return std::nullopt;
+    }
+    return FormElicitation{std::move(key), *message, *schema};
+}
+
+inline std::optional<UrlElicitation> read_url_elicitation(std::string key,
+                                                          const Json &request) {
+    const auto *method = read_string(request, "method");
+    const auto params = request.find("params");
+    if (key.empty() || !method || *method != "elicitation/create" ||
+        params == request.end() || !params->is_object()) {
+        return std::nullopt;
+    }
+    const auto *mode = read_string(*params, "mode");
+    const auto *message = read_string(*params, "message");
+    const auto *url = read_string(*params, "url");
+    if (!mode || *mode != "url" || !message || !url ||
+        !valid_elicitation_url(*url)) {
+        return std::nullopt;
+    }
+    return UrlElicitation{std::move(key), *message, *url};
+}
+
+inline bool valid_url_answer(const Json &answer) {
+    const auto *action = read_string(answer, "action");
+    return action &&
+           (*action == "accept" || *action == "decline" ||
+            *action == "cancel") &&
+           !answer.contains("content");
+}
+
+inline bool form_size_within(const Json &schema, std::size_t size,
+                             std::string_view minimum, std::string_view maximum) {
+    const auto allows = [&](std::string_view key, auto compare) {
+        const auto limit = schema.find(key);
+        return limit == schema.end() ||
+               (limit->is_number_integer() && *limit >= 0 &&
+                compare(size, limit->get<std::uint64_t>()));
+    };
+    return allows(minimum, std::greater_equal{}) &&
+           allows(maximum, std::less_equal{});
+}
+
+inline bool form_enum_matches(const Json &schema, const Json &value) {
+    if (const auto options = schema.find("enum");
+        options != schema.end() &&
+        (!options->is_array() || std::ranges::find(*options, value) == options->end())) {
+        return false;
+    }
+    for (const auto *keyword : {"oneOf", "anyOf"}) {
+        if (const auto choices = schema.find(keyword); choices != schema.end()) {
+            if (!choices->is_array()) {
+                return false;
+            }
+            const auto matches = std::ranges::count_if(*choices, [&](const Json &choice) {
+                const auto constant = choice.find("const");
+                return constant != choice.end() && *constant == value;
+            });
+            if (matches == 0 || (std::string_view(keyword) == "oneOf" && matches != 1)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool valid_form_field(const Json &schema, const Json &value) {
+    const auto *type = read_string(schema, "type");
+    if (!type || !form_enum_matches(schema, value)) {
+        return false;
+    }
+    if (*type == "boolean") {
+        return value.is_boolean();
+    }
+    if (*type == "number" || *type == "integer") {
+        if (!value.is_number()) {
+            return false;
+        }
+        const auto number = value.get<long double>();
+        if (!std::isfinite(number) ||
+            (*type == "integer" && std::trunc(number) != number)) {
+            return false;
+        }
+        const auto minimum = schema.find("minimum");
+        const auto maximum = schema.find("maximum");
+        return (minimum == schema.end() ||
+                (minimum->is_number() && number >= minimum->get<long double>())) &&
+               (maximum == schema.end() ||
+                (maximum->is_number() && number <= maximum->get<long double>()));
+    }
+    if (*type == "string" && value.is_string()) {
+        const auto &text = value.get_ref<const std::string &>();
+        const auto characters = std::ranges::count_if(text, [](unsigned char byte) {
+            return (byte & 0xc0) != 0x80;
+        });
+        return form_size_within(schema, static_cast<std::size_t>(characters),
+                                "minLength", "maxLength");
+    }
+    if (*type == "array" && value.is_array()) {
+        const auto items = schema.find("items");
+        return items != schema.end() && items->is_object() &&
+               form_size_within(schema, value.size(), "minItems", "maxItems") &&
+               std::ranges::all_of(value, [&](const Json &item) {
+                   return item.is_string() && form_enum_matches(*items, item);
+               });
+    }
+    return false;
+}
+
+inline bool valid_form_answer(const Json &answer, const Json &schema) {
+    const auto *action = read_string(answer, "action");
+    const auto content = answer.find("content");
+    if (!action || (content != answer.end() && !content->is_object())) {
+        return false;
+    }
+    if (*action != "accept") {
+        return *action == "decline" || *action == "cancel";
+    }
+    if (content == answer.end() || !valid_form_schema(schema)) {
+        return false;
+    }
+    const auto required = schema.find("required");
+    if (required != schema.end() &&
+        (!required->is_array() ||
+         !std::ranges::all_of(*required, [&](const Json &key) {
+             return key.is_string() &&
+                    content->contains(key.get_ref<const std::string &>());
+         }))) {
+        return false;
+    }
+    const auto &properties = schema.at("properties");
+    for (const auto &[name, value] : content->items()) {
+        const auto property = properties.find(name);
+        if (property == properties.end()) {
+            if (schema.value("additionalProperties", Json(true)) == false) {
+                return false;
+            }
+        } else if (!valid_form_field(*property, value)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline Json write_elicitation_answer(ElicitationAnswer answer) {
+    using Action = ElicitationAnswer::Action;
+    Json result;
+    switch (answer.action) {
+    case Action::Accept:
+        result["action"] = "accept";
+        if (answer.content) {
+            result["content"] = std::move(*answer.content);
+        }
+        break;
+    case Action::Decline:
+        result["action"] = "decline";
+        break;
+    case Action::Cancel:
+        result["action"] = "cancel";
+        break;
+    }
+    return result;
+}
+
+inline bool valid_input_answer(const Json &request, const Json &answer) {
+    const auto &method = request.at("method");
+    if (method == "roots/list") {
+        return valid_roots_answer(answer);
+    }
+    const auto &params = request.at("params");
+    if (method == "sampling/createMessage") {
+        return valid_sampling_answer(answer, params);
+    }
+    const auto *mode = read_string(params, "mode");
+    return mode && *mode == "url"
+               ? valid_url_answer(answer)
+               : valid_form_answer(answer, params.at("requestedSchema"));
+}
+
 inline bool valid_task(const Json &value, bool detailed) {
     const auto *id = read_string(value, "taskId");
     const auto *status = read_string(value, "status");
@@ -418,8 +1023,21 @@ inline Json supported_versions() {
     });
 }
 
+inline Json catalog_metadata(Json metadata) {
+    if (!metadata.is_object()) {
+        return Json::object();
+    }
+    for (const auto key :
+         {"progressToken", "traceparent", "tracestate", "baggage"}) {
+        metadata.erase(key);
+    }
+    metadata.erase(std::string(log_level_key));
+    return metadata;
+}
+
 inline bool reserved_meta_key(std::string_view key) {
-    if (key == "progressToken") {
+    if (key == "progressToken" || key == "traceparent" ||
+        key == "tracestate" || key == "baggage") {
         return true;
     }
     const auto slash = key.find('/');
@@ -481,12 +1099,28 @@ read_initialize_result(const Json &wire) {
     if (prompts != capabilities->end() && !prompts->is_object()) {
         return std::nullopt;
     }
-    ServerCapabilities offered{
-        .tools = std::nullopt,
-        .resources = resources != capabilities->end(),
-        .prompts = prompts != capabilities->end(),
-        .completions = completions != capabilities->end(),
-    };
+    const auto logging = capabilities->find("logging");
+    if (logging != capabilities->end() && !logging->is_object()) {
+        return std::nullopt;
+    }
+    bool resource_subscriptions = false;
+    if (resources != capabilities->end()) {
+        if (const auto flag = resources->find("subscribe"); flag != resources->end()) {
+            if (!flag->is_boolean()) {
+                return std::nullopt;
+            }
+            resource_subscriptions = flag->get<bool>();
+        }
+    }
+    std::optional<InitializeResult> result(std::in_place);
+    result->version = *version;
+    result->server = *implementation;
+    auto &offered = result->capabilities;
+    offered.resources = resources != capabilities->end();
+    offered.prompts = prompts != capabilities->end();
+    offered.completions = completions != capabilities->end();
+    offered.logging = logging != capabilities->end();
+    offered.resource_subscriptions = resource_subscriptions;
     if (const auto tools = capabilities->find("tools");
         tools != capabilities->end()) {
         if (!tools->is_object()) {
@@ -501,11 +1135,7 @@ read_initialize_result(const Json &wire) {
             settings.list_changed = changed->get<bool>();
         }
     }
-    return InitializeResult{
-        .version = *version,
-        .capabilities = offered,
-        .server = *implementation,
-    };
+    return result;
 }
 
 inline Json write_result(const InitializeResult &result) {
@@ -517,7 +1147,13 @@ inline Json write_result(const InitializeResult &result) {
         capabilities.emplace("prompts", Json::object());
     }
     if (result.capabilities.resources) {
-        capabilities.emplace("resources", Json::object());
+        auto &resources = capabilities["resources"] = Json::object();
+        if (result.capabilities.resource_subscriptions) {
+            resources["subscribe"] = true;
+        }
+    }
+    if (result.capabilities.logging) {
+        capabilities.emplace("logging", Json::object());
     }
     if (const auto &tools = result.capabilities.tools) {
         auto advertised = Json::object();
@@ -533,6 +1169,8 @@ inline Json write_result(const InitializeResult &result) {
     };
 }
 
+inline Json write_icon(const Icon &icon);
+
 struct ToolDescriptor {
     std::string name;
     std::string description;
@@ -540,6 +1178,8 @@ struct ToolDescriptor {
     Json input_schema;
     std::optional<Json> output_schema;
     ToolAnnotations annotations;
+    std::vector<Icon> icons;
+    std::optional<Json> metadata;
     bool legacy_value_envelope = false;
     std::optional<Json> raw_legacy_schema;
 };
@@ -552,6 +1192,16 @@ inline Json write_tool(const ToolDescriptor &tool, ProtocolVersion version) {
     };
     if (tool.title) {
         result.emplace("title", *tool.title);
+    }
+    if (!tool.icons.empty()) {
+        auto icons = Json::array();
+        for (const auto &icon : tool.icons) {
+            icons.push_back(write_icon(icon));
+        }
+        result.emplace("icons", std::move(icons));
+    }
+    if (tool.metadata) {
+        result.emplace("_meta", *tool.metadata);
     }
     if (tool.output_schema) {
         const auto &schema = *tool.output_schema;
@@ -965,8 +1615,7 @@ inline std::optional<CallToolRequest> read_call_tool(const Json &params) {
     const auto args = params.find("arguments");
     const auto meta = params.find("_meta");
     if ((name == nullptr) || (meta != params.end() && !meta->is_object()) ||
-        (args != params.end() && !args->is_object()) ||
-        params.contains("task")) {
+        (args != params.end() && !args->is_object())) {
         return std::nullopt;
     }
     return CallToolRequest{

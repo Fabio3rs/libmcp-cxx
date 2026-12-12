@@ -3,14 +3,18 @@
 #include <mcp/api.hpp>
 #include <mcp/arguments.hpp>
 #include <mcp/callable.hpp>
+#include <mcp/configuration.hpp>
 #include <mcp/detail/move_only_function.hpp>
 #include <mcp/expected_traits.hpp>
 #include <mcp/protocol.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,7 +32,15 @@ class MCP_CORE_API ToolError : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// Specialize only to publish a message intended for the MCP client.
+// Application error data explicitly approved for the client.
+struct ToolErrorDetails {
+    std::string code;
+    std::optional<std::string> path{};
+    Json details = Json::object();
+};
+
+// Specialize only to expose data intended for the MCP client. A specialization
+// can provide message(error), details(error) returning ToolErrorDetails, or both.
 template <class E> struct tool_error_traits {};
 
 template <> struct tool_error_traits<ToolError> {
@@ -57,11 +69,27 @@ struct ImageContent {
     std::string data;
     std::string mime_type;
     ContentMetadata metadata{};
+
+    [[nodiscard]] static MCP_CORE_API ImageContent
+    from_bytes(std::span<const std::byte> bytes, std::string mime_type);
+    [[nodiscard]] MCP_CORE_API std::vector<std::byte> decode_bytes(
+        std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const;
+    [[nodiscard]] std::size_t encoded_size() const noexcept {
+        return data.size();
+    }
 };
 struct AudioContent {
     std::string data;
     std::string mime_type;
     ContentMetadata metadata{};
+
+    [[nodiscard]] static MCP_CORE_API AudioContent
+    from_bytes(std::span<const std::byte> bytes, std::string mime_type);
+    [[nodiscard]] MCP_CORE_API std::vector<std::byte> decode_bytes(
+        std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const;
+    [[nodiscard]] std::size_t encoded_size() const noexcept {
+        return data.size();
+    }
 };
 
 struct Icon {
@@ -94,6 +122,15 @@ struct BlobResourceContents {
     std::string blob;
     std::optional<std::string> mime_type{};
     std::optional<Json> meta{};
+
+    [[nodiscard]] static MCP_CORE_API BlobResourceContents
+    from_bytes(std::string uri, std::span<const std::byte> bytes,
+               std::optional<std::string> mime_type = {});
+    [[nodiscard]] MCP_CORE_API std::vector<std::byte> decode_bytes(
+        std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) const;
+    [[nodiscard]] std::size_t encoded_size() const noexcept {
+        return blob.size();
+    }
 };
 
 using ResourceContents =
@@ -107,14 +144,60 @@ struct EmbeddedResource {
 using Content = std::variant<TextContent, ImageContent, AudioContent,
                              ResourceLink, EmbeddedResource>;
 
+// Unknown content types return nullopt so callers can retain the original JSON.
+// Malformed known content and resource contents throw std::invalid_argument.
+[[nodiscard]] MCP_CORE_API std::optional<Content> decode_content(const Json &item);
+[[nodiscard]] MCP_CORE_API ResourceContents decode_resource_contents(const Json &item);
+
+// The value defines the output schema. Content blocks are sent alongside it.
+template <class T> struct MultimodalResult {
+    T value;
+    std::vector<Content> content;
+
+    [[nodiscard]] MultimodalResult block(Content item) && {
+        content.push_back(std::move(item));
+        return std::move(*this);
+    }
+
+    [[nodiscard]] MultimodalResult text(std::string message) && {
+        return std::move(*this).block(TextContent{std::move(message)});
+    }
+
+    [[nodiscard]] MultimodalResult
+    image(std::span<const std::byte> bytes, std::string mime_type) && {
+        return std::move(*this).block(
+            ImageContent::from_bytes(bytes, std::move(mime_type)));
+    }
+
+    [[nodiscard]] MultimodalResult
+    audio(std::span<const std::byte> bytes, std::string mime_type) && {
+        return std::move(*this).block(
+            AudioContent::from_bytes(bytes, std::move(mime_type)));
+    }
+};
+
+template <class T>
+[[nodiscard]] auto multimodal_result(T &&value) {
+    return MultimodalResult<std::decay_t<T>>{std::forward<T>(value), {}};
+}
+
 class MCP_CORE_API ToolResult {
   public:
     static ToolResult structured(Json object);
     static ToolResult structured(Json value, ProtocolVersion version);
     static ToolResult text(std::string text);
     static ToolResult error(std::string text);
+    static ToolResult error(std::string text, ToolErrorDetails details);
     static ToolResult from_content(std::vector<Content> content,
                                    bool is_error = false);
+
+    // Retain caller-supplied content blocks alongside structuredContent.
+    static ToolResult from_content(std::vector<Content> content,
+                                   Json structured, ProtocolVersion version);
+
+    static ToolResult input_required(InputRequired request);
+    static ToolResult input_required(std::vector<FormElicitation> forms,
+                                     Json state = Json::object());
 
     [[nodiscard]] const std::vector<Content> &
     content() const noexcept MCP_LIFETIME_BOUND;
@@ -182,6 +265,9 @@ class ToolDefinition {
         title_ = std::move(value);
         return std::move(*this);
     }
+    [[nodiscard]] const ToolAnnotations &annotations() const & noexcept {
+        return annotations_;
+    }
     ToolDefinition &annotations(ToolAnnotations value) & {
         annotations_ = std::move(value);
         return *this;
@@ -209,6 +295,47 @@ class ToolDefinition {
     ToolDefinition require_scope(std::string scope) && {
         require_scope(std::move(scope));
         return std::move(*this);
+    }
+
+    ToolDefinition &require_client_capability(std::string capability) & {
+        if (capability.empty() || capability == "extensions") {
+            throw std::invalid_argument("Expected a top-level client capability");
+        }
+        required_client_capabilities_.push_back(std::move(capability));
+        return *this;
+    }
+    ToolDefinition require_client_capability(std::string capability) && {
+        require_client_capability(std::move(capability));
+        return std::move(*this);
+    }
+
+    ToolDefinition &require_client_extension(std::string id) & {
+        if (id.empty()) {
+            throw std::invalid_argument("Expected a client extension ID");
+        }
+        required_client_extensions_.push_back(std::move(id));
+        return *this;
+    }
+    ToolDefinition require_client_extension(std::string id) && {
+        require_client_extension(std::move(id));
+        return std::move(*this);
+    }
+
+    ToolDefinition &icons(std::vector<Icon> value) & {
+        icons_ = std::move(value);
+        return *this;
+    }
+
+    [[nodiscard]] const std::optional<Json> &metadata() const noexcept MCP_LIFETIME_BOUND {
+        return metadata_;
+    }
+
+    ToolDefinition &metadata(Json value) & {
+        if (!value.is_object()) {
+            throw std::invalid_argument("Tool metadata must be an object");
+        }
+        metadata_ = std::move(value);
+        return *this;
     }
 
     // Concurrent callbacks must synchronize their own state.
@@ -245,11 +372,150 @@ class ToolDefinition {
     Json input_;
     std::optional<Json> output_;
     ToolAnnotations annotations_;
+    std::vector<Icon> icons_;
+    std::optional<Json> metadata_;
     bool legacy_value_envelope_ = false;
     ContextHandler handler_;
     std::vector<std::string> required_scopes_;
+    std::vector<std::string> required_client_capabilities_;
+    std::vector<std::string> required_client_extensions_;
     ToolExecution execution_ = ToolExecution::Serialized;
 };
+
+template <class Modifier>
+concept ToolModifier = ConfigurationModifier<Modifier, ToolDefinition>;
+
+namespace tool_args {
+
+struct Title {
+    std::string value;
+    void operator()(ToolDefinition &tool) const & { tool.title(value); }
+    void operator()(ToolDefinition &tool) && { tool.title(std::move(value)); }
+
+    template <class Descriptor>
+        requires requires(Descriptor &descriptor, decltype(value) data) {
+            descriptor.title = std::move(data);
+        }
+    void operator()(Descriptor &descriptor) const & { descriptor.title = value; }
+
+    template <class Descriptor>
+        requires requires(Descriptor &descriptor, decltype(value) data) {
+            descriptor.title = std::move(data);
+        }
+    void operator()(Descriptor &descriptor) && { descriptor.title = std::move(value); }
+};
+
+struct Description {
+    std::string value;
+    void operator()(ToolDefinition &tool) const & { tool.description(value); }
+    void operator()(ToolDefinition &tool) && {
+        tool.description(std::move(value));
+    }
+
+    template <class Descriptor>
+        requires requires(Descriptor &descriptor, decltype(value) data) {
+            descriptor.description = std::move(data);
+        }
+    void operator()(Descriptor &descriptor) const & { descriptor.description = value; }
+
+    template <class Descriptor>
+        requires requires(Descriptor &descriptor, decltype(value) data) {
+            descriptor.description = std::move(data);
+        }
+    void operator()(Descriptor &descriptor) && { descriptor.description = std::move(value); }
+};
+
+struct RequireScope {
+    std::string value;
+    void operator()(ToolDefinition &tool) const & { tool.require_scope(value); }
+    void operator()(ToolDefinition &tool) && {
+        tool.require_scope(std::move(value));
+    }
+    void operator()(std::vector<std::string> &scopes) const & {
+        scopes.push_back(value);
+    }
+    void operator()(std::vector<std::string> &scopes) && {
+        scopes.push_back(std::move(value));
+    }
+};
+
+struct RequireClientCapability {
+    std::string value;
+    void operator()(ToolDefinition &tool) const & {
+        tool.require_client_capability(value);
+    }
+    void operator()(ToolDefinition &tool) && {
+        tool.require_client_capability(std::move(value));
+    }
+};
+
+struct RequireClientExtension {
+    std::string id;
+    void operator()(ToolDefinition &tool) const & {
+        tool.require_client_extension(id);
+    }
+    void operator()(ToolDefinition &tool) && {
+        tool.require_client_extension(std::move(id));
+    }
+};
+
+template <std::optional<bool> ToolAnnotations::*Field> struct AnnotationFlag {
+    bool value = true;
+    void operator()(ToolDefinition &tool) const {
+        auto annotations = tool.annotations();
+        annotations.*Field = value;
+        tool.annotations(std::move(annotations));
+    }
+};
+
+using ReadOnly = AnnotationFlag<&ToolAnnotations::read_only>;
+using Destructive = AnnotationFlag<&ToolAnnotations::destructive>;
+using Idempotent = AnnotationFlag<&ToolAnnotations::idempotent>;
+using OpenWorld = AnnotationFlag<&ToolAnnotations::open_world>;
+
+struct Execution {
+    ToolExecution value;
+    void operator()(ToolDefinition &tool) const { tool.execution(value); }
+};
+
+struct Concurrent {
+    void operator()(ToolDefinition &tool) const {
+        tool.execution(ToolExecution::Concurrent);
+    }
+};
+
+struct Icons {
+    std::vector<Icon> value;
+    void operator()(ToolDefinition &tool) const & { tool.icons(value); }
+    void operator()(ToolDefinition &tool) && { tool.icons(std::move(value)); }
+
+    template <class Descriptor>
+        requires requires(Descriptor &descriptor, decltype(value) data) {
+            descriptor.icons = std::move(data);
+        }
+    void operator()(Descriptor &descriptor) const & { descriptor.icons = value; }
+
+    template <class Descriptor>
+        requires requires(Descriptor &descriptor, decltype(value) data) {
+            descriptor.icons = std::move(data);
+        }
+    void operator()(Descriptor &descriptor) && { descriptor.icons = std::move(value); }
+};
+
+struct Metadata {
+    Json value;
+    void operator()(ToolDefinition &tool) const & { tool.metadata(value); }
+    void operator()(ToolDefinition &tool) && {
+        tool.metadata(std::move(value));
+    }
+
+    void operator()(ResourceLink &resource) const & { resource.metadata.meta = value; }
+    void operator()(ResourceLink &resource) && {
+        resource.metadata.meta = std::move(value);
+    }
+};
+
+} // namespace tool_args
 
 class ToolGroup {
   public:
@@ -263,6 +529,13 @@ class ToolGroup {
     ToolGroup &add(ToolDefinition tool) {
         tools_.push_back(std::move(tool));
         return *this;
+    }
+
+    template <ToolModifier... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    ToolGroup &add(ToolDefinition tool, Modifiers &&...modifiers) {
+        detail::apply_modifiers(tool, std::forward<Modifiers>(modifiers)...);
+        return add(std::move(tool));
     }
 
     ToolGroup &append(ToolGroup group) {
@@ -287,11 +560,26 @@ concept ToolOutput = std::same_as<std::remove_cvref_t<T>, ToolResult> ||
 
 namespace detail {
 
+template <class T> struct multimodal_value {
+    using type = T;
+};
+
+template <class T> struct multimodal_value<MultimodalResult<T>> {
+    using type = T;
+};
+
+template <class T>
+using multimodal_value_t = typename multimodal_value<T>::type;
+
 template <class T> consteval bool supports_tool_result() {
     using Value = std::remove_cvref_t<T>;
     if constexpr (expected_traits<Value>::value) {
         return supports_tool_result<
             typename expected_traits<Value>::value_type>();
+    } else if constexpr (!std::is_same_v<Value, multimodal_value_t<Value>>) {
+        return !std::is_void_v<multimodal_value_t<Value>> &&
+               detail::JsonWritableContract<SchemaDirection::Output,
+                                            multimodal_value_t<Value>>;
     } else {
         return ToolOutput<Value>;
     }
@@ -309,6 +597,8 @@ result_contract(ProtocolVersion version = default_protocol_version) {
     if constexpr (expected_traits<Value>::value) {
         return result_contract<typename expected_traits<Value>::value_type>(
             version);
+    } else if constexpr (!std::is_same_v<Value, multimodal_value_t<Value>>) {
+        return result_contract<multimodal_value_t<Value>>(version);
     } else if constexpr (std::is_same_v<Value, ToolResult>) {
         return {};
     } else if constexpr (std::is_void_v<Value>) {
@@ -355,14 +645,23 @@ ToolResult make_result(R &&result, bool wrap, ProtocolVersion version) {
         if (!result.has_value()) {
             using Error = expected_traits<Value>::error_type;
             const auto &error = result.error();
+            auto message = [&] {
+                if constexpr (requires {
+                                  std::string(tool_error_traits<Error>::message(error));
+                              }) {
+                    return std::string(tool_error_traits<Error>::message(error));
+                } else {
+                    return std::string("Tool execution failed");
+                }
+            }();
             if constexpr (requires {
-                              std::string(
-                                  tool_error_traits<Error>::message(error));
+                              { tool_error_traits<Error>::details(error) }
+                                  -> std::same_as<ToolErrorDetails>;
                           }) {
-                return ToolResult::error(
-                    std::string(tool_error_traits<Error>::message(error)));
+                return ToolResult::error(std::move(message),
+                                         tool_error_traits<Error>::details(error));
             } else {
-                return ToolResult::error("Tool execution failed");
+                return ToolResult::error(std::move(message));
             }
         }
         if constexpr (std::is_void_v<
@@ -371,6 +670,17 @@ ToolResult make_result(R &&result, bool wrap, ProtocolVersion version) {
         } else {
             return make_result(*std::forward<R>(result), wrap, version);
         }
+    } else if constexpr (!std::is_same_v<Value, multimodal_value_t<Value>>) {
+        auto output = mcp::encode<multimodal_value_t<Value>>(result.value);
+        auto content = std::forward<R>(result).content;
+        if (version == ProtocolVersion::v2025_11_25) {
+            if (wrap) {
+                output = Json{{"value", std::move(output)}};
+            }
+            content.emplace_back(TextContent{output.dump()});
+        }
+        return ToolResult::from_content(std::move(content), std::move(output),
+                                        version);
     } else if constexpr (std::is_same_v<Value, ToolResult>) {
         return std::forward<R>(result);
     } else {
@@ -436,9 +746,11 @@ consteval bool matches_tool_signature(type_list<Args...> /*unused*/) {
     if constexpr (ToolCallable<F, Args...>) {
         using Result = std::remove_cvref_t<tool_result_t<F, Args...>>;
         if constexpr (std::is_void_v<typename Tool::Error>) {
-            return std::same_as<Result, typename Tool::Output>;
+            return std::same_as<multimodal_value_t<Result>,
+                                typename Tool::Output>;
         } else if constexpr (expected_traits<Result>::value) {
-            return std::same_as<typename expected_traits<Result>::value_type,
+            return std::same_as<multimodal_value_t<typename expected_traits<
+                                    Result>::value_type>,
                                 typename Tool::Output> &&
                    std::same_as<typename expected_traits<Result>::error_type,
                                 typename Tool::Error>;

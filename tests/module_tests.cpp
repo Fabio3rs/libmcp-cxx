@@ -13,6 +13,33 @@
 
 import mcp;
 
+static_assert(mcp::CallModifier<mcp::call_args::Timeout>);
+static_assert(mcp::CallModifier<mcp::call_args::Deadline>);
+static_assert(mcp::CallModifier<mcp::call_args::StopToken>);
+static_assert(mcp::CallModifier<mcp::call_args::Metadata>);
+static_assert(mcp::CallModifier<mcp::call_args::Trace>);
+static_assert(std::same_as<decltype(mcp::read_cache_hint(mcp::Json{})),
+                           std::optional<mcp::CacheHint>>);
+static_assert(std::derived_from<mcp::TaskStore, mcp::TaskStorage>);
+static_assert(std::constructible_from<mcp::TaskInputRequest, mcp::FormElicitation>);
+static_assert(std::invocable<mcp::RequestObserver, const mcp::RequestObservation &>);
+static_assert(mcp::CallModifier<mcp::call_args::MaxResponseSize>);
+static_assert(mcp::CallModifier<mcp::call_args::OnNotification>);
+static_assert(mcp::CallModifier<mcp::call_args::RequestCapabilities>);
+static_assert(mcp::ToolModifier<mcp::tool_args::ReadOnly>);
+static_assert(mcp::ToolModifier<mcp::apps::ToolUi>);
+static_assert(mcp::ToolModifier<mcp::tool_args::RequireScope>);
+static_assert(mcp::OperationScopeModifier<mcp::tool_args::RequireScope>);
+static_assert(mcp::OperationModifier<mcp::tool_args::Title, mcp::PromptDescriptor>);
+static_assert(!mcp::OperationModifier<mcp::tool_args::ReadOnly, mcp::PromptDescriptor>);
+static_assert(mcp::StdioModifier<mcp::stdio_args::Identity>);
+static_assert(mcp::StdioModifier<mcp::stdio_args::Authorize>);
+static_assert(mcp::StdioModifier<mcp::stdio_args::MaxMessageBytes>);
+static_assert(mcp::StdioModifier<mcp::stdio_args::MaxParallelClientRequests>);
+static_assert(mcp::StdioModifier<mcp::stdio_args::Executor>);
+static_assert(mcp::SubscriptionModifier<mcp::subscription_args::MaxResourceUris>);
+static_assert(mcp::TaskStoreModifier<mcp::task_store_args::Ttl>);
+
 mcp::Server make_header_server();
 
 struct Input {
@@ -61,6 +88,9 @@ static_assert(mcp::ToolInput<NoArguments::Input> &&
 enum class Failure { unavailable };
 template <> struct mcp::tool_error_traits<Failure> {
     static const char *message(Failure) { return "Unavailable"; }
+    static mcp::ToolErrorDetails details(Failure) {
+        return {.code = "unavailable"};
+    }
 };
 struct ExpectedTool : NoArguments {
     using Error = Failure;
@@ -137,6 +167,10 @@ template <> struct mcp::reflect<reflection_test::Child> {
 static_assert(mcp::Reflected<reflection_test::Child>);
 
 int main() {
+    mcp::Server subscriber{"subscriber", "1"};
+    subscriber.set_catalog_limits(mcp::catalog_args::MaxItemsPerPage{16},
+                                  mcp::catalog_args::MaxBytesPerPage{16384});
+    subscriber.enable_subscriptions(mcp::subscription_args::MaxResourceUris{8});
     const auto model = mcp::schema_model<Constructed>();
     if (!std::holds_alternative<mcp::ObjectSchema>(model.root.node) ||
         mcp::schema_json(model).at("type") != "object") {
@@ -159,6 +193,7 @@ int main() {
     const StrongInteger strong{42};
     if (mcp::decode<StrongInteger>(mcp::encode(strong)).value != 42 ||
         mcp::encode_json_text(strong) != "42" ||
+        mcp::params(mcp::param("value", strong)).at("value") != 42 ||
         mcp::schema<StrongInteger>().at("type") != "integer") {
         return 1;
     }
@@ -188,19 +223,35 @@ int main() {
         "test") {
         return 1;
     }
+    mcp::Server apps_server{"module-apps-test", "1"};
+    const std::string uri = "ui://module/panel";
+    mcp::apps::add_resource(apps_server, {.uri = uri, .name = "Panel"},
+                            "<p>Module panel</p>");
+    apps_server.add_tool(
+        mcp::make_tool("view", mcp::args(), [] { return std::string{"Module panel"}; }),
+        mcp::apps::ToolUi{.resource_uri = uri});
+    const auto ui = mcp::apps::read_tool_ui(
+        {.name = "view", .descriptor = apps_server.list_tools().at("tools").at(0)});
+    if (!ui || ui->resource_uri != uri ||
+        !mcp::apps::supports({{"extensions", mcp::apps::client_extensions()}})) {
+        return 1;
+    }
     auto header_server = make_header_server();
     std::istringstream requests(R"({"jsonrpc":"2.0","id":7,"method":"ping"})");
     std::ostringstream replies;
-    if (mcp::run_stdio(header_server, requests, replies) != 0 ||
+    if (mcp::run_stdio(header_server, requests, replies,
+                       mcp::stdio_args::MaxJsonDepth{64}) != 0 ||
         mcp::parse_message(replies.str()).at("id") != 7) {
         return 1;
     }
     std::istringstream empty;
-    mcp::Client client(mcp::stdio_client_transport(empty, replies));
+    mcp::Client client(mcp::stdio_client_transport(
+        empty, replies, mcp::stdio_args::MaxMessageBytes{4096}));
     mcp::Server server{"module-test", "1"};
     server.prompt(
         "review", "Review source", mcp::args("code"),
-        [](std::string code) { return mcp::user_message(std::move(code)); });
+        [](std::string code) { return mcp::user_message(std::move(code)); },
+        mcp::tool_args::Title{"Code review"});
     server.add_tool<Input>("project",
                            "Project the input onto the output contract",
                            [](Input input) { return input; });

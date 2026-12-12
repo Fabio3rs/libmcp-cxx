@@ -13,13 +13,36 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace mcp {
+
+namespace detail {
+struct SubscriptionStream;
+}
 
 struct Session {
     enum class Phase { fresh, initialized, ready };
     Phase phase = Phase::fresh;
     ProtocolVersion version = default_protocol_version;
+    // Transport support for a long-lived response and an optional host policy
+    // for individual URIs in the subscription filter.
+    bool can_listen = false;
+    std::function<bool(std::string_view)> authorize_subscription_resource{};
+    std::optional<LogLevel> log_level{};
+    std::shared_ptr<detail::SubscriptionStream> legacy_subscriptions{};
+    Json legacy_client_capabilities = Json::object();
+    std::function<std::optional<Json>(std::string_view, const Json &,
+                                     std::stop_token)> legacy_input_exchange{};
+    // Optional host policy refreshed before each subscription event.
+    std::function<bool()> authorize_subscription{};
+    // Bound by a successful legacy initialize. Scopes are checked per request.
+    struct LegacyIdentity {
+        bool authenticated = false;
+        std::string issuer;
+        std::string subject;
+    };
+    std::optional<LegacyIdentity> legacy_identity{};
 };
 
 class MCP_CORE_API ParseError : public std::runtime_error {
@@ -54,6 +77,131 @@ concept BindableMember =
     supports_tool_result<typename function_traits<Member>::result_type>();
 } // namespace detail
 
+template <class Modifier>
+concept OperationScopeModifier =
+    ConfigurationModifier<Modifier, std::vector<std::string>>;
+
+template <class Modifier, class Descriptor>
+concept OperationModifier = OperationScopeModifier<Modifier> ||
+    ConfigurationModifier<Modifier, Descriptor>;
+
+namespace detail {
+template <class Descriptor, OperationModifier<Descriptor>... Modifiers>
+std::vector<std::string> apply_operation_modifiers(
+    Descriptor &descriptor, Modifiers &&...modifiers) {
+    std::vector<std::string> scopes;
+    auto apply = [&]<class Modifier>(Modifier &&modifier) {
+        if constexpr (OperationScopeModifier<Modifier>) {
+            std::forward<Modifier>(modifier)(scopes);
+        } else {
+            std::forward<Modifier>(modifier)(descriptor);
+        }
+    };
+    (apply(std::forward<Modifiers>(modifiers)), ...);
+    return scopes;
+}
+} // namespace detail
+
+struct SubscriptionOptions {
+    std::size_t max_active = 32;
+    std::size_t max_pending_events = 32;
+    std::size_t max_pending_bytes = 256 * 1024;
+    std::size_t max_resource_uris = 128;
+};
+
+template <class Modifier>
+concept SubscriptionModifier = ConfigurationModifier<Modifier, SubscriptionOptions>;
+
+namespace subscription_args {
+
+struct MaxActive {
+    std::size_t value;
+    void operator()(SubscriptionOptions &options) const {
+        options.max_active = value;
+    }
+};
+
+struct MaxPendingEvents {
+    std::size_t value;
+    void operator()(SubscriptionOptions &options) const {
+        options.max_pending_events = value;
+    }
+};
+
+struct MaxPendingBytes {
+    std::size_t value;
+    void operator()(SubscriptionOptions &options) const {
+        options.max_pending_bytes = value;
+    }
+};
+
+struct MaxResourceUris {
+    std::size_t value;
+    void operator()(SubscriptionOptions &options) const {
+        options.max_resource_uris = value;
+    }
+};
+
+} // namespace subscription_args
+
+struct CatalogLimits {
+    std::size_t max_items_per_page = 100;
+    // UTF-8 JSON response bytes, including its envelope and continuation.
+    std::size_t max_bytes_per_page = detail::default_message_bytes;
+};
+
+template <class Modifier>
+concept CatalogModifier = ConfigurationModifier<Modifier, CatalogLimits>;
+
+namespace catalog_args {
+
+struct MaxItemsPerPage {
+    std::size_t value;
+    void operator()(CatalogLimits &limits) const {
+        limits.max_items_per_page = value;
+    }
+};
+
+struct MaxBytesPerPage {
+    std::size_t value;
+    void operator()(CatalogLimits &limits) const {
+        limits.max_bytes_per_page = value;
+    }
+};
+
+} // namespace catalog_args
+
+enum class CacheOperation {
+    discover,
+    list_tools,
+    list_prompts,
+    list_resources,
+    list_resource_templates,
+    read_resource,
+};
+
+enum class RequestOutcome {
+    complete,
+    tool_error,
+    protocol_error,
+    input_required,
+    task,
+    no_response,
+    internal_error,
+};
+
+struct RequestObservation {
+    // Borrowed for the callback. Fixed protocol method name, or "unknown".
+    std::string_view method;
+    ProtocolVersion version;
+    std::chrono::nanoseconds elapsed;
+    RequestOutcome outcome;
+    std::optional<std::int64_t> rpc_error_code{};
+    bool stop_requested = false;
+};
+
+using RequestObserver = std::function<void(const RequestObservation &)>;
+
 class MCP_CORE_API Server {
   public:
     using Handler = ToolDefinition::Handler;
@@ -75,7 +223,45 @@ class MCP_CORE_API Server {
     // Configure one task store for each server authorization domain before
     // dispatch.
     void enable_tasks(std::shared_ptr<TaskStore> store);
+    void enable_task_storage(std::shared_ptr<TaskStorage> storage);
     void set_catalog_page_size(std::size_t size);
+    void set_catalog_limits(CatalogLimits limits);
+    template <CatalogModifier... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    void set_catalog_limits(Modifiers &&...modifiers) {
+        set_catalog_limits(detail::compose_configuration<CatalogLimits>(
+            std::forward<Modifiers>(modifiers)...));
+    }
+
+    // Modern cache hints are disabled by default. Configure before serving.
+    // Shared hints apply only to anonymous requests.
+    void set_cache_hint(CacheOperation operation, CacheHint hint);
+    void enable_subscriptions(SubscriptionOptions options = {});
+
+    template <SubscriptionModifier... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    void enable_subscriptions(Modifiers &&...modifiers) {
+        enable_subscriptions(detail::compose_configuration<SubscriptionOptions>(
+            std::forward<Modifiers>(modifiers)...));
+    }
+    void enable_logging();
+    // Advertise an extension implemented by the host. Configure before serving.
+    void register_extension(std::string id, Json settings = Json::object());
+    // Configure before serving. Invoked inline, potentially concurrently.
+    // Exceptions from the observer do not affect the request.
+    void set_request_observer(RequestObserver observer);
+    // Transport hooks for a legacy session with an independent event stream.
+    void prepare_legacy_subscriptions(Session &session) const;
+    void close_legacy_subscriptions(const Session &session) const;
+    bool take_legacy_notification(const Session &session, Json &notification,
+                                  const AuthContext *auth) const;
+    // These methods may be called by application workers while serving.
+    void notify_tools_changed() const;
+    void notify_prompts_changed() const;
+    void notify_resources_changed() const;
+    void notify_resource_updated(std::string_view uri) const;
+    void close_subscriptions() const;
+
     using TaskStarter = detail::move_only_function<void(
         TaskHandle, const RequestContext &, const Json &)>;
     Server &
@@ -85,9 +271,122 @@ class MCP_CORE_API Server {
                   ToolDefinition::ContextHandler fallback = {},
                   std::optional<std::chrono::milliseconds> ttl = std::nullopt);
 
+    // Run the input stage before allocating a Task. An empty result starts
+    // the Task and passes the completed MRTR round to the starter.
+    using TaskInput = detail::move_only_function<std::optional<InputRequired>(
+        const RequestContext &, const Json &)>;
+    Server &add_interactive_task_tool(
+        std::string name, std::string description, Json input_schema,
+        TaskInput input, TaskStarter start,
+        std::vector<std::string> required_scopes = {},
+        ToolDefinition::ContextHandler fallback = {},
+        std::optional<std::chrono::milliseconds> ttl = {});
+
+    // Prepare typed arguments before allocating a task. The starter may
+    // retain its handle for completion by an external worker.
+    template <ToolContract Contract, class Start,
+              class Fallback = std::nullptr_t, class InputStage = std::nullptr_t>
+        requires ToolInput<typename Contract::Input> &&
+                 (detail::supports_tool_result<typename Contract::Output>()) &&
+                 std::constructible_from<std::decay_t<Start>, Start> &&
+                 ((std::is_void_v<typename Contract::Input> &&
+                   std::invocable<std::decay_t<Start> &,
+                                  TypedTaskHandle<typename Contract::Output>,
+                                  const RequestContext &>) ||
+                  std::invocable<std::decay_t<Start> &,
+                                 TypedTaskHandle<typename Contract::Output>,
+                                 const RequestContext &,
+                                 typename Contract::Input>) &&
+                 (std::is_null_pointer_v<std::decay_t<Fallback>> ||
+                  ToolImplementation<std::decay_t<Fallback>, Contract>) &&
+                 std::constructible_from<std::decay_t<InputStage>, InputStage> &&
+                 (std::is_null_pointer_v<std::decay_t<InputStage>> ||
+                  (std::is_void_v<typename Contract::Input> &&
+                   std::is_invocable_r_v<std::optional<InputRequired>,
+                                         std::decay_t<InputStage> &,
+                                         const RequestContext &>) ||
+                  std::is_invocable_r_v<
+                      std::optional<InputRequired>, std::decay_t<InputStage> &,
+                      const RequestContext &,
+                      std::add_lvalue_reference_t<const typename Contract::Input>>)
+    Server &add_task_tool(Start &&start, Fallback &&fallback = nullptr,
+                          std::vector<std::string> required_scopes = {},
+                          std::optional<std::chrono::milliseconds> ttl = {},
+                          InputStage &&input_stage = nullptr) {
+        using Input = typename Contract::Input;
+        using Output = typename Contract::Output;
+        detail::require_tool_callback(start);
+        if constexpr (!std::is_null_pointer_v<std::decay_t<InputStage>>) {
+            detail::require_tool_callback(input_stage);
+        }
+        auto tool = [&] {
+            if constexpr (!std::is_null_pointer_v<std::decay_t<Fallback>>) {
+                return mcp::make_tool<Contract>(
+                    std::forward<Fallback>(fallback));
+            } else {
+                auto input = [] {
+                    if constexpr (std::is_void_v<Input>) {
+                        return mcp::arguments().schema();
+                    } else {
+                        return mcp::schema<Input>(SchemaDirection::Input);
+                    }
+                }();
+                auto output = detail::result_contract<Output>();
+                return ToolDefinition::contextual(
+                           std::string(std::string_view(Contract::name)),
+                           std::move(input), {}, std::move(output.schema),
+                           output.wrap)
+                    .description(
+                        std::string(std::string_view(Contract::description)));
+            }
+        }();
+        auto prepare = [
+            start = std::decay_t<Start>(std::forward<Start>(start)),
+            stage = std::decay_t<InputStage>(std::forward<InputStage>(input_stage))](
+                const RequestContext &context, const Json &arguments)
+                mutable -> TaskPreparation {
+            if constexpr (std::is_void_v<Input>) {
+                if (!arguments.empty()) {
+                    throw ValidationError("$.arguments", "expected no arguments");
+                }
+                if constexpr (!std::is_null_pointer_v<std::decay_t<InputStage>>) {
+                    if (std::optional<InputRequired> request = std::invoke(stage, context)) {
+                        return std::move(*request);
+                    }
+                }
+                return PreparedTask{[&start](TaskHandle task, const RequestContext &ctx) {
+                    std::invoke(start, TypedTaskHandle<Output>(std::move(task)), ctx);
+                }};
+            } else {
+                auto input = mcp::decode<Input>(arguments, "$.arguments");
+                if constexpr (!std::is_null_pointer_v<std::decay_t<InputStage>>) {
+                    if (std::optional<InputRequired> request =
+                            std::invoke(stage, context, std::as_const(input))) {
+                        return std::move(*request);
+                    }
+                }
+                return PreparedTask{[&start, input = std::move(input)](
+                    TaskHandle task, const RequestContext &ctx) mutable {
+                    std::invoke(start, TypedTaskHandle<Output>(std::move(task)),
+                                ctx, std::move(input));
+                }};
+            }
+        };
+        return register_task_tool(std::move(tool), std::move(prepare),
+                                  std::move(required_scopes), ttl);
+    }
+
     using PromptHandler = detail::move_only_function<PromptResult(
         const RequestContext &, const Json &)>;
     Server &add_raw_prompt(PromptDescriptor descriptor, PromptHandler render,
+                           std::vector<std::string> required_scopes = {});
+
+    using InteractivePromptHandler =
+        detail::move_only_function<InteractiveResult<PromptResult>(
+            const RequestContext &, const Json &)>;
+    Server &
+    add_interactive_prompt(PromptDescriptor descriptor,
+                           InteractivePromptHandler render,
                            std::vector<std::string> required_scopes = {});
 
     template <std::size_t N, class F>
@@ -95,16 +394,24 @@ class MCP_CORE_API Server {
     Server &prompt(std::string name, std::string description,
                    argument_names<N> names, F &&callback,
                    std::vector<std::string> required_scopes = {}) {
+        return prompt(
+            PromptDescriptor{.name = std::move(name),
+                             .description = std::move(description)},
+            std::move(names), std::forward<F>(callback),
+            std::move(required_scopes));
+    }
+
+  private:
+    template <std::size_t N, class F>
+        requires detail::PromptCallback<F, N>
+    Server &prompt(PromptDescriptor descriptor, argument_names<N> names,
+                   F &&callback, std::vector<std::string> required_scopes) {
         if constexpr (detail::nullable_prompt_callback<
                           std::remove_cvref_t<F>>) {
             if (!callback) {
                 throw std::invalid_argument("Prompt requires a handler");
             }
         }
-        PromptDescriptor descriptor{
-            .name = std::move(name),
-            .description = std::move(description),
-        };
         auto handler = detail::bind_prompt(descriptor, std::move(names),
                                            std::forward<F>(callback),
                                            std::make_index_sequence<N>{});
@@ -112,6 +419,39 @@ class MCP_CORE_API Server {
                               std::move(required_scopes));
     }
 
+  public:
+    template <std::size_t N, class F>
+        requires detail::InteractivePromptCallback<F, N>
+    Server &interactive_prompt(std::string name, std::string description,
+                               argument_names<N> names, F &&callback,
+                               std::vector<std::string> required_scopes = {}) {
+        return interactive_prompt(
+            PromptDescriptor{.name = std::move(name),
+                             .description = std::move(description)},
+            std::move(names), std::forward<F>(callback),
+            std::move(required_scopes));
+    }
+
+  private:
+    template <std::size_t N, class F>
+        requires detail::InteractivePromptCallback<F, N>
+    Server &interactive_prompt(PromptDescriptor descriptor,
+                               argument_names<N> names, F &&callback,
+                               std::vector<std::string> required_scopes) {
+        if constexpr (detail::nullable_prompt_callback<
+                          std::remove_cvref_t<F>>) {
+            if (!callback) {
+                throw std::invalid_argument("Prompt requires a handler");
+            }
+        }
+        auto handler = detail::bind_prompt<true>(descriptor, std::move(names),
+                                                 std::forward<F>(callback),
+                                                 std::make_index_sequence<N>{});
+        return add_interactive_prompt(std::move(descriptor), std::move(handler),
+                                      std::move(required_scopes));
+    }
+
+  public:
     using ResourceReader =
         detail::move_only_function<std::vector<ResourceContents>(
             const RequestContext &)>;
@@ -127,6 +467,113 @@ class MCP_CORE_API Server {
                           ResourceTemplateReader read,
                           std::vector<std::string> required_scopes = {});
 
+    using InteractiveResourceReader =
+        detail::move_only_function<InteractiveResult<
+            std::vector<ResourceContents>>(const RequestContext &)>;
+    using InteractiveResourceTemplateReader = detail::move_only_function<
+        InteractiveResult<std::vector<ResourceContents>>(
+            const RequestContext &, std::string_view uri,
+            const Json &arguments)>;
+    Server &
+    add_interactive_resource(ResourceLink descriptor,
+                             InteractiveResourceReader read,
+                             std::vector<std::string> required_scopes = {});
+    Server &add_interactive_resource_template(
+        ResourceTemplate descriptor, InteractiveResourceTemplateReader read,
+        std::vector<std::string> required_scopes = {});
+
+    template <OperationModifier<PromptDescriptor>... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server &add_raw_prompt(
+        PromptDescriptor descriptor, PromptHandler render,
+        Modifiers &&...modifiers) {
+        auto scopes = detail::apply_operation_modifiers(
+            descriptor, std::forward<Modifiers>(modifiers)...);
+        return add_raw_prompt(
+            std::move(descriptor), std::move(render), std::move(scopes));
+    }
+
+    template <OperationModifier<PromptDescriptor>... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server &add_interactive_prompt(
+        PromptDescriptor descriptor, InteractivePromptHandler render,
+        Modifiers &&...modifiers) {
+        auto scopes = detail::apply_operation_modifiers(
+            descriptor, std::forward<Modifiers>(modifiers)...);
+        return add_interactive_prompt(
+            std::move(descriptor), std::move(render), std::move(scopes));
+    }
+
+    template <OperationModifier<ResourceLink>... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server &add_resource(
+        ResourceLink descriptor, ResourceReader read,
+        Modifiers &&...modifiers) {
+        auto scopes = detail::apply_operation_modifiers(
+            descriptor, std::forward<Modifiers>(modifiers)...);
+        return add_resource(
+            std::move(descriptor), std::move(read), std::move(scopes));
+    }
+
+    template <OperationModifier<ResourceTemplate>... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server &add_resource_template(
+        ResourceTemplate descriptor, ResourceTemplateReader read,
+        Modifiers &&...modifiers) {
+        auto scopes = detail::apply_operation_modifiers(
+            descriptor, std::forward<Modifiers>(modifiers)...);
+        return add_resource_template(
+            std::move(descriptor), std::move(read), std::move(scopes));
+    }
+
+    template <OperationModifier<ResourceLink>... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server &add_interactive_resource(
+        ResourceLink descriptor, InteractiveResourceReader read,
+        Modifiers &&...modifiers) {
+        auto scopes = detail::apply_operation_modifiers(
+            descriptor, std::forward<Modifiers>(modifiers)...);
+        return add_interactive_resource(
+            std::move(descriptor), std::move(read), std::move(scopes));
+    }
+
+    template <OperationModifier<ResourceTemplate>... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server &add_interactive_resource_template(
+        ResourceTemplate descriptor, InteractiveResourceTemplateReader read,
+        Modifiers &&...modifiers) {
+        auto scopes = detail::apply_operation_modifiers(
+            descriptor, std::forward<Modifiers>(modifiers)...);
+        return add_interactive_resource_template(
+            std::move(descriptor), std::move(read), std::move(scopes));
+    }
+
+    template <std::size_t N, class F,
+              OperationModifier<PromptDescriptor>... Modifiers>
+        requires(detail::PromptCallback<F, N> && sizeof...(Modifiers) > 0)
+    Server &prompt(std::string name, std::string description,
+                   argument_names<N> names, F &&callback, Modifiers &&...modifiers) {
+        PromptDescriptor descriptor{.name = std::move(name),
+                                    .description = std::move(description)};
+        auto scopes = detail::apply_operation_modifiers(
+            descriptor, std::forward<Modifiers>(modifiers)...);
+        return prompt(std::move(descriptor), std::move(names),
+                      std::forward<F>(callback), std::move(scopes));
+    }
+
+    template <std::size_t N, class F,
+              OperationModifier<PromptDescriptor>... Modifiers>
+        requires(detail::InteractivePromptCallback<F, N> && sizeof...(Modifiers) > 0)
+    Server &interactive_prompt(std::string name, std::string description,
+                   argument_names<N> names, F &&callback, Modifiers &&...modifiers) {
+        PromptDescriptor descriptor{.name = std::move(name),
+                                    .description = std::move(description)};
+        auto scopes = detail::apply_operation_modifiers(
+            descriptor, std::forward<Modifiers>(modifiers)...);
+        return interactive_prompt(std::move(descriptor), std::move(names),
+                                  std::forward<F>(callback), std::move(scopes));
+    }
+
     using CompletionHandler = detail::move_only_function<CompletionResult(
         const RequestContext &, std::string_view prefix,
         const CompletionArguments &)>;
@@ -135,6 +582,13 @@ class MCP_CORE_API Server {
 
     Server &add_tool(ToolDefinition tool);
     Server &add_tools(ToolGroup group);
+
+    template <ToolModifier... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server &add_tool(ToolDefinition tool, Modifiers &&...modifiers) {
+        detail::apply_modifiers(tool, std::forward<Modifiers>(modifiers)...);
+        return add_tool(std::move(tool));
+    }
 
     template <class Contract = void, class F>
         requires ToolImplementation<
@@ -203,9 +657,9 @@ class MCP_CORE_API Server {
             [owner = std::decay_t<Object>(std::forward<Object>(receiver)),
              // The invocation forwards each decoded argument to the member.
              // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward)
-             member]<class... A>(A &&...args) mutable -> decltype(auto) {
-            return std::invoke(member, owner, std::forward<A>(args)...);
-        };
+             member]<class... A>(A &&...args) mutable -> decltype(auto)
+            requires std::invocable<Member &, std::decay_t<Object> &, A...>
+        { return std::invoke(member, owner, std::forward<A>(args)...); };
         return add_tool(std::move(name), std::move(description),
                         std::move(inferred), std::move(bound));
     }
@@ -229,10 +683,32 @@ class MCP_CORE_API Server {
                                  std::stop_token stop_token,
                                  const AuthContext *auth) const;
 
+    // The sink synchronously writes a request-scoped notification and returns
+    // whether it was sent. It must not reenter the same request.
+    using NotificationSink = std::function<bool(const Json &)>;
+    std::optional<Json> dispatch(Session &session, const Json &request,
+                                 std::stop_token stop_token,
+                                 const AuthContext *auth,
+                                 NotificationSink notify) const;
+
   private:
+    std::optional<Json> dispatch_message(Session &session, const Json &request,
+                                         std::stop_token stop_token,
+                                         const AuthContext *auth,
+                                         NotificationSink notify) const;
+
     [[nodiscard]] Json list_tools(ProtocolVersion version,
                                   const AuthContext *auth) const;
     Server &register_tools(std::span<ToolDefinition> tools);
+
+    using PreparedTask =
+        detail::move_only_function<void(TaskHandle, const RequestContext &)>;
+    using TaskPreparation = std::variant<InputRequired, PreparedTask>;
+    using PrepareTask = detail::move_only_function<TaskPreparation(
+        const RequestContext &, const Json &)>;
+    Server &register_task_tool(ToolDefinition tool, PrepareTask prepare,
+                               std::vector<std::string> required_scopes,
+                               std::optional<std::chrono::milliseconds> ttl);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

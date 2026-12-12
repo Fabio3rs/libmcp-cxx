@@ -186,6 +186,24 @@ async def open_session(connection):
             yield session
 
 
+async def check_stdio_progress(connection, modern):
+    updates = []
+
+    async def receive(progress, total, message):
+        updates.append((progress, total, message))
+
+    async with connection as streams:
+        async with ClientSession(*streams, read_timeout_seconds=5) as session:
+            if modern:
+                await session.discover()
+            else:
+                await session.initialize()
+            result = await session.call_tool("measure_progress", progress_callback=receive)
+            assert not result.is_error
+            assert result.structured_content == (42 if modern else {"value": 42})
+            assert updates == [(0, 2, "starting"), (2, 2, "finished")]
+
+
 async def check_prompts(connection, modern):
     async with connection as streams:
         async with ClientSession(*streams, read_timeout_seconds=5) as session:
@@ -299,7 +317,8 @@ def fuzz_compound_codecs(connect, hypothesis_settings, run_seed):
         exercise = seed(run_seed)(exercise)
     with start_blocking_portal() as portal:
         with portal.wrap_async_context_manager(open_session(connect())) as session:
-            tool, = portal.call(session.list_tools).tools
+            tool, = (tool for tool in portal.call(session.list_tools).tools
+                     if tool.name == "echo_values")
             assert tool.name == "echo_values"
             Draft202012Validator.check_schema(tool.input_schema)
             Draft202012Validator.check_schema(tool.output_schema)
@@ -335,6 +354,8 @@ def main():
     if args.codec_fixture:
         for modern in (False, True):
             asyncio.run(check_prompts(connect(), modern))
+            if args.transport == "stdio":
+                asyncio.run(check_stdio_progress(connect(), modern))
         fuzz_compound_codecs(connect, hypothesis_settings, args.seed)
         print(f"{args.transport}: official SDK compound codec properties passed")
         return

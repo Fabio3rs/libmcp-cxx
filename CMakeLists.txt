@@ -78,7 +78,7 @@ function(mcp_configure_library target component)
   add_library(mcp::${component} ALIAS ${target})
 endfunction()
 
-set(_mcp_core_sources src/server.cpp src/schema_compatibility.cpp src/tasks.cpp src/client.cpp)
+set(_mcp_core_sources src/server.cpp src/schema_compatibility.cpp src/tasks.cpp src/client.cpp src/content.cpp src/apps.cpp)
 add_library(mcp_core ${_mcp_library_type} ${_mcp_core_sources})
 mcp_configure_library(mcp_core core)
 target_link_libraries(mcp_core PUBLIC
@@ -106,7 +106,7 @@ if(MCP_ENABLE_MODULES)
 endif()
 
 if(MCP_ENABLE_HTTP)
-  add_library(mcp_http ${_mcp_library_type} src/http.cpp src/http_client.cpp)
+  add_library(mcp_http ${_mcp_library_type} src/http.cpp src/http_client.cpp src/http_oauth.cpp)
   mcp_configure_library(mcp_http http)
   target_link_libraries(mcp_http PUBLIC mcp_core
     "$<BUILD_INTERFACE:httplib::httplib>"
@@ -140,7 +140,8 @@ if(MCP_BUILD_CONFORMANCE_FIXTURE)
     message(FATAL_ERROR "MCP_BUILD_CONFORMANCE_FIXTURE requires MCP_ENABLE_HTTP")
   endif()
   add_executable(mcp_conformance_fixture tests/conformance/fixture.cpp)
-  target_link_libraries(mcp_conformance_fixture PRIVATE mcp::http)
+  find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+  target_link_libraries(mcp_conformance_fixture PRIVATE mcp::http OpenSSL::Crypto)
 endif()
 
 if(MCP_BUILD_EXAMPLES)
@@ -157,6 +158,8 @@ if(MCP_BUILD_EXAMPLES)
     target_link_libraries(mcp_http_client_demo PRIVATE mcp::http)
     add_executable(mcp_http_server examples/http_server.cpp)
     target_link_libraries(mcp_http_server PRIVATE mcp::http)
+    add_executable(mcp_apps_demo examples/mcp_apps/server.cpp)
+    target_link_libraries(mcp_apps_demo PRIVATE mcp::http)
   endif()
 endif()
 

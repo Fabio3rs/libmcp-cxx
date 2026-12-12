@@ -1,8 +1,10 @@
+#include <mcp/apps.hpp>
 #include <atomic>
 #include <barrier>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -16,7 +18,12 @@
 #include <thread>
 #include <tuple>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -49,6 +56,10 @@ template <> struct mcp::reflect<CheckedInput> {
 template <> struct mcp::tool_error_traits<ArithmeticError> {
     static std::string_view message(ArithmeticError) {
         return "Use a nonnegative value";
+    }
+    static mcp::ToolErrorDetails details(ArithmeticError) {
+        return {.code = "negative_value", .path = "/value",
+                .details = {{"minimum", 0}}};
     }
 };
 
@@ -139,6 +150,48 @@ struct SeparateContract {
     static constexpr auto description = "Register a callback separately";
 };
 
+void test_dynamic_parameters() {
+    std::string source = "owned";
+    auto retained = mcp::param("text", std::string_view(source));
+    source = "changed";
+    const auto options =
+        mcp::params(retained, mcp::param("literal", "value"),
+                    mcp::param("absent", std::optional<int>{}),
+                    mcp::param("missing", mcp::presence<int>{}),
+                    mcp::param("optional", std::optional<int>{7}),
+                    mcp::param("null", nullptr),
+                    mcp::param("presence_null", mcp::presence<int>{nullptr}),
+                    mcp::param("present", mcp::presence<int>{std::in_place, 8}),
+                    mcp::param("raw", mcp::Json{{"a", 9}}));
+    check(options == mcp::Json{{"text", "owned"},
+                               {"literal", "value"},
+                               {"optional", 7},
+                               {"null", nullptr},
+                               {"presence_null", nullptr},
+                               {"present", 8},
+                               {"raw", {{"a", 9}}}} &&
+              mcp::params().is_object() && mcp::params().empty() &&
+              mcp::params(retained).at("text") == "owned",
+          "parameters own encoded values and preserve absence and null");
+    try {
+        (void)mcp::params(mcp::param("duplicate", std::optional<int>{}),
+                          mcp::param("duplicate", 1));
+        check(false, "duplicate parameter accepted");
+    } catch (const std::invalid_argument &) {
+    }
+    try {
+        (void)mcp::param("", 1);
+        check(false, "empty parameter name accepted");
+    } catch (const std::invalid_argument &) {
+    }
+    try {
+        const char *null_string = nullptr;
+        (void)mcp::param("null_string", null_string);
+        check(false, "null C string parameter accepted");
+    } catch (const std::invalid_argument &) {
+    }
+}
+
 void test_client_errors() {
     mcp::Server server{"client-test", "1"};
     server.tool("malformed", mcp::args(), [] {
@@ -175,6 +228,39 @@ void test_client_errors() {
     check(client.call<SeparateContract>({.value = 40}).value == 42,
           "client and server share a contract without sharing the move-only "
           "implementation");
+    struct ClearTimeout {
+        std::unique_ptr<int> state = std::make_unique<int>(1);
+        void operator()(mcp::CallOptions &options) && {
+            if (state && options.timeout == std::chrono::seconds(1)) {
+                options.timeout.reset();
+            }
+        }
+    };
+    static_assert(mcp::CallModifier<ClearTimeout>);
+    static_assert(!mcp::CallModifier<ClearTimeout &>);
+    static_assert(!mcp::CallModifier<mcp::Json>);
+    const mcp::call_args::Timeout timeout{std::chrono::seconds(1)};
+    check(client.call<SeparateContract>({.value = 40}, timeout, ClearTimeout{})
+                  .value == 42,
+          "typed call applies move-only modifiers in argument order");
+    const auto bound = client.bind<ExplicitCallbackInput, int>("separate");
+    check(bound({.value = 40}, timeout, ClearTimeout{}).value == 42 &&
+              client.call_dynamic("separate",
+                                  mcp::params(mcp::param("value", 40)), timeout,
+                                  ClearTimeout{})
+                      .at("structuredContent")
+                      .at("value") == 42,
+          "bound and dynamic calls use the same modifier composition");
+    std::stop_source stop;
+    stop.request_stop();
+    try {
+        (void)client.call<EmptyResultContract>(
+            mcp::call_args::StopToken{stop.get_token()});
+        check(false, "typed call accepted a cancelled request");
+    } catch (const mcp::CallError &error) {
+        check(error.kind() == mcp::CallError::Kind::cancelled,
+              "typed void call forwards cancellation options");
+    }
     try {
         (void)client.call<MalformedResultContract>();
         check(false, "malformed structured result accepted");
@@ -448,7 +534,10 @@ void test_completion() {
     mcp::Server server{"complete", "1"};
     server.prompt("review", "", mcp::args("language", "framework"),
                   [](std::string, std::string) { return mcp::PromptResult{}; },
-                  {"review"});
+                  mcp::tool_args::RequireScope{"review"},
+                  mcp::tool_args::Title{"Code review"},
+                  mcp::tool_args::RequireScope{"read"},
+                  mcp::tool_args::Icons{{{.src = "https://example.org/review.png"}}});
     server.add_completion(
         mcp::PromptReference{"review"}, "framework",
         [](const mcp::RequestContext &, std::string_view prefix,
@@ -464,7 +553,7 @@ void test_completion() {
         {.uri_template = "test://objects/{id}", .name = "Objects"},
         [](const mcp::RequestContext &, std::string_view, const mcp::Json &) {
             return std::vector<mcp::ResourceContents>{};
-        });
+        }, mcp::tool_args::Description{"Object by identifier"});
     server.add_completion(
         mcp::ResourceTemplateReference{"test://objects/{id}"}, "id",
         [](const mcp::RequestContext &, std::string_view,
@@ -475,7 +564,7 @@ void test_completion() {
     for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
                                mcp::ProtocolVersion::v2026_07_28}) {
         mcp::AuthContext auth{
-            .subject = "reader", .issuer = "fixture", .scopes = {"review"}};
+            .subject = "reader", .issuer = "fixture", .scopes = {"review", "read"}};
         mcp::Session session;
         std::optional<mcp::Json> reply;
         mcp::Client client(
@@ -487,6 +576,16 @@ void test_completion() {
             client.connect(version, "completion-fixture", "1");
         check(connected.at("capabilities").contains("completions"),
               "Completion capability advertised after registration");
+        const auto prompt_page = client.list_prompts();
+        const auto &review = prompt_page.at("prompts").at(0);
+        check(review.at("title") == "Code review" &&
+                  review.at("icons").at(0).at("src") ==
+                      "https://example.org/review.png" &&
+                  review.at("arguments").size() == 2,
+              "Typed prompt modifiers preserve callback-derived arguments");
+        check(client.list_resource_templates().at("resourceTemplates").at(0)
+                      .at("description") == "Object by identifier",
+              "Resource template modifiers appear in the catalog");
         const mcp::CompletionRequest prompt{mcp::PromptReference{"review"},
                                             "framework",
                                             "fl",
@@ -508,7 +607,7 @@ void test_completion() {
                   template_result.total == 105 &&
                   template_result.has_more == true,
               "Template completion enforces the protocol result limit");
-        auth.scopes.clear();
+        auth.scopes.pop_back();
         bool denied = false;
         try {
             (void)client.complete(prompt);
@@ -516,11 +615,12 @@ void test_completion() {
             denied = error.code() == -32602;
         }
         check(denied,
-              "Completion does not disclose restricted prompt arguments");
+              "Completion requires every scope declared by the prompt");
     }
 }
 
 void test_resource_templates() {
+    using namespace std::chrono_literals;
     mcp::Server server{"templates", "1"};
     server.set_catalog_page_size(1);
     const auto read = [](const mcp::RequestContext &, std::string_view uri,
@@ -540,11 +640,24 @@ void test_resource_templates() {
             .subject = "reader", .issuer = "fixture", .scopes = {"private"}};
         mcp::Session session;
         std::optional<mcp::Json> reply;
-        mcp::Client client(
-            {[&](const mcp::Json &message, auto) {
-                 reply = server.dispatch(session, message, {}, &auth);
-             },
-             [&] { return std::exchange(reply, std::nullopt); }});
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        unsigned controlled = 0;
+        mcp::Client client({
+            .send =
+                [&](const mcp::Json &message, auto) {
+                    reply = server.dispatch(session, message, {}, &auth);
+                },
+            .receive = [&] { return std::exchange(reply, std::nullopt); },
+            .send_controlled =
+                [&](const mcp::Json &message, auto,
+                    const mcp::ClientTransport::CallControl &control) {
+                    check(
+                        control.deadline == deadline,
+                        "resource read uses the earliest configured deadline");
+                    ++controlled;
+                    reply = server.dispatch(session, message, {}, &auth);
+                },
+        });
         (void)client.connect(version, "template-test", "1");
         check(client.list_resources().at("resources").empty(),
               "Template-only server advertises resources");
@@ -557,7 +670,9 @@ void test_resource_templates() {
                           .at(0)
                           .at("name") == "Private",
               "Resource templates use catalog pagination");
-        check(client.read_resource("test://objects/a%20b/data")
+        check(client.read_resource("test://objects/a%20b/data",
+                                   mcp::call_args::Timeout{60s},
+                                   mcp::call_args::Deadline{deadline})
                           .at("contents")
                           .at(0)
                           .at("text") == "a b" &&
@@ -567,6 +682,50 @@ void test_resource_templates() {
                           .at("text") == "a.b",
               "Resource templates decode scalar values and preserve literal "
               "suffixes");
+        check(controlled == 1, "call control is restored after resource read");
+        const auto expired =
+            mcp::call_args::Deadline{std::chrono::steady_clock::now() - 1s};
+        try {
+            (void)client.list_resource_templates(cursor, expired);
+            check(false, "expired deadline was accepted");
+        } catch (const mcp::CallError &error) {
+            check(error.kind() == mcp::CallError::Kind::timeout &&
+                      controlled == 1,
+                  "expired deadline prevents transport I/O");
+        }
+        std::stop_source stop;
+        stop.request_stop();
+        const mcp::call_args::StopToken cancelled{stop.get_token()};
+        const auto rejects_without_io = [&](auto operation) {
+            try {
+                operation();
+                return false;
+            } catch (const mcp::CallError &error) {
+                return error.kind() == mcp::CallError::Kind::cancelled;
+            }
+        };
+        check(rejects_without_io(
+                  [&] { (void)client.list_tools({}, cancelled); }) &&
+                  rejects_without_io(
+                      [&] { (void)client.list_resources({}, cancelled); }) &&
+                  rejects_without_io(
+                      [&] { (void)client.list_prompts({}, cancelled); }) &&
+                  rejects_without_io(
+                      [&] { (void)client.get_prompt("p", {}, cancelled); }) &&
+                  rejects_without_io(
+                      [&] { (void)client.complete({}, cancelled); }) &&
+                  rejects_without_io([&] {
+                      (void)client.call_with_tasks("t", {}, cancelled);
+                  }) &&
+                  rejects_without_io(
+                      [&] { (void)client.get_task("id", cancelled); }) &&
+                  rejects_without_io(
+                      [&] { client.update_task("id", {}, cancelled); }) &&
+                  rejects_without_io(
+                      [&] { client.cancel_task("id", cancelled); }) &&
+                  controlled == 1,
+              "catalog, prompt, completion and task operations honor "
+              "cancellation");
         auth.scopes.clear();
         check(client.list_resource_templates().at("resourceTemplates").size() ==
                   1,
@@ -589,6 +748,444 @@ void test_resource_templates() {
     }
 }
 
+void test_catalog_byte_budget() {
+    constexpr std::size_t budget = 760;
+    const std::string description(140, '\n');
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Server server{"catalog", "1"};
+        server.set_catalog_limits(mcp::catalog_args::MaxItemsPerPage{20},
+                                  mcp::catalog_args::MaxBytesPerPage{budget});
+        server.set_catalog_page_size(20);
+        for (const std::string name : {"a", "b", "c"}) {
+            auto tool = mcp::make_tool(name, mcp::args(), [] { return 1; });
+            tool.description(description);
+            server.add_tool(std::move(tool));
+            server.prompt(name, description, mcp::args(),
+                          [] { return mcp::PromptResult{}; });
+            const auto uri = "test://" + name;
+            server.add_resource(
+                {.uri = uri, .name = name, .description = description},
+                [](const mcp::RequestContext &) {
+                    return std::vector<mcp::ResourceContents>{};
+                });
+            server.add_resource_template(
+                {.uri_template = uri + "/{id}",
+                 .name = name,
+                 .description = description},
+                [](const mcp::RequestContext &, std::string_view,
+                   const mcp::Json &) {
+                    return std::vector<mcp::ResourceContents>{};
+                });
+        }
+        auto large = mcp::make_tool("z", mcp::args(), [] { return 1; });
+        large.description(std::string(budget, 'x')).require_scope("large");
+        server.add_tool(std::move(large));
+
+        mcp::Session session;
+        mcp::AuthContext principal{.subject = "owner", .issuer = "fixture"};
+        std::optional<mcp::Json> reply;
+        std::size_t response_bytes = 0;
+        mcp::Client client(
+            {[&](const mcp::Json &message, auto) {
+                 reply = server.dispatch(session, message, {}, &principal);
+                 response_bytes = reply ? reply->dump().size() : 0;
+             },
+             [&] { return std::exchange(reply, std::nullopt); }});
+        (void)client.connect(version, "catalog-bytes", "1");
+        const auto verify = [&](auto list, const char *field) {
+            std::optional<std::string> cursor;
+            std::vector<std::string> names;
+            unsigned pages = 0;
+            do {
+                const auto page = list(cursor);
+                check(++pages <= 3 && response_bytes <= budget,
+                      "catalog response fits the byte budget");
+                for (const auto &descriptor : page.at(field)) {
+                    names.push_back(
+                        descriptor.at("name").template get<std::string>());
+                }
+                cursor.reset();
+                if (page.contains("nextCursor")) {
+                    cursor = page.at("nextCursor").template get<std::string>();
+                }
+            } while (cursor);
+            check(pages > 1 && names == std::vector<std::string>{"a", "b", "c"},
+                  "byte pagination retains all visible descriptors in order");
+        };
+        verify(
+            [&](auto cursor) {
+                const auto page = client.list_tools(cursor);
+                mcp::Json entries = mcp::Json::array();
+                for (const auto &tool : page.tools) {
+                    entries.push_back(tool.descriptor);
+                }
+                mcp::Json result{{"tools", std::move(entries)}};
+                if (page.next_cursor) {
+                    result["nextCursor"] = *page.next_cursor;
+                }
+                return result;
+            },
+            "tools");
+        verify([&](auto cursor) { return client.list_prompts(cursor); },
+               "prompts");
+        verify([&](auto cursor) { return client.list_resources(cursor); },
+               "resources");
+        verify(
+            [&](auto cursor) { return client.list_resource_templates(cursor); },
+            "resourceTemplates");
+
+        principal.scopes = {"large"};
+        bool rejected = false;
+        try {
+            std::optional<std::string> cursor;
+            for (unsigned page = 0; page < 4; ++page) {
+                cursor = client.list_tools(cursor).next_cursor;
+                if (!cursor) {
+                    break;
+                }
+            }
+        } catch (const mcp::CallError &error) {
+            rejected = error.code() == -32603 &&
+                       std::string_view(error.what()).find("page byte limit") !=
+                           std::string_view::npos;
+        }
+        check(rejected,
+              "an oversized visible descriptor is reported explicitly");
+
+        const auto compact_page = [version](std::size_t byte_limit) {
+            mcp::Server compact{"compact-catalog", "1"};
+            compact.set_catalog_limits({2, byte_limit});
+            const auto result = [] { return mcp::PromptResult{}; };
+            compact.prompt("a", std::string(100, 'x'), mcp::args(), result);
+            compact.prompt("b", "", mcp::args(), result);
+            mcp::Session session;
+            std::optional<mcp::Json> reply;
+            std::size_t wire_size = 0;
+            mcp::Client client(
+                {[&](const mcp::Json &message, auto) {
+                     reply = compact.dispatch(session, message);
+                     wire_size = reply ? reply->dump().size() : 0;
+                 },
+                 [&] { return std::exchange(reply, std::nullopt); }});
+            (void)client.connect(version, "compact", "1");
+            const auto page = client.list_prompts();
+            check(page.at("prompts").size() == 2 &&
+                      !page.contains("nextCursor"),
+                  "terminal page can fit without reserving cursor bytes");
+            return wire_size;
+        };
+        const auto exact_size = compact_page(1024);
+        check(compact_page(exact_size) == exact_size,
+              "terminal page fits the exact wire budget");
+    }
+}
+
+void test_client_extension_advertisement() {
+    const mcp::Json extensions{{"example.test/view", {{"enabled", true}}}};
+    const mcp::Json server_settings{{"version", "1"}};
+    for (const auto revision : {mcp::ProtocolVersion::v2025_11_25,
+                                mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Server server{"extensions", "1"};
+        unsigned invocations = 0;
+        server.add_tool(mcp::make_tool("answer", mcp::args(), [&] {
+                            ++invocations;
+                            return 42;
+                        }),
+                        mcp::tool_args::RequireClientExtension{"example.test/view"});
+        server.register_extension("example.test/view", server_settings);
+        bool duplicated = false;
+        try {
+            server.register_extension("example.test/view");
+        } catch (const std::invalid_argument &) {
+            duplicated = true;
+        }
+        check(duplicated, "duplicate extension registration is rejected");
+        mcp::Session session;
+        std::optional<mcp::Json> reply;
+        std::vector<mcp::Json> requests;
+        mcp::Client client({
+            [&](const mcp::Json &input, auto) {
+                requests.push_back(input);
+                reply = server.dispatch(session, input);
+            },
+            [&] { return std::exchange(reply, std::nullopt); },
+        });
+        client.set_client_extensions(extensions);
+        const auto connected = client.connect(revision, "client", "1");
+        check(connected.at("capabilities").at("extensions").at("example.test/view") ==
+                  server_settings,
+              "server advertises extensions in both revisions");
+        (void)client.call_dynamic("answer");
+        if (revision == mcp::ProtocolVersion::v2025_11_25) {
+            check(requests.at(0).at("params").at("capabilities").at("extensions") ==
+                      extensions,
+                  "legacy initialize announces configured extension settings");
+        } else {
+            const auto on_wire = [](const mcp::Json &input) -> const mcp::Json & {
+                return input.at("params").at("_meta")
+                    .at("io.modelcontextprotocol/clientCapabilities").at("extensions");
+            };
+            check(on_wire(requests.front()) == extensions &&
+                      on_wire(requests.back()) == extensions,
+                  "modern discovery and requests announce configured extensions");
+        }
+        auto missing = requests.back();
+        if (revision == mcp::ProtocolVersion::v2025_11_25) {
+            session.legacy_client_capabilities.erase("extensions");
+        } else {
+            missing["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+                .erase("extensions");
+        }
+        const auto denied = server.dispatch(session, missing);
+        check(invocations == 1 &&
+                  denied->at("error").at("data").at("requiredCapabilities") ==
+                      mcp::Json{{"extensions", {{"example.test/view", mcp::Json::object()}}}},
+              "the tool requires its extension in the applicable capability envelope");
+        bool rejected = false;
+        try {
+            client.set_client_extensions(mcp::Json::object());
+        } catch (const std::logic_error &) {
+            rejected = true;
+        }
+        check(rejected, "configured extension defaults are set before connecting");
+    }
+}
+
+void test_implicit_catalog_options() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"implicit-catalog", "1"};
+    server.set_catalog_page_size(1);
+    server.tool("first", mcp::args(), [] { return 0; });
+    server.tool("target", mcp::args(), [] { return 42; });
+    mcp::Session session;
+    std::optional<mcp::Json> reply;
+    const auto dispatch = [&](const mcp::Json &message) {
+        reply = server.dispatch(session, message);
+    };
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    const mcp::Json capabilities{{"roots", mcp::Json::object()}};
+    std::vector<std::string> methods;
+    std::vector<std::size_t> remaining_bytes;
+    mcp::Client client({
+        .send = [&](const mcp::Json &message, auto) { dispatch(message); },
+        .receive = [&] { return std::exchange(reply, std::nullopt); },
+        .needs_tool_schema = [](std::string_view) { return true; },
+        .send_controlled =
+            [&](const mcp::Json &message, auto,
+                const mcp::ClientTransport::CallControl &control) {
+                const auto &meta = message.at("params").at("_meta");
+                check(meta.value("example.test/route", "") == "workspace" &&
+                          meta.at("io.modelcontextprotocol/clientCapabilities") ==
+                              capabilities,
+                      "Implicit catalog lookup preserves the call envelope");
+                check(control.deadline == deadline,
+                      "Implicit catalog lookup shares the call deadline");
+                methods.push_back(message.at("method").get<std::string>());
+                remaining_bytes.push_back(control.remaining_response_bytes());
+                dispatch(message);
+            },
+    });
+    (void)client.connect(mcp::ProtocolVersion::v2026_07_28, "test", "1");
+    const auto result = client.call_dynamic(
+        "target", mcp::Json::object(),
+        mcp::call_args::Deadline{deadline},
+        mcp::call_args::MaxResponseSize{4096},
+        mcp::call_args::Metadata{{{"example.test/route", "workspace"}}},
+        mcp::call_args::RequestCapabilities{capabilities});
+    check(result.at("structuredContent") == 42 &&
+              methods == std::vector<std::string>{
+                  "tools/list", "tools/list", "tools/call"},
+          "Implicit lookup traverses the catalog before calling the tool");
+    check(remaining_bytes.size() == 3 && remaining_bytes[0] == 4096 &&
+              remaining_bytes[1] < remaining_bytes[0] &&
+              remaining_bytes[2] < remaining_bytes[1],
+          "Catalog pages and tool result share one response budget");
+}
+
+void test_required_client_capability() {
+    mcp::Server server{"capabilities", "1"};
+    unsigned invocations = 0;
+    auto tool = mcp::make_tool("guarded", mcp::args(), [&] {
+        ++invocations;
+        return 42;
+    });
+    mcp::tool_args::RequireClientCapability{"sampling"}(tool);
+    server.add_tool(std::move(tool));
+    mcp::Session session;
+    std::optional<mcp::Json> response;
+    unsigned sent = 0;
+    mcp::Json wire;
+    mcp::Client client({
+        [&](const mcp::Json &message, auto) {
+            ++sent;
+            wire = message;
+            response = server.dispatch(session, message);
+        },
+        [&] { return std::exchange(response, std::nullopt); }});
+    (void)client.connect(mcp::ProtocolVersion::v2026_07_28, "test", "1");
+    for (const auto &caps : {mcp::Json::object(), mcp::Json{{"sampling", false}}}) {
+        client.set_request_capabilities(caps);
+        bool rejected = false;
+        try {
+            (void)client.call_dynamic("guarded");
+        } catch (const mcp::CallError &error) {
+            rejected = error.code() == -32021 &&
+                error.data().at("requiredCapabilities") ==
+                    mcp::Json{{"sampling", mcp::Json::object()}};
+        }
+        check(rejected && invocations == 0,
+              "Missing or malformed capability prevents tool invocation");
+    }
+    client.set_request_capabilities({{"sampling", mcp::Json::object()}});
+    check(client.call_dynamic("guarded").at("structuredContent") == 42 &&
+              invocations == 1,
+          "Declared client capability permits the tool invocation");
+
+    const auto before_invalid = sent;
+    for (const auto &invalid : {
+             mcp::Json::array(),
+             mcp::Json{{"extensions", {{"example.com/custom", true}}}},
+             mcp::Json{{"extensions", {{"io.modelcontextprotocol/tasks",
+                                       mcp::Json::object()}}}}}) {
+        bool rejected = false;
+        try {
+            (void)client.call_dynamic(
+                "guarded", mcp::Json::object(),
+                mcp::call_args::RequestCapabilities{invalid});
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        check(rejected && sent == before_invalid,
+              "Invalid capabilities are rejected before dispatch");
+    }
+    try {
+        (void)client.call_dynamic(
+            "guarded", mcp::Json::object(),
+            mcp::call_args::RequestCapabilities{mcp::Json::object()});
+        check(false, "Capability inherited despite per-call replacement");
+    } catch (const mcp::CallError &error) {
+        check(error.code() == -32021 && invocations == 1,
+              "An empty capability override suppresses the client's defaults");
+    }
+    const mcp::Json custom{{"example.com/settings", {{"enabled", true}}}};
+    const auto combined = client.call_dynamic(
+        "guarded", mcp::Json::object(),
+        mcp::call_args::RequestCapabilities{{{"extensions", custom}}},
+        mcp::call_args::OnSampling{
+            .callback = [](const mcp::SamplingRequest &) -> mcp::Json {
+                throw std::logic_error("Unexpected sampling request");
+            },
+            .tools = true});
+    const auto &caps = wire.at("params").at("_meta")
+                           .at("io.modelcontextprotocol/clientCapabilities");
+    check(combined.at("structuredContent") == 42 &&
+              caps.at("extensions") == custom &&
+              caps.at("sampling") == mcp::Json{{"tools", mcp::Json::object()}},
+          "Installed callbacks compose with the per-call capability set");
+    (void)client.call_dynamic("guarded");
+    const auto &restored = wire.at("params").at("_meta")
+                               .at("io.modelcontextprotocol/clientCapabilities");
+    check(restored == mcp::Json{{"sampling", mcp::Json::object()}},
+          "The next call uses the configured defaults again");
+}
+
+void test_legacy_input_callbacks() {
+    std::istringstream input(
+        R"({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"peer","version":"1"}}})" "\n"
+        R"({"jsonrpc":"2.0","id":"form","method":"elicitation/create","params":{"message":"Confirm","requestedSchema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}})" "\n"
+        R"({"jsonrpc":"2.0","id":"roots","method":"roots/list"})" "\n"
+        R"({"jsonrpc":"2.0","id":"sample","method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"Hi"}}],"maxTokens":10}})" "\n"
+        R"({"jsonrpc":"2.0","id":"invalid","method":"elicitation/create","params":{"message":"Missing schema"}})" "\n"
+        R"({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Completed"}]}})" "\n");
+    std::ostringstream output;
+    mcp::Client client(mcp::stdio_client_transport(input, output));
+    client.set_legacy_input_handlers({
+        .on_elicitation = [](const mcp::FormElicitation &) {
+            return mcp::ElicitationAnswer{mcp::ElicitationAnswer::Action::Accept,
+                                          mcp::Json{{"ok", true}}};
+        },
+        .on_roots = [](const mcp::RootsRequest &) {
+            return std::vector<mcp::Root>{{"file:///workspace"}};
+        },
+        .on_sampling = [](const mcp::SamplingRequest &) {
+            return mcp::Json{{"role", "assistant"}, {"model", "fixture"},
+                             {"content", {{"type", "text"}, {"text", "Hello"}}}};
+        }});
+    (void)client.initialize("legacy-input", "1");
+    const auto result = client.call_dynamic("work");
+    check(result.at("content").at(0).at("text") == "Completed",
+          "Legacy input callbacks preserve the pending tool result");
+    std::istringstream requests(output.str());
+    std::string line;
+    std::vector<mcp::Json> sent;
+    while (std::getline(requests, line)) {
+        sent.push_back(mcp::Json::parse(line));
+    }
+    const auto &caps = sent.at(0).at("params").at("capabilities");
+    check(caps.contains("elicitation") && caps.contains("roots") &&
+              caps.contains("sampling") && sent.size() == 7,
+          "Legacy client advertises the installed input callbacks");
+    check(sent.at(3).at("id") == "form" &&
+              sent.at(3).at("result").at("content").at("ok") == true &&
+              sent.at(4).at("id") == "roots" &&
+              sent.at(4).at("result").at("roots").at(0).at("uri") == "file:///workspace" &&
+              sent.at(5).at("id") == "sample" &&
+              sent.at(5).at("result").at("model") == "fixture" &&
+              sent.at(6).at("id") == "invalid" &&
+              sent.at(6).at("error").at("code") == -32602,
+          "Legacy responses correlate with each server request and reject malformed input");
+}
+
+void test_legacy_logging() {
+    mcp::Server server{"logging-test", "1"};
+    server.enable_logging();
+    std::function<bool(mcp::LogLevel, const mcp::Json &, std::string_view)> saved;
+    server.add_tool("emit", "", mcp::arguments(), [&](const mcp::RequestContext &context) {
+        saved = context.log_reporter;
+        (void)context.log(mcp::LogLevel::Debug, "filtered");
+        (void)context.log(mcp::LogLevel::Warning, mcp::Json{{"step", 1}}, "test");
+        return mcp::ToolResult::text("done");
+    });
+    mcp::Session first;
+    mcp::Session second;
+    const auto connect = [&](mcp::Session &session) {
+        const auto request = mcp::Json::parse(R"({
+            "jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"test","version":"1"}}})");
+        check(server.dispatch(session, request)->at("result").at("capabilities")
+                  .contains("logging"),
+              "Legacy server advertises logging when enabled");
+        (void)server.dispatch(session,
+            {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+    };
+    connect(first);
+    connect(second);
+    const auto level = server.dispatch(first,
+        {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "logging/setLevel"},
+         {"params", {{"level", "warning"}}}});
+    check(level->at("result") == mcp::Json::object(),
+          "Legacy logging accepts a valid minimum severity");
+    std::vector<mcp::Json> events;
+    const auto invoke = [&](mcp::Session &session) {
+        return server.dispatch(session,
+            {{"jsonrpc", "2.0"}, {"id", 3}, {"method", "tools/call"},
+             {"params", {{"name", "emit"}}}}, {}, nullptr,
+            [&](const mcp::Json &event) { events.push_back(event); return true; });
+    };
+    check(invoke(first)->contains("result") && events.size() == 1 &&
+              events.front().at("method") == "notifications/message" &&
+              events.front().at("params") == mcp::Json{
+                  {"level", "warning"}, {"logger", "test"}, {"data", {{"step", 1}}}},
+          "Legacy logging filters severity and preserves structured data");
+    check(saved && !saved(mcp::LogLevel::Warning, "late", {}),
+          "A retained callback cannot log after its request");
+    check(invoke(second)->contains("result") && events.size() == 1,
+          "Logging level is isolated between sessions");
+}
+
 void test_catalog_pagination() {
     for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
                                mcp::ProtocolVersion::v2026_07_28}) {
@@ -596,9 +1193,11 @@ void test_catalog_pagination() {
                            mcp::ToolRegistration::while_serving};
         server.set_catalog_page_size(1);
         server.tool("a", mcp::args(), [] { return 1; });
-        server.add_tool(mcp::make_tool("b", mcp::args(), [] {
-                            return 2;
-                        }).require_scope("private"));
+        server.add_tool(
+            mcp::make_tool("b", mcp::args(), [] { return 2; }),
+            mcp::tool_args::RequireScope{"private"}, mcp::tool_args::ReadOnly{},
+            mcp::tool_args::Icons{{{.src = "https://example.org/tool.png"}}},
+            mcp::tool_args::Metadata{{{"example.org/label", "private"}}});
         server.tool("c", mcp::args(), [] { return 3; });
         server.prompt("a", "First", mcp::args(), [] {
             return mcp::PromptResult{{mcp::user_message("First page")}};
@@ -611,7 +1210,10 @@ void test_catalog_pagination() {
                 {.uri = uri, .name = uri}, [uri](const mcp::RequestContext &) {
                     return std::vector<mcp::ResourceContents>{
                         mcp::TextResourceContents{uri, uri, "text/plain"}};
-                });
+                },
+                mcp::tool_args::Title{"Initial"},
+                [uri](mcp::ResourceLink &descriptor) { descriptor.title = uri; },
+                mcp::tool_args::Metadata{{{"example.org/label", uri}}});
         }
         mcp::AuthContext principal{.subject = "owner", .issuer = "fixture"};
         mcp::Session session;
@@ -631,28 +1233,59 @@ void test_catalog_pagination() {
                   !second.next_cursor,
               "tool catalog filters restricted entries before paging");
 
-        const auto expect_invalid_cursor = [&](auto operation) {
+        const auto expect_invalid_cursor = [&](auto operation, int code = -32602) {
             bool rejected = false;
             try {
                 operation();
             } catch (const mcp::CallError &error) {
-                rejected = error.code() == -32602;
+                rejected = error.code() == code;
             }
             check(rejected,
                   "catalog rejects cursor outside its original scope");
         };
+        const mcp::call_args::Metadata workspace{
+            {{"example.test/workspace", "one"}}};
+        const auto contextual = client.list_tools({}, workspace);
+        expect_invalid_cursor(
+            [&] { (void)client.list_tools(contextual.next_cursor); });
+        check(client.list_tools(contextual.next_cursor, workspace)
+                      .tools.at(0).name == "c",
+              "Catalog continuation preserves its application metadata");
+        if (version == mcp::ProtocolVersion::v2026_07_28) {
+            expect_invalid_cursor([&] {
+                (void)client.list_tools(
+                    first.next_cursor, mcp::call_args::RequestCapabilities{
+                        {{"roots", mcp::Json::object()}}});
+            });
+        }
         expect_invalid_cursor(
             [&] { (void)client.list_resources(first.next_cursor); });
         principal.subject = "different";
         expect_invalid_cursor(
-            [&] { (void)client.list_tools(first.next_cursor); });
+            [&] { (void)client.list_tools(first.next_cursor); },
+            version == mcp::ProtocolVersion::v2025_11_25 ? -32001 : -32602);
         principal.subject = "owner";
         principal.scopes = {"private"};
         expect_invalid_cursor(
             [&] { (void)client.list_tools(first.next_cursor); });
+        const auto authorized_start = client.list_tools();
+        const auto authorized_page =
+            client.list_tools(authorized_start.next_cursor);
+        const auto &visible = authorized_page.tools.at(0).descriptor;
+        check(visible.at("name") == "b" &&
+                  visible.at("annotations").at("readOnlyHint") == true &&
+                  visible.at("icons").at(0).at("src") ==
+                      "https://example.org/tool.png" &&
+                  visible.at("_meta").at("example.org/label") == "private",
+              "authorized clients receive tool modifiers in both protocol "
+              "revisions");
         principal.scopes.clear();
 
         const auto resources = client.list_resources();
+        const auto &resource = resources.at("resources").at(0);
+        check(resource.at("title") == resource.at("uri") &&
+                  resource.at("_meta").at("example.org/label") == resource.at("uri"),
+              "Resource modifiers compose in order and preserve metadata");
         check(
             client.list_resources(resources.at("nextCursor").get<std::string>())
                     .at("resources")
@@ -665,12 +1298,14 @@ void test_catalog_pagination() {
                       .at(0)
                       .at("name") == "b",
               "prompt catalog paginates");
-        check(client.get_prompt("b", {{"word", "hello"}})
-                      .at("messages")
-                      .at(0)
-                      .at("content")
-                      .at("text") == "hello",
-              "client renders a parameterized prompt");
+        const auto rendered = client.get_prompt_typed(
+            "b", {{"word", "hello"}}, mcp::call_args::MaxResponseSize{4096});
+        check(rendered.messages.at(0).role == mcp::ContentRole::user &&
+                  std::get<mcp::TextContent>(rendered.messages.at(0).content.value())
+                          .text == "hello" &&
+                  rendered.response.at("messages").at(0).at("content").at("text") ==
+                      "hello",
+              "client renders a parameterized prompt with typed content");
 
         server.tool("d", mcp::args(), [] { return 4; });
         expect_invalid_cursor(
@@ -868,6 +1503,16 @@ void test_tool_discovery_pagination() {
     check(bound().value == 42 && forwarded_cursors == 2,
           "binding discovers tools on later pages");
 
+    bool expired = false;
+    try {
+        (void)client.bind<void, int>(
+            "target", mcp::call_args::Deadline{std::chrono::steady_clock::now()});
+    } catch (const mcp::CallError &error) {
+        expired = error.kind() == mcp::CallError::Kind::timeout;
+    }
+    check(expired && !pending && forwarded_cursors == 2,
+          "binding checks the deadline before requesting pages");
+
     second = first;
     bool rejected = false;
     try {
@@ -906,6 +1551,20 @@ void test_tool_discovery_pagination() {
         check(rejects_page("Invalid tool descriptor"),
               "discovery rejects malformed descriptor fields");
     }
+    second = mcp::Json{{"tools", mcp::Json::array({descriptor})}};
+    const auto reply_size = [](const mcp::Json &result) {
+        return mcp::Json{{"jsonrpc", "2.0"}, {"id", 10}, {"result", result}}
+            .dump().size();
+    };
+    bool budget_exceeded = false;
+    try {
+        (void)client.bind<void, int>(
+            "target", mcp::call_args::MaxResponseSize{
+                          std::max(reply_size(first), reply_size(second))});
+    } catch (const mcp::CallError &error) {
+        budget_exceeded = error.kind() == mcp::CallError::Kind::response_too_large;
+    }
+    check(budget_exceeded, "binding charges all pages to the same byte budget");
 }
 
 void test_binding() {
@@ -1109,9 +1768,10 @@ void test_binding() {
 
 void test_request_context() {
     mcp::Server server{"context", "1"};
+    std::stop_source stop;
     server.add_tool(
         "context", "", mcp::arguments(mcp::arg<int>("n")),
-        [](const mcp::RequestContext &context, int n) {
+        [token = stop.get_token()](const mcp::RequestContext &context, int n) {
             check(std::get<std::string_view>(context.id) == "context-id",
                   "context request id");
             check(context.version == mcp::ProtocolVersion::v2025_11_25,
@@ -1119,7 +1779,7 @@ void test_request_context() {
             check(context.metadata &&
                       context.metadata->at("progressToken") == 0,
                   "context metadata");
-            check(context.stop_token.stop_requested(),
+            check(context.stop_token == token,
                   "caller cancellation token reaches callback");
             return n;
         });
@@ -1135,8 +1795,6 @@ void test_request_context() {
                                        {"arguments", {{"n", 15}}},
                                        {"_meta", {{"progressToken", 0}}}});
     call["id"] = "context-id";
-    std::stop_source stop;
-    stop.request_stop();
     check((*server.dispatch(
               session, call,
               stop.get_token()))["result"]["structuredContent"]["value"] == 15,
@@ -1195,6 +1853,18 @@ void test_tool_execution_policy() {
                                                 [&] { return arrivals == 2; });
                     }).execution(mcp::ToolExecution::Concurrent));
 
+    std::binary_semaphore held{0};
+    std::binary_semaphore release{0};
+    std::atomic<unsigned> entered_held = 0;
+    server.tool("held", mcp::args(), [&] {
+        const auto count = ++entered_held;
+        if (count == 1) {
+            held.release();
+            (void)release.try_acquire_for(3s);
+        }
+        return count;
+    });
+
     mcp::Session one;
     mcp::Session two;
     ready(server, one);
@@ -1218,6 +1888,305 @@ void test_tool_execution_policy() {
     check(run_pair("concurrent") ==
               std::array{mcp::Json(true), mcp::Json(true)},
           "opt-in callbacks overlap");
+
+    const auto call = request("tools/call", {{"name", "held"}});
+    auto first = std::async(std::launch::async, [&] {
+        return server.dispatch(one, call);
+    });
+    const bool acquired = held.try_acquire_for(3s);
+    std::stop_source cancel;
+    std::binary_semaphore dispatched{0};
+    auto second = std::async(std::launch::async, [&] {
+        dispatched.release();
+        return server.dispatch(two, call, cancel.get_token());
+    });
+    const bool queued = dispatched.try_acquire_for(3s);
+    cancel.request_stop();
+    release.release();
+    check(acquired && queued && first.get()->contains("result") &&
+              second.get()->at("result").at("isError") == true &&
+              entered_held == 1,
+          "A cancelled request cannot enter a handler after its serialization lock is released");
+}
+
+void test_app_resource() {
+    constexpr std::string_view uri = "ui://fixture/panel";
+    const std::string html = "<!doctype html><html><title>Panel</title></html>";
+    mcp::Server server{"apps-fixture", "1"};
+    server.register_extension(std::string(mcp::apps::extension_id));
+    mcp::apps::add_resource(
+        server, {.uri = std::string(uri), .name = "Panel"}, html,
+        {.csp = mcp::apps::ResourceCsp{.connect_domains = {"https://example.test"}},
+         .permissions = mcp::apps::ResourcePermissions{.clipboard_write = true},
+         .prefers_border = false},
+        {"ui:read"});
+    const std::string dynamic_uri = "ui://fixture/dynamic";
+    unsigned renders = 0;
+    mcp::ResourceLink dynamic{.uri = dynamic_uri, .name = "Dynamic panel"};
+    dynamic.metadata.meta = {
+        {"ui", {{"domain", "https://ui.example.test"},
+                 {"csp", {{"frameDomains", {"https://frames.example.test"}}}}}},
+        {"example.test/descriptor", "dynamic"},
+    };
+    mcp::apps::add_resource(
+        server, std::move(dynamic),
+        [prefix = std::make_unique<std::string>("<p>"), &renders](
+            const mcp::RequestContext &context) {
+            ++renders;
+            return *prefix + context.auth->subject + "</p>";
+        },
+        {.prefers_border = true}, {"ui:render"});
+    using mcp::apps::ToolVisibility;
+    const auto make_view = [](std::string name) {
+        return mcp::make_tool(std::move(name), mcp::args(), [] {
+            return mcp::multimodal_result(42).text("Panel fallback");
+        });
+    };
+    server.add_tool(make_view("view"),
+                    mcp::apps::ToolUi{.resource_uri = std::string(uri),
+                                      .visibility = std::vector{ToolVisibility::model,
+                                                      ToolVisibility::app}});
+    server.add_tool(make_view("app_only"),
+                    mcp::apps::ToolUi{.visibility = std::vector{ToolVisibility::app}});
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Session session;
+        mcp::AuthContext auth{.subject = "reader", .issuer = "test"};
+        std::optional<mcp::Json> reply;
+        mcp::Client client({
+            [&](const mcp::Json &message, auto) {
+                reply = server.dispatch(session, message, {}, &auth);
+            },
+            [&] { return std::exchange(reply, std::nullopt); },
+        });
+        client.set_client_extensions(mcp::apps::client_extensions());
+        (void)client.connect(version, "test", "1");
+        const auto tools = client.list_tools().tools;
+        check(tools.size() == 2 && tools.back().name == "view",
+              "MCP Apps clients discover both tool audiences");
+        const auto ui = mcp::apps::read_tool_ui(tools.back());
+        check(ui && ui->resource_uri == uri && ui->visibility ==
+                  std::vector{ToolVisibility::model, ToolVisibility::app},
+              "MCP Apps clients read the typed UI association");
+
+        mcp::Session plain_session;
+        mcp::Client plain({
+            [&](const mcp::Json &message, auto) {
+                reply = server.dispatch(plain_session, message, {}, &auth);
+            },
+            [&] { return std::exchange(reply, std::nullopt); },
+        });
+        (void)plain.connect(version, "plain", "1");
+        const auto plain_tools = plain.list_tools().tools;
+        check(plain_tools.size() == 1 && plain_tools.front().name == "view" &&
+                  !mcp::apps::read_tool_ui(plain_tools.front()),
+              "Clients without MCP Apps discover the fallback tool");
+        const auto fallback = plain.call_dynamic("view");
+        const auto expected_content = version == mcp::ProtocolVersion::v2025_11_25
+                                          ? mcp::Json{{"value", 42}}
+                                          : mcp::Json(42);
+        check(fallback.at("content").at(0).at("text") == "Panel fallback" &&
+                  fallback.at("structuredContent") == expected_content,
+              "MCP Apps fallback retains text and structured content");
+        bool denied = false;
+        try {
+            (void)mcp::apps::read_resource(client, uri);
+        } catch (const mcp::CallError &error) {
+            denied = error.kind() == mcp::CallError::Kind::rpc;
+        }
+        check(denied, "MCP Apps capability does not bypass resource scopes");
+        auth.scopes = {"ui:read"};
+        const auto resource = mcp::apps::read_resource(client, uri, {}, html.size());
+        const auto &metadata = resource.metadata.value().at("ui");
+        check(resource.html == html &&
+                  metadata.at("csp").at("connectDomains").at(0) ==
+                      "https://example.test" &&
+                  metadata.at("permissions").at("clipboardWrite").is_object() &&
+                  metadata.at("prefersBorder") == false,
+              "MCP Apps reading preserves HTML and host-facing restrictions");
+        bool limited = false;
+        try {
+            (void)mcp::apps::read_resource(client, uri, {}, html.size() - 1);
+        } catch (const mcp::CallError &error) {
+            limited = error.kind() == mcp::CallError::Kind::response_too_large;
+        }
+        check(limited, "MCP Apps reading respects the HTML size limit");
+        const auto before = renders;
+        try {
+            (void)mcp::apps::read_resource(client, dynamic_uri);
+            check(false, "MCP Apps rendered without its required scope");
+        } catch (const mcp::CallError &error) {
+            check(error.kind() == mcp::CallError::Kind::rpc && renders == before,
+                  "Resource authorization precedes rendering");
+        }
+        auth.scopes.push_back("ui:render");
+        const auto rendered = mcp::apps::read_resource(client, dynamic_uri);
+        check(rendered.html == "<p>reader</p>" && renders == before + 1 &&
+                  rendered.metadata->at("example.test/descriptor") == "dynamic" &&
+                  rendered.metadata->at("ui").at("domain") == "https://ui.example.test" &&
+                  rendered.metadata->at("ui").at("csp").at("frameDomains").at(0) ==
+                      "https://frames.example.test" &&
+                  rendered.metadata->at("ui").at("prefersBorder") == true,
+              "The dynamic app preserves wire metadata and renders for the caller");
+        auth.subject = "another";
+        mcp::Session other_session;
+        mcp::Client other({
+            [&](const mcp::Json &message, auto) {
+                reply = server.dispatch(other_session, message, {}, &auth);
+            },
+            [&] { return std::exchange(reply, std::nullopt); },
+        });
+        other.set_client_extensions(mcp::apps::client_extensions());
+        (void)other.connect(version, "another", "1");
+        check(mcp::apps::read_resource(other, dynamic_uri).html == "<p>another</p>" &&
+                  renders == before + 2,
+              "Dynamic app content is rendered for each authorized read");
+    }
+}
+
+void test_binary_multimodal_result() {
+    const std::array bytes{std::byte{0}, std::byte{0xff}, std::byte{0x80}};
+    const auto image = mcp::ImageContent::from_bytes(bytes, "image/png");
+    const auto audio =
+        mcp::AudioContent::from_bytes(std::span{bytes}.first(2), "audio/wav");
+    const auto blob = mcp::BlobResourceContents::from_bytes(
+        "example://binary", std::span{bytes}.first(1));
+    check(image.data == "AP+A" && image.encoded_size() == 4 &&
+              std::ranges::equal(image.decode_bytes(3), bytes),
+          "image helpers preserve all byte values");
+    check(audio.data == "AP8=" && audio.encoded_size() == 4 &&
+              std::ranges::equal(audio.decode_bytes(2),
+                                 std::span{bytes}.first(2)),
+          "audio helpers handle one padding character");
+    check(
+        blob.uri == "example://binary" && !blob.mime_type &&
+            blob.blob == "AA==" && blob.encoded_size() == 4 &&
+            std::ranges::equal(blob.decode_bytes(1), std::span{bytes}.first(1)),
+        "binary resources handle two padding characters");
+    check(
+        mcp::ImageContent::from_bytes({}, "image/png").decode_bytes(0).empty(),
+        "empty content round trips with a zero byte budget");
+    bool limited = false;
+    try {
+        (void)image.decode_bytes(2);
+    } catch (const std::length_error &) {
+        limited = true;
+    }
+    check(limited, "decode enforces the caller's byte limit");
+    for (auto malformed :
+         {"AAA", "A===", "AA=A", "A A=", "AB==", "AAF=", "AA==AAAA", "AP-A"}) {
+        bool rejected = false;
+        try {
+            (void)mcp::ImageContent{malformed, "image/png"}.decode_bytes();
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        check(rejected, "noncanonical Base64 content is rejected");
+    }
+
+    const mcp::TypedCallResult<void> empty_result{
+        .response = {{"content", mcp::Json::array({{{"type", "text"},
+                                                   {"text", "done"}},
+                                                  {{"type", "future"}}})}}};
+    check(std::get<mcp::TextContent>(empty_result.content_at(0).value()).text == "done" &&
+              !empty_result.content_at(1) &&
+              empty_result.response.at("content").at(1).at("type") == "future",
+          "void results expose known blocks and preserve unknown blocks");
+
+    const auto link = mcp::decode_content({
+        {"type", "resource_link"}, {"uri", "test://preview"}, {"name", "Preview"},
+        {"size", std::numeric_limits<std::uint64_t>::max()},
+        {"_meta", {{"example", true}}},
+        {"annotations", {{"audience", {"assistant"}}, {"priority", 0.5}}},
+        {"icons", mcp::Json::array({{{"src", "test://icon"}, {"theme", "dark"}}})}});
+    const auto &preview = std::get<mcp::ResourceLink>(link.value());
+    check(preview.size == std::numeric_limits<std::uint64_t>::max() &&
+              preview.metadata.meta->at("example") == true &&
+              preview.metadata.annotations->audience->front() == mcp::ContentRole::assistant &&
+              preview.icons->front().theme == mcp::IconTheme::dark &&
+              !mcp::decode_content({{"type", "vendor-extension"}}),
+          "content decoding preserves typed metadata and permits unknown extensions");
+    bool malformed_content = false;
+    try {
+        (void)mcp::decode_content({{"type", "image"}, {"data", ""}});
+    } catch (const std::invalid_argument &) {
+        malformed_content = true;
+    }
+    check(malformed_content, "known content requires its wire fields");
+
+    mcp::Server server{"multimodal", "1"};
+    server.add_resource({.uri = blob.uri, .name = "Binary"},
+                        [&](const mcp::RequestContext &) {
+                            return std::vector<mcp::ResourceContents>{blob};
+                        });
+    server.add_tool<MalformedResultContract>([&] {
+        return mcp::multimodal_result(42)
+            .text("preview")
+            .image(bytes, "image/png")
+            .audio(std::span{bytes}.first(2), "audio/wav")
+            .block(mcp::EmbeddedResource{blob});
+    });
+    server.add_raw_tool(
+        "raw_multimodal", "Return a scalar and image",
+        mcp::arguments().schema(),
+        [&](const mcp::Json &) {
+            return mcp::ToolResult::from_content(
+                {image}, 42, mcp::ProtocolVersion::v2026_07_28);
+        },
+        mcp::Json{{"type", "integer"}});
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Session session;
+        std::optional<mcp::Json> reply;
+        mcp::Client client(
+            {[&](const mcp::Json &message, auto) {
+                 reply = server.dispatch(session, message);
+             },
+             [&] { return std::exchange(reply, std::nullopt); }});
+        (void)client.connect(version, "multimodal-fixture", "1");
+        const auto resource = client.read_resource_typed(
+            blob.uri, mcp::call_args::MaxResponseSize{4096});
+        check(resource.contents.size() == 1 &&
+                  std::ranges::equal(
+                      std::get<mcp::BlobResourceContents>(resource.contents.at(0))
+                          .decode_bytes(1),
+                      std::span{bytes}.first(1)) &&
+                  resource.response.at("contents").at(0).at("blob") == blob.blob,
+              "typed resource reads retain the original response and blob bytes");
+        const auto result = client.call<MalformedResultContract>();
+        const auto &blocks = result.response.at("content");
+        const bool legacy = version == mcp::ProtocolVersion::v2025_11_25;
+        check(result.value == 42 && blocks.size() == (legacy ? 5 : 4) &&
+                  blocks.at(0).at("text") == "preview" &&
+                  blocks.at(1).at("data") == image.data &&
+                  blocks.at(2).at("data") == audio.data &&
+                  blocks.at(3).at("resource").at("blob") == blob.blob,
+              "typed result retains content blocks in both revisions");
+        const auto decoded_image = result.content_at(1);
+        const auto decoded_audio = result.content_at(2);
+        const auto decoded_resource = result.content_at(3);
+        check(std::ranges::equal(
+                  std::get<mcp::ImageContent>(decoded_image.value()).decode_bytes(3), bytes) &&
+              std::ranges::equal(
+                  std::get<mcp::AudioContent>(decoded_audio.value()).decode_bytes(2),
+                  std::span{bytes}.first(2)) &&
+              std::get<mcp::BlobResourceContents>(
+                  std::get<mcp::EmbeddedResource>(decoded_resource.value()).resource)
+                      .decode_bytes(1).size() == 1,
+              "client decodes multimodal wire blocks into SDK types");
+        const auto raw = client.call_dynamic("raw_multimodal");
+        check(raw.at("content").size() == (legacy ? 2 : 1) &&
+                  raw.at("content").at(0).at("data") == image.data &&
+                  raw.at("structuredContent") ==
+                      (legacy ? mcp::Json{{"value", 42}} : mcp::Json(42)),
+              "raw legacy scalar projection preserves binary content");
+        if (legacy) {
+            check(
+                mcp::Json::parse(blocks.at(4).at("text").get<std::string>()) ==
+                    result.response.at("structuredContent"),
+                "legacy result includes the structured text fallback");
+        }
+    }
 }
 
 void test_typed_result_content() {
@@ -1328,6 +2297,1345 @@ void test_shared_structured_result() {
           "cached result remains available");
 }
 
+void test_tool_elicitation() {
+    // The fixture asks two questions in its first round and one in its second.
+    mcp::Server server{"elicitation", "1"};
+    const mcp::Json schema{{"type", "object"},
+                           {"properties", {{"ok", {{"type", "boolean"}}}}},
+                           {"required", mcp::Json::array({"ok"})}};
+    unsigned invocations = 0;
+    server.add_tool(
+        "confirm", "", mcp::arguments(mcp::arg<int>("value")),
+        [&](const mcp::RequestContext &context, int value) {
+            ++invocations;
+            if (context.version == mcp::ProtocolVersion::v2025_11_25) {
+                return mcp::ToolResult::text("legacy fallback");
+            }
+            if (!context.request_state) {
+                return mcp::ToolResult::input_required(
+                    {{"first", "Review", schema},
+                     {"second", "Confirm", schema}},
+                    1);
+            }
+            for (const auto &answer : *context.input_responses) {
+                if (answer.at("action") != "accept" ||
+                    !answer.at("content").value("ok", false)) {
+                    return mcp::ToolResult::error("Approval declined");
+                }
+            }
+            if (*context.request_state == 1) {
+                return mcp::ToolResult::input_required(
+                    {{"final", "Approve", schema}}, 2);
+            }
+            return mcp::ToolResult::structured(value, context.version);
+        });
+    mcp::AuthContext alice{.subject = "alice", .issuer = "fixture"};
+    mcp::AuthContext bob{.subject = "bob", .issuer = "fixture"};
+    auto input =
+        request("tools/call",
+                {{"name", "confirm"},
+                 {"arguments", {{"value", 42}}},
+                 {"_meta",
+                  {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                   {"io.modelcontextprotocol/clientCapabilities",
+                    {{"elicitation", mcp::Json::object()}}}}}});
+    mcp::Session session;
+    const auto dispatch = [&](const mcp::Json &message,
+                              const mcp::AuthContext &auth) {
+        return *server.dispatch(session, message, {}, &auth);
+    };
+    const auto accepted =
+        mcp::Json{{"action", "accept"}, {"content", {{"ok", true}}}};
+    const auto opt_in = dispatch(input, alice).at("result");
+    check(opt_in.at("resultType") == "input_required" && invocations == 1,
+          "server opens an elicitation round");
+    auto retry = input;
+    retry["id"] = 2;
+    retry["params"]["requestState"] = opt_in.at("requestState");
+    retry["params"]["inputResponses"] = {{"first", accepted},
+                                         {"unknown", nullptr}};
+    check(dispatch(retry, bob).at("error").at("code") == -32602,
+          "the continuation is bound to the authenticated identity");
+    auto unbound = retry;
+    unbound["params"].erase("requestState");
+    check(dispatch(unbound, alice).at("error").at("code") == -32602 &&
+              invocations == 1,
+          "Responses without the issued continuation must not invoke the tool");
+    auto rerouted = retry;
+    rerouted["params"]["_meta"]["example.test/workspace"] = "another";
+    check(dispatch(rerouted, alice).at("error").at("code") == -32602 &&
+              invocations == 1,
+          "Changing application metadata cannot reuse an MRTR continuation");
+    retry["params"]["_meta"]["traceparent"] =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    auto changed = retry;
+    changed["params"]["arguments"]["value"] = 43;
+    check(dispatch(changed, alice).at("error").at("code") == -32602,
+          "the continuation is bound to the original arguments");
+    changed = retry;
+    changed["params"]["requestState"] = std::string(64, '0');
+    check(dispatch(changed, alice).at("error").at("code") == -32602,
+          "the server rejects forged continuation tokens");
+    for (auto invalid : {mcp::Json::object(), mcp::Json{{"ok", "yes"}}}) {
+        auto invalid_retry = retry;
+        invalid_retry["params"]["inputResponses"]["first"]["content"] =
+            std::move(invalid);
+        check(dispatch(invalid_retry, alice).at("error").at("code") == -32602 &&
+                  invocations == 1,
+              "Invalid form content neither invokes the tool nor consumes state");
+    }
+    const auto partial = dispatch(retry, alice).at("result");
+    check(partial.at("inputRequests").size() == 1 &&
+              partial.at("inputRequests").contains("second") &&
+              invocations == 1,
+          "partial responses only re-request outstanding input");
+    retry["params"]["inputResponses"] = {{"second", accepted}};
+    const auto second_round = dispatch(retry, alice).at("result");
+    check(second_round.at("inputRequests").contains("final") &&
+              second_round.at("requestState") != opt_in.at("requestState") &&
+              invocations == 2,
+          "additional rounds issue a new continuation");
+    check(dispatch(retry, alice).at("error").at("code") == -32602,
+          "a consumed continuation cannot replay the operation");
+    retry["params"]["requestState"] = second_round.at("requestState");
+    retry["params"]["inputResponses"] = {{"final", accepted}};
+    check(dispatch(retry, alice).at("result").at("structuredContent") == 42 &&
+              invocations == 3,
+          "completed elicitation returns the tool output");
+    input["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+        mcp::Json::object();
+    check(dispatch(input, alice).at("error").at("code") == -32021,
+          "server never requests undeclared elicitation");
+
+    std::optional<mcp::Json> response;
+    bool strip_result_type = false;
+    mcp::Client client({[&](const mcp::Json &message, auto) {
+                            response =
+                                server.dispatch(session, message, {}, &alice);
+                            if (strip_result_type && response &&
+                                response->contains("result")) {
+                                response->at("result").erase("resultType");
+                            }
+                        },
+                        [&] { return std::exchange(response, std::nullopt); }});
+    (void)client.connect_auto("test", "1");
+    std::vector<std::string> prompts;
+    mcp::call_args::OnElicitation respond{
+        [&](const mcp::FormElicitation &form) {
+            prompts.push_back(form.key);
+            return mcp::ElicitationAnswer{
+                mcp::ElicitationAnswer::Action::Accept,
+                mcp::Json{{"ok", true}}};
+        }};
+    const auto result =
+        client.call_dynamic("confirm", {{"value", 42}}, respond);
+    check(result.at("structuredContent") == 42 &&
+              prompts == std::vector<std::string>{"first", "second", "final"},
+          "client orchestrates multiple forms and rounds");
+    strip_result_type = true;
+    try {
+        (void)client.call_dynamic("confirm", {{"value", 42}}, respond);
+        check(false, "client accepted a modern result without resultType");
+    } catch (const mcp::CallError &error) {
+        check(error.kind() == mcp::CallError::Kind::invalid_result &&
+                  prompts.size() == 3,
+              "client rejects a missing discriminator before asking for input");
+    }
+    strip_result_type = false;
+    bool rejected_callback = false;
+    try {
+        (void)client.call_dynamic(
+            "confirm", {{"value", 42}},
+            mcp::call_args::OnElicitation{[](const mcp::FormElicitation &) {
+                return mcp::ElicitationAnswer{
+                    mcp::ElicitationAnswer::Action::Accept,
+                    mcp::Json{{"ok", "yes"}}};
+            }});
+    } catch (const mcp::CallError &error) {
+        rejected_callback = error.kind() == mcp::CallError::Kind::binding;
+    }
+    check(rejected_callback, "Client rejects a malformed form callback result");
+    respond.max_rounds = 1;
+    try {
+        (void)client.call_dynamic("confirm", {{"value", 42}}, respond);
+        check(false, "client accepted too many input rounds");
+    } catch (const mcp::CallError &error) {
+        check(error.kind() == mcp::CallError::Kind::invalid_result,
+              "client bounds the number of input rounds");
+    }
+    mcp::Session legacy_session;
+    mcp::Client legacy({[&](const mcp::Json &message, auto) {
+                            response = server.dispatch(legacy_session, message,
+                                                       {}, &alice);
+                        },
+                        [&] { return std::exchange(response, std::nullopt); }});
+    (void)legacy.initialize("test", "1");
+    check(legacy.call_dynamic("confirm", {{"value", 42}}, respond)
+                  .at("content")
+                  .at(0)
+                  .at("text") == "legacy fallback",
+          "legacy clients receive the tool's fallback without MRTR");
+}
+
+void test_modern_sampling() {
+    mcp::Server server{"sampling", "1"};
+    server.add_tool("generate", "", mcp::arguments(),
+                    [](const mcp::RequestContext &context) {
+                        if (!context.input_responses) {
+                            mcp::InputRequired input;
+                            input.sampling.push_back({"model", {
+                                {"messages", mcp::Json::array({
+                                    {{"role", "user"}, {"content", {
+                                        {"type", "text"}, {"text", "Hello"}}}}})},
+                                {"maxTokens", 10}}});
+                            return mcp::ToolResult::input_required(std::move(input));
+                        }
+                        return mcp::ToolResult::text(
+                            context.input_responses->at("model").at("content")
+                                .at("text").get<std::string>());
+                    });
+    mcp::Session session;
+    std::optional<mcp::Json> reply;
+    mcp::Client client({
+        [&](const mcp::Json &message, auto) { reply = server.dispatch(session, message); },
+        [&] { return std::exchange(reply, std::nullopt); }});
+    (void)client.connect_auto("sampling", "1");
+    bool missing = false;
+    try {
+        (void)client.call_dynamic("generate");
+    } catch (const mcp::CallError &error) {
+        missing = error.code() == -32021 &&
+                  error.data().at("requiredCapabilities").contains("sampling");
+    }
+    check(missing, "Server never requests undeclared sampling capability");
+    const auto result = client.call_dynamic(
+        "generate", mcp::Json::object(),
+        mcp::call_args::OnSampling{[](const mcp::SamplingRequest &input) {
+            check(input.key == "model" && input.params.at("maxTokens") == 10,
+                  "Sampling callback receives its key and request parameters");
+            return mcp::Json{{"role", "assistant"}, {"model", "local-fixture"},
+                             {"content", {{"type", "text"}, {"text", "Result"}}}};
+        }});
+    check(result.at("content").at(0).at("text") == "Result",
+          "Client completes and resumes a sampling input round");
+}
+
+void test_modern_roots() {
+    mcp::Server server{"roots", "1"};
+    server.add_tool("inspect", "", mcp::arguments(),
+                    [](const mcp::RequestContext &context) {
+                        if (!context.input_responses) {
+                            return mcp::ToolResult::input_required(
+                                mcp::InputRequired{.roots = {{"workspace"}}});
+                        }
+                        return mcp::ToolResult::text(
+                            context.input_responses->at("workspace")
+                                .at("roots").at(0).at("uri").get<std::string>());
+                    });
+    mcp::Session session;
+    std::optional<mcp::Json> reply;
+    mcp::Client client({
+        [&](const mcp::Json &message, auto) {
+            reply = server.dispatch(session, message);
+        },
+        [&] { return std::exchange(reply, std::nullopt); }});
+    (void)client.connect_auto("roots", "1");
+    bool missing = false;
+    try {
+        (void)client.call_dynamic("inspect");
+    } catch (const mcp::CallError &error) {
+        missing = error.code() == -32021 &&
+                  error.data().at("requiredCapabilities").contains("roots");
+    }
+    check(missing, "Server never requests undeclared roots capability");
+    bool rejected = false;
+    try {
+        (void)client.call_dynamic(
+            "inspect", mcp::Json::object(),
+            mcp::call_args::OnRoots{[](const mcp::RootsRequest &) {
+                return std::vector<mcp::Root>{{"file:///workspace/%2e%2e/shared"}};
+            }});
+    } catch (const mcp::CallError &error) {
+        rejected = error.kind() == mcp::CallError::Kind::binding;
+    }
+    check(rejected, "Client rejects traversal in a roots callback result");
+    const auto result = client.call_dynamic(
+        "inspect", mcp::Json::object(),
+        mcp::call_args::OnRoots{[](const mcp::RootsRequest &request) {
+            check(request.key == "workspace", "Roots callback keeps the request key");
+            return std::vector<mcp::Root>{{"file:///workspace/my%20project", "Project"}};
+        }});
+    check(result.at("content").at(0).at("text") == "file:///workspace/my%20project",
+          "Modern client completes and resumes a roots input round");
+}
+
+void test_url_elicitation() {
+    mcp::Server server{"url-elicitation", "1"};
+    constexpr std::string_view destination =
+        "https://accounts.example.test/connect?flow=review";
+    bool externally_verified = false;
+    server.add_tool(
+        "approve", "", mcp::arguments(),
+        [&](const mcp::RequestContext &context) {
+            if (context.input_responses &&
+                context.input_responses->at("authorization").at("action") !=
+                    "accept") {
+                return mcp::ToolResult::text("Declined");
+            }
+            if (context.request_state && externally_verified) {
+                return mcp::ToolResult::structured(42, context.version);
+            }
+            return mcp::ToolResult::input_required(mcp::InputRequired{
+                .state = "approval",
+                .urls = {{"authorization", "Review the request",
+                          std::string(destination)}}});
+        });
+    server.add_tool(
+        "mixed_approval", "", mcp::arguments(),
+        [&](const mcp::RequestContext &context) {
+            if (context.input_responses) {
+                return mcp::ToolResult::structured(
+                    context.input_responses->size(), context.version);
+            }
+            return mcp::ToolResult::input_required(mcp::InputRequired{
+                .forms = {{"details",
+                           "Review details",
+                           {{"type", "object"},
+                            {"properties", mcp::Json::object()}}}},
+                .urls = {{"authorization", "Review the request",
+                          std::string(destination)}}});
+        });
+
+    for (auto invalid :
+         {"javascript:alert(1)", "https://user@example.test/",
+          "https://%65xample.test/", "https://example.test:77777/",
+          "https://[::::]/", "https://example.test/%xx",
+          "https://example.test\\other.test/"}) {
+        bool rejected = false;
+        try {
+            (void)mcp::ToolResult::input_required(
+                mcp::InputRequired{.urls = {{"x", "Review", invalid}}});
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        check(rejected, "invalid or ambiguous URLs cannot be published");
+    }
+
+    mcp::Session session;
+    const auto raw =
+        request("tools/call",
+                {{"name", "approve"},
+                 {"_meta",
+                  {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                   {"io.modelcontextprotocol/clientCapabilities",
+                    {{"elicitation", {{"form", mcp::Json::object()}}}}}}}});
+    const auto unsupported = server.dispatch(session, raw)->at("error");
+    check(unsupported.at("code") == -32021 && unsupported.at("data")
+                                                  .at("requiredCapabilities")
+                                                  .at("elicitation")
+                                                  .contains("url"),
+          "form-only clients do not receive URL requests");
+    auto opted_in = raw;
+    auto &capabilities = opted_in["params"]["_meta"]
+                                 ["io.modelcontextprotocol/clientCapabilities"];
+    capabilities["elicitation"] = {{"url", mcp::Json::object()}};
+    const auto first = server.dispatch(session, opted_in)->at("result");
+    auto retry = opted_in;
+    retry["id"] = 2;
+    retry["params"]["requestState"] = first.at("requestState");
+    retry["params"]["inputResponses"] = {
+        {"authorization",
+         {{"action", "accept"}, {"content", {{"unexpected", true}}}}}};
+    check(server.dispatch(session, retry)->at("error").at("code") == -32602,
+          "URL responses cannot carry form data");
+    retry["id"] = 3;
+    retry["params"]["inputResponses"] = {
+        {"authorization", {{"action", "accept"}}}};
+    const auto pending = server.dispatch(session, retry)->at("result");
+    check(pending.at("resultType") == "input_required" &&
+              pending.at("requestState") != first.at("requestState"),
+          "consent alone cannot complete the external operation");
+
+    std::optional<mcp::Json> response;
+    bool sent_data = false;
+    mcp::Client client(
+        {[&](const mcp::Json &input, auto) {
+             if (input.at("method") == "tools/call") {
+                 const auto &params = input.at("params");
+                 if (const auto answers = params.find("inputResponses");
+                     answers != params.end() &&
+                     answers->at("authorization").contains("content")) {
+                     sent_data = true;
+                 }
+             }
+             response = server.dispatch(session, input);
+         },
+         [&] { return std::exchange(response, std::nullopt); }});
+    (void)client.connect_auto("test", "1");
+    const auto declined = client.call_dynamic(
+        "approve", mcp::Json::object(),
+        mcp::call_args::OnUrlElicitation{[](const mcp::UrlElicitation &) {
+            return mcp::ElicitationAnswer::Action::Decline;
+        }});
+    check(declined.at("content").at(0).at("text") == "Declined",
+          "the client can decline navigation");
+    const mcp::call_args::OnUrlElicitation open{
+        [&](const mcp::UrlElicitation &input) {
+            check(input.url == destination && input.key == "authorization",
+                  "client exposes the full URL and its key");
+            externally_verified = true;
+            return mcp::ElicitationAnswer::Action::Accept;
+        }};
+    check(client.call_dynamic("approve", mcp::Json::object(), open)
+                      .at("structuredContent") == 42 &&
+              !sent_data,
+          "URL-only clients send consent without content");
+    check(
+        client.call_dynamic("mixed_approval", mcp::Json::object(), open,
+                            mcp::call_args::OnElicitation{
+                                [](const mcp::FormElicitation &) {
+                                    return mcp::ElicitationAnswer{
+                                        mcp::ElicitationAnswer::Action::Accept,
+                                        mcp::Json::object()};
+                                }})
+                    .at("structuredContent") == 2 &&
+            !sent_data,
+        "both modes can be negotiated in the same round");
+}
+
+void test_prompt_and_resource_elicitation() {
+    mcp::Server server{"interactive-content", "1"};
+    const auto input = [] {
+        return mcp::InputRequired{
+            {{"confirm",
+              "Approve access?",
+              {{"type", "object"},
+               {"properties", {{"ok", {{"type", "boolean"}}}}}}}},
+            "awaiting-confirmation"};
+    };
+    const auto approved = [](const mcp::RequestContext &context) {
+        return context.request_state &&
+               *context.request_state == "awaiting-confirmation" &&
+               context.input_responses->at("confirm").at("action") ==
+                   "accept" &&
+               context.input_responses->at("confirm").at("content").value(
+                   "ok", false);
+    };
+    server.interactive_prompt(
+        "test://review", "Review", mcp::args("subject"),
+        [&](const mcp::RequestContext &context,
+            std::optional<std::string> subject)
+            -> mcp::InteractiveResult<mcp::PromptResult> {
+            if (context.version == mcp::ProtocolVersion::v2026_07_28 &&
+                !context.input_responses) {
+                return input();
+            }
+            return mcp::PromptResult{{mcp::user_message(
+                approved(context) ? subject.value_or("Prompt approved")
+                                  : "Prompt fallback")}};
+        });
+    using ContentResult =
+        mcp::InteractiveResult<std::vector<mcp::ResourceContents>>;
+    server.add_interactive_resource(
+        {.uri = "test://review", .name = "Review"},
+        [&](const mcp::RequestContext &context) -> ContentResult {
+            if (!context.input_responses) {
+                return input();
+            }
+            return std::vector<mcp::ResourceContents>{mcp::TextResourceContents{
+                "test://review",
+                approved(context) ? "Resource approved" : "Declined"}};
+        });
+    server.add_interactive_resource_template(
+        {.uri_template = "test://reviews/{id}", .name = "Reviews"},
+        [&](const mcp::RequestContext &context, std::string_view uri,
+            const mcp::Json &arguments) -> ContentResult {
+            if (!context.input_responses) {
+                return input();
+            }
+            return std::vector<mcp::ResourceContents>{mcp::TextResourceContents{
+                std::string(uri), approved(context)
+                                      ? arguments.at("id").get<std::string>()
+                                      : "Declined"}};
+        });
+
+    mcp::Session session;
+    const mcp::Json meta{
+        {"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+        {"io.modelcontextprotocol/clientCapabilities",
+         {{"elicitation", mcp::Json::object()}}},
+    };
+    auto prompt =
+        request("prompts/get", {{"name", "test://review"}, {"_meta", meta}});
+    const auto first = server.dispatch(session, prompt)->at("result");
+    check(first.at("resultType") == "input_required",
+          "prompt can request a form");
+    auto read = request(
+        "resources/read",
+        {{"uri", "test://review"},
+         {"_meta", meta},
+         {"requestState", first.at("requestState")},
+         {"inputResponses",
+          {{"confirm", {{"action", "accept"}, {"content", {{"ok", true}}}}}}}});
+    check(
+        server.dispatch(session, read)->at("error").at("code") == -32602,
+        "a token cannot cross methods even when the target name is identical");
+    prompt["id"] = 2;
+    prompt["params"]["requestState"] = first.at("requestState");
+    prompt["params"]["inputResponses"] = read.at("params").at("inputResponses");
+    check(server.dispatch(session, prompt)
+                  ->at("result")
+                  .at("messages")
+                  .at(0)
+                  .at("content")
+                  .at("text") == "Prompt approved",
+          "a failed cross-method attempt does not consume the prompt token");
+
+    std::optional<mcp::Json> response;
+    mcp::Client client({[&](const mcp::Json &message, auto) {
+                            response = server.dispatch(session, message);
+                        },
+                        [&] { return std::exchange(response, std::nullopt); }});
+    (void)client.connect_auto("test", "1");
+    const mcp::call_args::OnElicitation accept{
+        [](const mcp::FormElicitation &) {
+            return mcp::ElicitationAnswer{
+                mcp::ElicitationAnswer::Action::Accept,
+                mcp::Json{{"ok", true}}};
+        }};
+    check(client.get_prompt("test://review", {{"subject", "Reviewed"}}, accept)
+                  .at("messages")
+                  .at(0)
+                  .at("content")
+                  .at("text") == "Reviewed",
+          "client drives elicitation for prompts");
+    check(client.read_resource("test://review", accept)
+                  .at("contents")
+                  .at(0)
+                  .at("text") == "Resource approved",
+          "client drives elicitation for resources");
+    check(client.read_resource("test://reviews/42", accept)
+                  .at("contents")
+                  .at(0)
+                  .at("text") == "42",
+          "client drives elicitation for resource templates");
+}
+
+void test_subscription_peer_validation() {
+    mcp::Server server{"subscription-validation", "1"};
+    mcp::Session session;
+    std::optional<mcp::Json> response;
+    bool wrong_id = true;
+    unsigned delivered = 0;
+    mcp::Client client({
+        .send = [&](const mcp::Json &request,
+                    auto) { response = server.dispatch(session, request); },
+        .receive = [&] { return std::exchange(response, std::nullopt); },
+        .kind = mcp::ClientTransport::Kind::streamable_http,
+        .send_controlled =
+            [&](const mcp::Json &request, auto,
+                const mcp::ClientTransport::CallControl &control) {
+                const auto id = request.at("id").get<std::uint64_t>();
+                control.on_notification({
+                    {"jsonrpc", "2.0"},
+                    {"method", "notifications/subscriptions/acknowledged"},
+                    {"params",
+                     {{"_meta",
+                       {{"io.modelcontextprotocol/subscriptionId",
+                         wrong_id ? id + 1 : id}}},
+                      {"notifications", {{"promptsListChanged", true}}}}},
+                });
+            },
+    });
+    (void)client.connect_auto("test", "1");
+    for (const bool wrong_token : {true, false}) {
+        wrong_id = wrong_token;
+        bool rejected = false;
+        try {
+            (void)client.listen(
+                {.tools_list_changed = true},
+                [&](const mcp::SubscriptionEvent &) { ++delivered; });
+        } catch (const mcp::CallError &error) {
+            rejected = error.kind() == mcp::CallError::Kind::protocol;
+        }
+        check(rejected && delivered == 0,
+              "subscription rejects wrong IDs and overbroad acknowledgments");
+    }
+}
+
+void test_subscription_backpressure() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"subscription-pressure", "1"};
+    server.enable_subscriptions(
+        mcp::subscription_args::MaxPendingEvents{2},
+        mcp::subscription_args::MaxPendingBytes{1024},
+        mcp::subscription_args::MaxPendingEvents{1});
+    mcp::Session session{.can_listen = true};
+    const auto listen =
+        request("subscriptions/listen",
+                {{"_meta",
+                  {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                   {"io.modelcontextprotocol/clientCapabilities",
+                    mcp::Json::object()}}},
+                 {"notifications", {{"toolsListChanged", true}}}});
+    std::promise<void> ack;
+    auto ack_ready = ack.get_future();
+    std::binary_semaphore release_ack{0};
+    std::stop_source stop;
+    auto subscription = std::async(std::launch::async, [&] {
+        return server.dispatch(
+            session, listen, stop.get_token(), nullptr,
+            [&](const mcp::Json &note) {
+                if (note.at("method") ==
+                    "notifications/subscriptions/acknowledged") {
+                    ack.set_value();
+                    return release_ack.try_acquire_for(3s);
+                }
+                return true;
+            });
+    });
+    const auto ready = ack_ready.wait_for(3s) == std::future_status::ready;
+    if (ready) {
+        server.notify_tools_changed();
+        server.notify_tools_changed();
+        release_ack.release();
+    }
+    const auto completed =
+        subscription.wait_for(3s) == std::future_status::ready;
+    if (!completed) {
+        stop.request_stop();
+    }
+    const auto reply = subscription.get();
+    check(ready && completed && reply &&
+              reply->at("result").at("resultType") == "complete",
+          "a saturated subscription closes gracefully instead of buffering "
+          "indefinitely");
+}
+
+void test_subscription_shared_capacity() {
+    mcp::Server server{"subscription-capacity", "1"};
+    server.enable_subscriptions(mcp::subscription_args::MaxActive{1});
+    server.add_resource({.uri = "test://one", .name = "One"},
+                        [](const mcp::RequestContext &) {
+                            return std::vector<mcp::ResourceContents>{};
+                        });
+    mcp::Session legacy;
+    server.prepare_legacy_subscriptions(legacy);
+    ready(server, legacy);
+    const auto subscribe = request("resources/subscribe", {{"uri", "test://one"}});
+    const auto unsubscribe = request("resources/unsubscribe", {{"uri", "test://one"}});
+    mcp::Session modern{.can_listen = true};
+    const auto listen = request(
+        "subscriptions/listen",
+        {{"_meta", {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                    {"io.modelcontextprotocol/clientCapabilities", mcp::Json::object()}}},
+         {"notifications", {{"toolsListChanged", true}}}});
+
+    check(server.dispatch(legacy, subscribe)->contains("result"),
+          "legacy subscription obtains the server slot");
+    bool notified = false;
+    const auto excess = server.dispatch(modern, listen, {}, nullptr,
+                                        [&](const mcp::Json &) {
+                                            notified = true;
+                                            return false;
+                                        });
+    check(!notified && excess->at("error").at("code") == -32603,
+          "legacy subscription counts against modern admission");
+    check(server.dispatch(legacy, unsubscribe)->contains("result"),
+          "removing the last legacy URI clears its capacity reservation");
+
+    bool legacy_rejected = false;
+    (void)server.dispatch(modern, listen, {}, nullptr, [&](const mcp::Json &) {
+        const auto reply = server.dispatch(legacy, subscribe);
+        legacy_rejected = reply->contains("error") &&
+                          reply->at("error").at("code") == -32603;
+        return false;
+    });
+    check(legacy_rejected && server.dispatch(legacy, subscribe)->contains("result"),
+          "modern subscription counts against legacy admission until completion");
+    const auto retained = legacy;
+    server.notify_resource_updated("test://one");
+    server.close_legacy_subscriptions(legacy);
+    mcp::Json discarded;
+    check(!server.take_legacy_notification(retained, discarded, nullptr) &&
+              discarded.is_null(),
+          "ending a legacy session closes its retained subscription state");
+    mcp::Session replacement;
+    server.prepare_legacy_subscriptions(replacement);
+    ready(server, replacement);
+    check(server.dispatch(replacement, subscribe)->contains("result"),
+          "a retained session copy does not keep a closed subscription slot");
+    server.notify_resource_updated("test://one");
+    server.close_subscriptions();
+    server.notify_resource_updated("test://one");
+    mcp::Json notification;
+    check(!server.take_legacy_notification(replacement, notification, nullptr) &&
+              notification.is_null() &&
+              server.dispatch(replacement, subscribe)->contains("error"),
+          "shutdown discards legacy events and prevents further subscriptions");
+}
+
+void test_client_progress_filter() {
+    mcp::Server server{"progress-client", "1"};
+    server.tool("measure", mcp::args(), [] { return 42; });
+    mcp::Session session;
+    std::deque<mcp::Json> messages;
+    mcp::Client client(
+        {[&](const mcp::Json &request, auto) {
+             if (request.at("method") == "tools/call") {
+                 const auto token =
+                     request.at("params").at("_meta").at("progressToken");
+                 check(token == request.at("id"),
+                       "client uses the request ID as token");
+                 const auto note = [&](mcp::Json id, mcp::Json progress) {
+                     messages.push_back(
+                         {{"jsonrpc", "2.0"},
+                          {"method", "notifications/progress"},
+                          {"params",
+                           {{"progressToken", std::move(id)},
+                            {"progress", std::move(progress)}}}});
+                 };
+                 note("unrelated", 100);
+                 note(token, 0);
+                 note(token, 0);
+                 note(token, "invalid");
+                 note(token, 1);
+             }
+             if (auto reply = server.dispatch(session, request)) {
+                 messages.push_back(std::move(*reply));
+             }
+         },
+         [&]() -> std::optional<mcp::Json> {
+             if (messages.empty()) {
+                 return std::nullopt;
+             }
+             auto next = std::move(messages.front());
+             messages.pop_front();
+             return next;
+         }});
+    (void)client.initialize("test", "1");
+    std::vector<double> updates;
+    const auto result = client.call_dynamic(
+        "measure", mcp::Json::object(),
+        {.on_progress = [&](const mcp::ProgressUpdate &update) {
+            updates.push_back(update.progress);
+            if (update.progress == 0) {
+                throw std::runtime_error("observer failure");
+            }
+        }});
+    check(updates == std::vector<double>{0, 1} &&
+              result.at("structuredContent").at("value") == 42,
+          "client ignores invalid progress and isolates observer exceptions");
+}
+
+void test_call_metadata_and_notifications() {
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Server server{"call-modifiers", "1"};
+        server.tool("measure", mcp::args(), [] { return 42; });
+        mcp::Session session;
+        std::deque<mcp::Json> messages;
+        std::vector<mcp::Json> calls;
+        mcp::Client client(
+            {[&](const mcp::Json &request, auto) {
+                 if (request.at("method") == "tools/call") {
+                     calls.push_back(request);
+                     messages.push_back(
+                         {{"jsonrpc", "2.0"}, {"method", "notifications/example"},
+                          {"params", {{"status", "working"}}}});
+                 }
+                 if (auto reply = server.dispatch(session, request)) {
+                     messages.push_back(std::move(*reply));
+                 }
+             },
+             [&]() -> std::optional<mcp::Json> {
+                 if (messages.empty()) {
+                     return std::nullopt;
+                 }
+                 auto next = std::move(messages.front());
+                 messages.pop_front();
+                 return next;
+             }});
+        (void)client.connect(version, "test", "1");
+        if (version == mcp::ProtocolVersion::v2025_11_25) {
+            bool rejected = false;
+            try {
+                (void)client.call_dynamic(
+                    "measure", mcp::Json::object(),
+                    mcp::call_args::RequestCapabilities{mcp::Json::object()});
+            } catch (const std::logic_error &) {
+                rejected = true;
+            }
+            check(rejected && calls.empty(),
+                  "The legacy session rejects per-request capabilities locally");
+        }
+        std::vector<mcp::Json> observed;
+        const auto result = client.call_dynamic(
+            "measure", mcp::Json::object(),
+            mcp::call_args::Metadata{{{"example.com/correlation", "trace-42"}}},
+            mcp::call_args::OnNotification{[&](const mcp::Json &note) {
+                observed.push_back(note);
+                throw std::runtime_error("observer failure");
+            }});
+        const auto expected = version == mcp::ProtocolVersion::v2025_11_25
+                                  ? mcp::Json{{"value", 42}} : mcp::Json(42);
+        check(result.at("structuredContent") == expected &&
+                  observed.size() == 1 &&
+                  observed.front().at("method") == "notifications/example" &&
+                  observed.front().at("params").at("status") == "working",
+              "generic notification delivery preserves the call result");
+        const auto &meta = calls.front().at("params").at("_meta");
+        check(meta.at("example.com/correlation") == "trace-42",
+              "application metadata is sent in both revisions");
+        if (version == mcp::ProtocolVersion::v2026_07_28) {
+            check(meta.at("io.modelcontextprotocol/protocolVersion") ==
+                      "2026-07-28",
+                  "application metadata preserves negotiated metadata");
+        }
+        for (const auto &invalid : {
+                 mcp::Json::array(),
+                 mcp::Json{{"progressToken", "replacement"}},
+                 mcp::Json{{"io.modelcontextprotocol/protocolVersion", "fake"}},
+                 mcp::Json{{"io.mcp/identity", "fake"}}}) {
+            bool rejected = false;
+            try {
+                (void)client.call_dynamic(
+                    "measure", mcp::Json::object(),
+                    mcp::call_args::Metadata{invalid});
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            check(rejected && calls.size() == 1,
+                  "reserved and malformed metadata is rejected before sending");
+        }
+        (void)client.call_dynamic("measure");
+        const auto &params = calls.back().at("params");
+        check(observed.size() == 1 &&
+                  (!params.contains("_meta") ||
+                   !params.at("_meta").contains("example.com/correlation")),
+              "metadata and notification observers are scoped to one call");
+    }
+}
+
+void test_legacy_session_identity() {
+    mcp::Server server{"legacy-identity", "1"};
+    unsigned calls = 0;
+    server.add_tool(mcp::make_tool("protected", mcp::args(), [&] {
+                        ++calls;
+                        return 42;
+                    }),
+                    mcp::tool_args::RequireScope{"read"});
+    constexpr std::string_view uri = "test://legacy-identity";
+    server.add_resource({.uri = std::string(uri), .name = "Resource"},
+                        [uri](const mcp::RequestContext &) {
+                            return std::vector<mcp::ResourceContents>{
+                                mcp::TextResourceContents{std::string(uri), "value"}};
+                        },
+                        {"read"});
+    server.enable_subscriptions();
+    mcp::Session session;
+    server.prepare_legacy_subscriptions(session);
+    mcp::AuthContext owner{
+        .subject = "alice", .issuer = "host", .scopes = {"read"}};
+    auto other = owner;
+    other.issuer = "other";
+    const auto init = request(
+        "initialize",
+        {{"protocolVersion", "2025-11-25"},
+         {"capabilities", mcp::Json::object()},
+         {"clientInfo", {{"name", "custom-transport"}, {"version", "1"}}}});
+    const mcp::Json initialized{
+        {"jsonrpc", "2.0"}, {"method", "notifications/initialized"}};
+    check(server.dispatch(session, init, {}, &owner)->contains("result"),
+          "Legacy initialization binds the authenticated identity");
+    (void)server.dispatch(session, initialized, {}, &other);
+    check(session.phase == mcp::Session::Phase::initialized,
+          "A different issuer cannot complete an existing legacy handshake");
+    (void)server.dispatch(session, initialized, {}, &owner);
+    const auto invoke = request("tools/call", {{"name", "protected"}});
+    const auto denied = server.dispatch(session, invoke, {}, &other);
+    const auto anonymous = server.dispatch(session, invoke);
+    check(denied->at("error").at("code") == -32001 &&
+              anonymous->at("error").at("code") == -32001 && calls == 0,
+          "An authenticated legacy session rejects different and missing identities");
+    check(server.dispatch(session, invoke, {}, &owner)->contains("result") &&
+              calls == 1,
+          "The original principal can use the legacy session");
+    const auto subscribe = request("resources/subscribe", {{"uri", uri}});
+    check(server.dispatch(session, subscribe, {}, &owner)->contains("result"),
+          "The legacy session owner can subscribe to a permitted resource");
+    server.notify_resource_updated(uri);
+    mcp::Json notification;
+    check(!server.take_legacy_notification(session, notification, &other) &&
+              notification.is_null() &&
+              server.take_legacy_notification(session, notification, &owner) &&
+              notification.at("params").at("uri") == uri,
+          "A different identity cannot consume the owner's legacy events");
+    owner.scopes.clear();
+    check(server.dispatch(session, invoke, {}, &owner)->contains("error") &&
+              calls == 1,
+          "The session evaluates current scopes for its principal");
+}
+
+void test_expired_dispatch_identity() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"identity-expiration", "1"};
+    unsigned calls = 0;
+    server.add_tool(mcp::make_tool("protected", mcp::args(), [&] {
+                        ++calls;
+                        return 42;
+                    }),
+                    mcp::tool_args::RequireScope{"read"});
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Session session;
+        mcp::AuthContext identity{
+            .subject = "alice", .issuer = "host", .scopes = {"read"}};
+        std::optional<mcp::Json> reply;
+        mcp::Client client({
+            [&](const mcp::Json &message, auto) {
+                reply = server.dispatch(session, message, {}, &identity);
+            },
+            [&] { return std::exchange(reply, std::nullopt); },
+        });
+        (void)client.connect(version, "custom-transport", "1");
+        const auto before = calls;
+        identity.expires_at = std::chrono::system_clock::now() - 1s;
+        bool rejected = false;
+        try {
+            (void)client.call_dynamic("protected");
+        } catch (const mcp::CallError &error) {
+            rejected = error.code() == -32000;
+        }
+        check(rejected && calls == before,
+              "Expired host identity cannot invoke a scoped handler");
+        identity.expires_at.reset();
+        (void)client.call_dynamic("protected");
+        check(calls == before + 1,
+              "Fresh host identity can invoke the scoped handler");
+    }
+
+    mcp::Session pending{.phase = mcp::Session::Phase::initialized};
+    const mcp::AuthContext expired{
+        .subject = "alice", .issuer = "host",
+        .expires_at = std::chrono::system_clock::now() - 1s};
+    (void)server.dispatch(pending, {{"jsonrpc", "2.0"},
+                                   {"method", "notifications/initialized"}},
+                          {}, &expired);
+    check(pending.phase == mcp::Session::Phase::initialized,
+          "Expired host identity cannot advance the legacy handshake");
+}
+
+void test_cache_hints() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"cache-hints", "1"};
+    server.set_catalog_page_size(1);
+    server.set_cache_hint(mcp::CacheOperation::list_tools,
+                          {.ttl = 1h, .scope = mcp::CacheScope::public_});
+    server.set_cache_hint(mcp::CacheOperation::list_prompts, {.ttl = 1h});
+    server.prompt("example", "", mcp::args(), [] {
+        return mcp::user_message("Single page");
+    });
+    server.set_cache_hint(mcp::CacheOperation::read_resource, {.ttl = 30s});
+    server.tool("a", mcp::args(), [] { return 1; });
+    server.tool("b", mcp::args(), [] { return 2; });
+    server.add_resource(
+        {.uri = "test://cached", .name = "Cached"},
+        [](const mcp::RequestContext &) {
+            return std::vector<mcp::ResourceContents>{
+                mcp::TextResourceContents{"test://cached", "snapshot", "text/plain"}};
+        });
+    server.add_interactive_resource(
+        {.uri = "test://interactive", .name = "Interactive"},
+        [](const mcp::RequestContext &context)
+            -> mcp::InteractiveResult<std::vector<mcp::ResourceContents>> {
+            if (!context.input_responses) {
+                return mcp::InputRequired{
+                    {{"confirm", "Proceed?",
+                      {{"type", "object"}, {"properties", mcp::Json::object()}}}},
+                    mcp::Json::object()};
+            }
+            return std::vector<mcp::ResourceContents>{mcp::TextResourceContents{
+                "test://interactive", "specific to this call", "text/plain"}};
+        });
+    bool invalid = false;
+    try {
+        server.set_cache_hint(mcp::CacheOperation::discover, {.ttl = -1ms});
+    } catch (const std::invalid_argument &) {
+        invalid = true;
+    }
+    check(invalid, "Cache hint TTL must be nonnegative");
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Session session;
+        std::optional<mcp::Json> response;
+        bool saw_uncacheable_round = false;
+        mcp::Client client({[&](const mcp::Json &message, auto) {
+                                response = server.dispatch(session, message);
+                                if (response && response->contains("result")) {
+                                    const auto &result = response->at("result");
+                                    if (result.value("resultType", "") == "input_required") {
+                                        saw_uncacheable_round = !result.contains("ttlMs") &&
+                                                                !result.contains("cacheScope");
+                                    }
+                                }
+                            },
+                            [&] { return std::exchange(response, std::nullopt); }});
+        const auto discovery = client.connect(version, "cache-test", "1");
+        const bool modern = version == mcp::ProtocolVersion::v2026_07_28;
+        const auto first = client.list_tools();
+        const auto second = client.list_tools(first.next_cursor);
+        const auto reading = client.read_resource("test://cached");
+        const auto hint = mcp::read_cache_hint(reading);
+        if (modern) {
+            check(first.cache_hint && second.cache_hint &&
+                      first.cache_hint->ttl > 0ms && first.cache_hint->ttl <= 5min &&
+                      second.cache_hint->ttl > 0ms && second.cache_hint->ttl <= 5min &&
+                      first.cache_hint->scope == mcp::CacheScope::public_ &&
+                      second.cache_hint->scope == mcp::CacheScope::public_,
+                  "Catalog pages keep their cache scope but cannot outlive their cursors");
+            const auto prompt_hint = mcp::read_cache_hint(client.list_prompts());
+            check(prompt_hint && prompt_hint->ttl == 1h,
+                  "A complete catalog without cursors keeps its configured TTL");
+            const auto discovery_hint = mcp::read_cache_hint(discovery);
+            check(hint && hint->ttl == 30s && hint->scope == mcp::CacheScope::private_ &&
+                      discovery_hint && discovery_hint->ttl == 0ms,
+                  "Cache policy is selected per operation");
+            const auto resumed = client.read_resource(
+                "test://interactive",
+                mcp::call_args::OnElicitation{[](const mcp::FormElicitation &) {
+                    return mcp::ElicitationAnswer{
+                        mcp::ElicitationAnswer::Action::Accept, mcp::Json::object()};
+                }});
+            const auto resumed_hint = mcp::read_cache_hint(resumed);
+            check(saw_uncacheable_round && resumed_hint && resumed_hint->ttl == 0ms,
+                  "Interactive resource reads cannot reuse cache hints for finished snapshots");
+        } else {
+            check(!first.cache_hint && !second.cache_hint && !hint &&
+                      !reading.contains("ttlMs"),
+                  "Legacy responses do not receive modern cache hints");
+        }
+    }
+    mcp::Session authenticated;
+    const auto list = request(
+        "tools/list",
+        {{"_meta", {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                   {"io.modelcontextprotocol/clientCapabilities", mcp::Json::object()}}}});
+    const mcp::AuthContext auth{
+        .subject = "alice", .issuer = "auth",
+        .expires_at = std::chrono::system_clock::now() + 1s};
+    const auto bounded = mcp::read_cache_hint(
+        server.dispatch(authenticated, list, {}, &auth)->at("result"));
+    check(bounded && bounded->scope == mcp::CacheScope::private_ &&
+              bounded->ttl <= 1s,
+          "Authenticated results stay private and freshness is bounded by expiry");
+    check(!mcp::read_cache_hint({{"resultType", "complete"}, {"ttlMs", -1},
+                                {"cacheScope", "public"}}) &&
+              !mcp::read_cache_hint({{"resultType", "input_required"}, {"ttlMs", 100},
+                                    {"cacheScope", "public"}}),
+          "Malformed and incomplete results cannot enable caching");
+}
+
+void test_request_observer() {
+    mcp::Server server{"observed", "1"};
+    server.enable_tasks(std::make_shared<mcp::TaskStore>());
+    server.tool("ok", mcp::args(), [] { return 42; });
+    server.tool("rejected", mcp::args(),
+                [] { return mcp::ToolResult::error("Business error"); });
+    server.tool("ask", mcp::args(), [] {
+        return mcp::ToolResult::input_required(
+            {{"confirm", "Continue?",
+              {{"type", "object"}, {"properties", mcp::Json::object()}}}});
+    });
+    server.add_task_tool("defer", "", mcp::arguments().schema(),
+                         [](mcp::TaskHandle, const mcp::RequestContext &,
+                            const mcp::Json &) {});
+    struct Snapshot {
+        std::string method;
+        mcp::ProtocolVersion version;
+        std::chrono::nanoseconds elapsed;
+        mcp::RequestOutcome outcome;
+        std::optional<std::int64_t> code;
+        bool stopped;
+    };
+    std::vector<Snapshot> observations;
+    server.set_request_observer([&](const mcp::RequestObservation &event) {
+        observations.push_back({std::string(event.method), event.version,
+                                event.elapsed, event.outcome,
+                                event.rpc_error_code, event.stop_requested});
+        throw std::runtime_error("metrics callback failure");
+    });
+    using enum mcp::RequestOutcome;
+    mcp::Session legacy;
+    ready(server, legacy);
+    check(observations.size() == 1 &&
+              observations.front().method == "initialize" &&
+              observations.front().version == mcp::ProtocolVersion::v2025_11_25 &&
+              observations.front().outcome == complete,
+          "Observer sees legacy requests and skips notifications");
+    observations.clear();
+
+    const mcp::Json meta{
+        {"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+        {"io.modelcontextprotocol/clientCapabilities",
+         {{"elicitation", {{"form", mcp::Json::object()}}},
+          {"extensions", {{"io.modelcontextprotocol/tasks", mcp::Json::object()}}}}}};
+    mcp::Session modern;
+    const auto invoke = [&](const char *method, mcp::Json params,
+                            std::stop_token stop = {}) {
+        params["_meta"] = meta;
+        return *server.dispatch(modern, request(method, std::move(params)), stop);
+    };
+    check(invoke("tools/call", {{"name", "ok"}}).at("result")
+                  .at("structuredContent") == 42 &&
+              observations.back().outcome == complete,
+          "Observer exceptions do not interrupt successful execution");
+    check(invoke("tools/call", {{"name", "rejected"}}).at("result").at("isError") ==
+              true && observations.back().outcome == tool_error,
+          "Observer separates tool errors from protocol errors");
+    check(invoke("unregistered/method", mcp::Json::object()).at("error").at("code") ==
+              -32601 && observations.back().method == "unknown" &&
+              observations.back().outcome == protocol_error &&
+              observations.back().code == -32601,
+          "Observer groups unknown methods and reports the JSON-RPC code");
+    check(invoke("tools/call", {{"name", "ask"}}).at("result").at("resultType") ==
+              "input_required" && observations.back().outcome == input_required,
+          "Observer records a suspended interaction");
+    check(invoke("tools/call", {{"name", "defer"}}).at("result").at("resultType") ==
+              "task" && observations.back().outcome == task,
+          "Observer records acceptance of asynchronous tasks");
+    std::stop_source stop;
+    stop.request_stop();
+    (void)invoke("tools/call", {{"name", "ok"}}, stop.get_token());
+    check(observations.size() == 6 && observations.back().stopped &&
+              std::ranges::all_of(observations, [](const Snapshot &event) {
+                  return event.version == mcp::ProtocolVersion::v2026_07_28 &&
+                         event.elapsed >= std::chrono::nanoseconds::zero();
+              }),
+          "Observer reports protocol version, elapsed time and cancellation signal");
+    bool sealed = false;
+    try {
+        server.set_request_observer({});
+    } catch (const std::logic_error &) {
+        sealed = true;
+    }
+    check(sealed, "Observer configuration is sealed once serving starts");
+}
+
+void test_trace_context() {
+    const std::string parent =
+        "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
+    const mcp::TraceContext context{.traceparent = parent,
+                                    .tracestate = "vendor=abc,2tenant@sys=123",
+                                    .baggage = "project=alpha%20beta;region=local"};
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Server server{"tracing", "1"};
+        std::optional<mcp::TraceContext> captured;
+        unsigned calls = 0;
+        server.add_tool("capture", "", mcp::arguments(),
+                        [&](const mcp::RequestContext &request_context) {
+                            ++calls;
+                            captured = request_context.trace;
+                            return mcp::ToolResult::text("captured");
+                        });
+        mcp::Session session;
+        std::optional<mcp::Json> reply;
+        bool malformed_peer = false;
+        mcp::Client client({
+            [&](const mcp::Json &message, auto) {
+                auto incoming = message;
+                if (malformed_peer && incoming.at("method") == "tools/call") {
+                    auto &meta = incoming["params"]["_meta"];
+                    meta["traceparent"] = "00-00000000000000000000000000000000-00f067aa0ba902b7-01";
+                    meta["baggage"] = "peer=still-valid";
+                }
+                reply = server.dispatch(session, incoming);
+            },
+            [&] { return std::exchange(reply, std::nullopt); }});
+        (void)client.connect(version, "trace-test", "1");
+        (void)client.call_dynamic("capture", mcp::Json::object(),
+                                  mcp::call_args::Trace{context});
+        check(captured && captured->traceparent == context.traceparent &&
+                  captured->tracestate == context.tracestate &&
+                  captured->baggage == context.baggage,
+              "Trace context reaches the handler in both revisions");
+        (void)client.call_dynamic("capture");
+        check(!captured && calls == 2, "Trace context is scoped to one call");
+        for (const auto &invalid : {
+                 mcp::TraceContext{.traceparent = parent + "-extra"},
+                 mcp::TraceContext{.traceparent = parent,
+                                   .tracestate = "duplicate=a,duplicate=b"},
+                 mcp::TraceContext{.tracestate = "vendor=standalone"},
+                 mcp::TraceContext{.baggage = "project=unescaped whitespace"},
+                 mcp::TraceContext{.baggage = "project=invalid%2"},
+                 mcp::TraceContext{.baggage = "p=" + std::string(8191, 'a')}}) {
+            bool rejected = false;
+            try {
+                (void)client.call_dynamic("capture", mcp::Json::object(),
+                                          mcp::call_args::Trace{invalid});
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            check(rejected && calls == 2,
+                  "Invalid tracing metadata is rejected before sending");
+        }
+        bool metadata_rejected = false;
+        try {
+            (void)client.call_dynamic(
+                "capture", mcp::Json::object(),
+                mcp::call_args::Metadata{{{"traceparent", parent}}});
+        } catch (const std::invalid_argument &) {
+            metadata_rejected = true;
+        }
+        check(metadata_rejected && calls == 2,
+              "Application metadata cannot write reserved tracing keys");
+        malformed_peer = true;
+        (void)client.call_dynamic("capture", mcp::Json::object(),
+                                  mcp::call_args::Trace{context});
+        check(captured && !captured->traceparent && !captured->tracestate &&
+                  captured->baggage == "peer=still-valid",
+              "Malformed incoming parent does not invalidate an independent baggage field");
+    }
+}
+
+void test_stdio_client_send_budget() {
+    const auto ping = request("ping");
+    const auto frame = ping.dump();
+    std::istringstream input;
+    std::ostringstream output;
+    auto transport = mcp::stdio_client_transport(
+        input, output, {.max_message_bytes = frame.size()});
+    bool limited = false;
+    try {
+        transport.send(request("ping", {{"extra", std::string(128, 'x')}}), {});
+    } catch (const mcp::ParseError &) {
+        limited = true;
+    }
+    check(limited && output.str().empty(),
+          "stdio client rejects oversized requests before writing");
+    transport.send(ping, {});
+    check(output.str() == frame + '\n',
+          "stdio client accepts a request at its exact byte limit");
+}
+
+void test_stdio_response_budget() {
+    const std::string initialized =
+        R"({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}})";
+    const std::string note =
+        R"({ "jsonrpc": "2.0", "method": "notifications/example" })";
+    const std::string reply =
+        R"({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"ready"}]}})";
+    const auto budget = note.size() + reply.size();
+    for (const auto allowed : {budget, budget - 1}) {
+        std::istringstream input(initialized + '\n' + note + '\n' + reply + '\n');
+        std::ostringstream output;
+        mcp::Client client(mcp::stdio_client_transport(input, output));
+        (void)client.initialize("budget-test", "1");
+        int notifications = 0;
+        bool limited = false;
+        try {
+            const auto result = client.call_dynamic(
+                "test", mcp::Json::object(),
+                mcp::call_args::MaxResponseSize{allowed},
+                mcp::call_args::OnNotification{[&](const mcp::Json &) {
+                    ++notifications;
+                }});
+            check(result.at("content").at(0).at("text") == "ready",
+                  "stdio permits the response at the exact budget");
+        } catch (const mcp::CallError &error) {
+            check(error.kind() == mcp::CallError::Kind::response_too_large,
+                  "stdio reports the response byte limit separately");
+            limited = true;
+        }
+        check(notifications == 1 && limited == (allowed < budget),
+              "stdio budgets raw JSON bytes across messages in a call");
+    }
+}
+
+void test_stdio_progress() {
+    for (bool modern : {false, true}) {
+        mcp::Server server{"progress", "1"};
+        decltype(mcp::RequestContext::progress_reporter) saved;
+        std::vector<bool> delivered;
+        server.add_tool(
+            "measure", "", mcp::arguments(),
+            [&](const mcp::RequestContext &context) {
+                if (context.progress_reporter) {
+                    saved = context.progress_reporter;
+                }
+                delivered.push_back(context.report_progress(0, 2, "start"));
+                delivered.push_back(context.report_progress(0, 2, "repeat"));
+                delivered.push_back(context.report_progress(
+                    std::numeric_limits<double>::infinity()));
+                delivered.push_back(
+                    context.report_progress(1, 2, std::string(1024, 'x')));
+                delivered.push_back(
+                    context.report_progress(1, {}, std::string(1, char(0xff))));
+                delivered.push_back(context.report_progress(1));
+                return 2;
+            });
+        mcp::Json meta = mcp::Json::object();
+        std::string prefix;
+        if (modern) {
+            meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28";
+            meta["io.modelcontextprotocol/clientCapabilities"] =
+                mcp::Json::object();
+        } else {
+            prefix =
+                request("initialize",
+                        {{"protocolVersion", mcp::protocol_version},
+                         {"capabilities", mcp::Json::object()},
+                         {"clientInfo", {{"name", "test"}, {"version", "1"}}}})
+                    .dump() +
+                "\n" +
+                R"({"jsonrpc":"2.0","method":"notifications/initialized"})"
+                "\n";
+        }
+        auto call =
+            request("tools/call", {{"name", "measure"}, {"_meta", meta}});
+        call["id"] = 2;
+        auto opted_in = call;
+        opted_in["id"] = 3;
+        opted_in["params"]["_meta"]["progressToken"] =
+            modern ? mcp::Json(42) : mcp::Json("work");
+        std::istringstream input(prefix + call.dump() + "\n" + opted_in.dump() +
+                                 "\n");
+        std::ostringstream output;
+        check(mcp::run_stdio(server, input, output,
+                             {.max_message_bytes = 512}) == 0,
+              "stdio completes calls with progress");
+        check(delivered == std::vector<bool>{false, false, false, false, false,
+                                             false, true, false, false, false,
+                                             false, true},
+              "progress respects opt-in, monotonicity and the frame limit");
+        check(saved && !saved(2, {}, {}),
+              "a retained reporter expires on completion");
+
+        auto frames = mcp::Json::array();
+        std::istringstream stream(output.str());
+        for (std::string line; std::getline(stream, line);) {
+            frames.push_back(mcp::parse_message(line));
+        }
+        if (!modern) {
+            frames.erase(frames.begin());
+        }
+        check(frames.size() == 4 && frames[0].at("id") == 2 &&
+                  frames[3].at("id") == 3,
+              "progress notifications precede their response and omit an id");
+        const auto &first = frames[1].at("params");
+        const auto &last = frames[2].at("params");
+        check(frames[1].at("method") == "notifications/progress" &&
+                  !frames[1].contains("id") &&
+                  first.at("progressToken") ==
+                      opted_in["params"]["_meta"]["progressToken"] &&
+                  first.at("progress") == 0 && first.at("total") == 2 &&
+                  first.at("message") == "start" && last.at("progress") == 1 &&
+                  !last.contains("total") && !last.contains("message"),
+              "stdio forwards progress token and optional wire fields");
+    }
+}
+
 void test_stdio_invalid_response() {
     mcp::Server server{"invalid-output", "1"};
     server.tool("invalid_text", mcp::args(), [] {
@@ -1364,6 +3672,58 @@ void test_stdio_invalid_response() {
     const auto reply = mcp::parse_message(line);
     check(reply["id"] == 3 && reply["result"].is_object(),
           "stdio handles the next ping");
+}
+
+void test_stdio_server_response_budget() {
+    mcp::Server server{"output-budget", "1"};
+    server.tool("large_text", mcp::args(), [] {
+        return mcp::ToolResult::text(std::string(4096, 'x'));
+    });
+    const auto initialize = request(
+        "initialize", {{"protocolVersion", mcp::protocol_version},
+                       {"capabilities", mcp::Json::object()},
+                       {"clientInfo", {{"name", "test"}, {"version", "1"}}}});
+    auto call = request("tools/call", {{"name", "large_text"}});
+    call["id"] = "large";
+    auto ping = request("ping");
+    ping["id"] = 3;
+    constexpr std::size_t limit = 512;
+    for (const bool use_executor : {false, true}) {
+        std::istringstream input(
+            initialize.dump() + '\n' +
+            R"({"jsonrpc":"2.0","method":"notifications/initialized"})"
+            "\n" + call.dump() + '\n' + ping.dump() + '\n');
+        std::ostringstream output;
+        mcp::StdioOptions options{.max_response_bytes = limit};
+        if (use_executor) {
+            options.max_concurrent_requests = 1;
+            options.executor = [](std::function<void()> work) {
+                work();
+                return true;
+            };
+        }
+        check(mcp::run_stdio(server, input, output, options) == 0,
+              "stdio recovers from an oversized response");
+        std::istringstream replies(output.str());
+        std::string line;
+        check(static_cast<bool>(std::getline(replies, line)) &&
+                  line.size() <= limit && mcp::parse_message(line).contains("result"),
+              "stdio initializes within the response budget");
+        check(static_cast<bool>(std::getline(replies, line)) && line.size() <= limit,
+              "stdio sends a bounded error");
+        const auto error = mcp::parse_message(line);
+        check(error["id"] == "large" && error["error"]["code"] == -32603,
+              "stdio keeps the request ID on response overflow");
+        check(static_cast<bool>(std::getline(replies, line)) &&
+                  mcp::parse_message(line)["id"] == 3 && !std::getline(replies, line),
+              "stdio handles the next request without emitting extra frames");
+    }
+    std::istringstream input(ping.dump() + '\n');
+    std::ostringstream output;
+    check(mcp::run_stdio(server, input, output,
+                         mcp::stdio_args::MaxResponseBytes{8}) == 3 &&
+              output.str().empty(),
+          "stdio stops without writing a partial or empty frame");
 }
 
 void test_inferred_tools() {
@@ -1452,6 +3812,15 @@ void test_inferred_tools() {
 }
 
 void test_tool_groups() {
+    struct CustomDescription {
+        std::unique_ptr<std::string> value;
+        void operator()(mcp::ToolDefinition &tool) && {
+            tool.description(std::move(*value));
+        }
+    };
+    static_assert(mcp::ToolModifier<CustomDescription>);
+    static_assert(!mcp::ToolModifier<CustomDescription &>);
+    static_assert(!mcp::ToolModifier<mcp::call_args::Timeout>);
     mcp::Server server{"groups", "1"};
     auto draft = mcp::make_tool("stable", mcp::args(), [] { return 8; })
                      .title("Display title")
@@ -1462,7 +3831,13 @@ void test_tool_groups() {
     draft.description("Detached description").read_only(false);
     check(server.list_tools()["tools"].empty(),
           "draft must not register implicitly");
-    server.add_tool(std::move(draft));
+    server.add_tool(
+        std::move(draft), mcp::tool_args::Description{"replaced"},
+        CustomDescription{
+            std::make_unique<std::string>("Detached description")},
+        mcp::tool_args::ReadOnly{true}, mcp::tool_args::ReadOnly{false},
+        mcp::tool_args::Icons{{{.src = "https://example.org/tool.png"}}},
+        mcp::tool_args::Metadata{{{"example.org/label", "demo"}}});
     const auto published = server.list_tools()["tools"].at(0);
     check(published["title"] == "Display title" &&
               published["description"] == "Detached description",
@@ -1473,6 +3848,18 @@ void test_tool_groups() {
                                                 {"idempotentHint", true},
                                                 {"openWorldHint", false}},
           "explicit false and true hints survive serialization");
+    check(published.at("icons").at(0).at("src") ==
+                  "https://example.org/tool.png" &&
+              published.at("_meta").at("example.org/label") == "demo",
+          "tool modifiers publish icons and object metadata");
+    try {
+        server.add_tool(mcp::make_tool("invalid", mcp::args(), [] {}),
+                        mcp::tool_args::Metadata{mcp::Json::array()});
+        check(false, "non-object tool metadata accepted");
+    } catch (const std::invalid_argument &) {
+        check(server.list_tools()["tools"].size() == 1,
+              "invalid modifier cannot publish a partial registration");
+    }
 
     mcp::ToolGroup collision;
     collision.add(mcp::make_tool("first", mcp::args(), [] { return 1; }));
@@ -1638,6 +4025,38 @@ void test_expected_tools() {
           "unknown error is sanitized");
     check(invoke("raw")["result"]["content"][0]["text"] == "plain text",
           "expected ToolResult is passed through");
+
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        mcp::Session connection;
+        std::optional<mcp::Json> response;
+        mcp::Client client({[&](const mcp::Json &message, auto) {
+                                response = server.dispatch(connection, message);
+                            },
+                            [&] { return std::exchange(response, std::nullopt); }});
+        (void)client.connect(version, "domain-error-client", "1");
+        try {
+            (void)client.call<CheckedTool>({.value = -1});
+            check(false, "a typed error must not decode as a success");
+        } catch (const mcp::CallError &error) {
+            const auto details = error.tool_error_details();
+            check(error.kind() == mcp::CallError::Kind::tool &&
+                      std::string_view(error.what()) == "Use a nonnegative value" &&
+                      details && details->code == "negative_value" &&
+                      details->path == "/value" &&
+                      details->details == mcp::Json{{"minimum", 0}} &&
+                      !error.data().contains("structuredContent"),
+                  "Structured tool error remains distinct from output schema");
+        }
+        try {
+            (void)client.call<CheckedTool>({.value = 17});
+            check(false, "an unexpected exception must not decode as a success");
+        } catch (const mcp::CallError &error) {
+            check(!error.tool_error_details() &&
+                      std::string_view(error.what()) == "Tool execution failed",
+                  "Unexpected exceptions do not publish domain metadata");
+        }
+    }
 }
 
 #endif
@@ -1809,10 +4228,75 @@ void test_protocol_revisions() {
     }
 }
 
+void test_typed_task_input_stage() {
+    mcp::Server server{"typed-task-input", "1"};
+    server.enable_tasks(std::make_shared<mcp::TaskStore>(1));
+    unsigned stages = 0;
+    unsigned starts = 0;
+    server.add_task_tool<SeparateContract>(
+        [&](mcp::TypedTaskHandle<int> task, const mcp::RequestContext &ctx,
+            ExplicitCallbackInput input) {
+            ++starts;
+            const auto &answer = ctx.input_responses->at("check");
+            const bool accepted = answer.at("content").at("ok").get<bool>();
+            (void)task.complete(accepted ? input.value + 1 : input.value);
+        },
+        nullptr, {}, {},
+        [&](const mcp::RequestContext &ctx, const ExplicitCallbackInput &input)
+            -> std::optional<mcp::InputRequired> {
+            ++stages;
+            if (ctx.input_responses) {
+                return std::nullopt;
+            }
+            const mcp::Json schema{
+                {"type", "object"}, {"properties", {{"ok", {{"type", "boolean"}}}}},
+                {"required", {"ok"}}};
+            return mcp::InputRequired{
+                {{"check", "Approve " + std::to_string(input.value), schema}},
+                mcp::Json::object()};
+        });
+    mcp::Session session;
+    std::optional<mcp::Json> reply;
+    mcp::Client client({
+        [&](const mcp::Json &message, auto) { reply = server.dispatch(session, message); },
+        [&] { return std::exchange(reply, std::nullopt); },
+    });
+    (void)client.connect(mcp::ProtocolVersion::v2026_07_28, "test", "1");
+    const auto result = client.call_with_tasks<SeparateContract>(
+        {.value = 41}, mcp::call_args::OnElicitation{
+            [&](const mcp::FormElicitation &form) {
+                check(form.message == "Approve 41" && starts == 0,
+                      "The input stage saw decoded arguments before task creation");
+                return mcp::ElicitationAnswer{
+                    mcp::ElicitationAnswer::Action::Accept, mcp::Json{{"ok", true}}};
+            }});
+    const auto &task = std::get<mcp::RemoteTask>(result);
+    check(client.get_task<SeparateContract>(task.id).result.value().value == 42 &&
+              stages == 2 && starts == 1,
+          "Typed input advances to a single task and preserves its typed result");
+}
+
 void test_tasks() {
     {
+        auto store = std::make_unique<mcp::TaskStore>();
+        const auto task = store->create();
+        bool rejected_during_stop = false;
+        const std::stop_callback attempt(task.stop_token(), [&] {
+            rejected_during_stop =
+                !task.complete(mcp::ToolResult::text("late"));
+        });
+        store.reset();
+        check(
+            task.stop_token().stop_requested() && rejected_during_stop &&
+                !task.fail(-1, "late") &&
+                !task.request_input(mcp::RootsRequest{"late"}),
+            "task handles cannot advance once their store closes");
+    }
+
+    {
         using namespace std::chrono_literals;
-        mcp::TaskStore store(2, 30s);
+        mcp::TaskStore store(mcp::task_store_args::Capacity{2},
+                             mcp::task_store_args::Ttl{30s});
         const auto later = store.create();
         const auto early = store.create(nullptr, {}, 25ms);
         const auto id = store.snapshot(early).at("taskId").get<std::string>();
@@ -1833,6 +4317,12 @@ void test_tasks() {
             .subject = "alice", .issuer = "fixture", .scopes = {"tasks:write"}};
         const auto task = store.create(&owner, {"tasks:write"});
         const auto id = store.snapshot(task).at("taskId").get<std::string>();
+        auto expired = owner;
+        expired.expires_at = std::chrono::system_clock::now() - std::chrono::seconds(1);
+        check(!store.get(id, &expired) &&
+                  !store.update(id, mcp::Json::object(), &expired) &&
+                  !store.cancel(id, &expired) && !task.stop_token().stop_requested(),
+              "Credential expiration prevents access without cancelling the task");
         auto reduced = owner;
         reduced.scopes.clear();
         auto other = owner;
@@ -1843,11 +4333,16 @@ void test_tasks() {
                 !store.cancel(id, &reduced) && store.get(id, &owner) &&
                 store.cancel(id, &owner),
             "task access requires the owner and the original operation scopes");
+        const auto anonymous = store.snapshot(store.create())
+                                   .at("taskId").get<std::string>();
+        const mcp::AuthContext empty_identity{};
+        check(!store.get(anonymous, &empty_identity) && store.get(anonymous),
+              "An empty supplied identity cannot access an anonymous task");
     }
 
     mcp::Server server{"jobs", "1"};
     server.enable_tasks(
-        std::make_shared<mcp::TaskStore>(4, std::chrono::minutes(2)));
+        std::make_shared<mcp::TaskStore>(8, std::chrono::minutes(2)));
     std::optional<mcp::TaskHandle> event;
     server.add_task_tool("wait", "", mcp::arguments().schema(),
                          [&](mcp::TaskHandle task, const mcp::RequestContext &,
@@ -1862,13 +4357,34 @@ void test_tasks() {
         [](const mcp::RequestContext &, const mcp::Json &) {
             return mcp::ToolResult::text("immediate");
         });
+    std::optional<mcp::TypedTaskHandle<int>> typed_event;
+    int typed_input = 0;
+    server.add_task_tool<SeparateContract>(
+        [&](mcp::TypedTaskHandle<int> task, const mcp::RequestContext &,
+            ExplicitCallbackInput input) {
+            typed_input = input.value;
+            typed_event = std::move(task);
+        },
+        [](ExplicitCallbackInput input) { return input.value + 1; });
+    bool completed_void = false;
+    server.add_task_tool<EmptyResultContract>(
+        [&](mcp::TypedTaskHandle<void> task, const mcp::RequestContext &) {
+            completed_void = task.complete();
+        });
+    server.add_tool(MalformedResultContract{});
     server.add_tool("inline", "", mcp::arguments(), [] { return 2; });
     mcp::Session session;
     std::optional<mcp::Json> reply;
-    mcp::Client client({[&](const mcp::Json &msg, auto) {
-                            reply = server.dispatch(session, msg);
-                        },
-                        [&] { return std::exchange(reply, std::nullopt); }});
+    mcp::Client client({
+        .send = [&](const mcp::Json &msg, auto) {
+            reply = server.dispatch(session, msg);
+        },
+        .receive = [&] { return std::exchange(reply, std::nullopt); },
+        .send_controlled = [&](const mcp::Json &msg, auto,
+                               const mcp::ClientTransport::CallControl &control) {
+            reply = server.dispatch(session, msg, control.stop_token);
+        },
+    });
     (void)client.connect_auto("tasks", "1");
     try {
         (void)client.call_dynamic("wait");
@@ -1886,27 +4402,82 @@ void test_tasks() {
           "inline tool under tasks capability");
     client.set_request_capabilities(
         {{"elicitation", {{"form", mcp::Json::object()}}}});
-    const auto seed = client.call_with_tasks("wait");
+    const auto seed = client.call_with_tasks(
+        "wait", mcp::Json::object(),
+        mcp::call_args::RequestCapabilities{
+            {{"extensions", {{"example.com/workflow", mcp::Json::object()}}}}});
     const auto id = seed.at("taskId").get<std::string>();
     check(seed.at("resultType") == "task" &&
-              client.get_task(id).at("status") == "working",
-          "published task");
+              client.get_task(id).at("status") == "working" &&
+              !client.answer_task_inputs(seed),
+          "Published task needs no input before the starter requests any");
+    const mcp::Json schema{{"type", "object"},
+                           {"properties", {{"ok", {{"type", "boolean"}}}}},
+                           {"required", {"ok"}}};
     const mcp::Json input{
         {"method", "elicitation/create"},
-        {"params",
-         {{"mode", "form"},
-          {"message", "Choose"},
-          {"requestedSchema",
-           {{"type", "object"}, {"properties", mcp::Json::object()}}}}}};
-    check(event->request_input("choice", input),
-          "task requests external input");
+        {"params", {{"mode", "form"}, {"message", "Choose"},
+                    {"requestedSchema", schema}}}};
+    check(event->request_input(mcp::FormElicitation{"choice", "Choose", schema}) &&
+              event->request_input(mcp::RootsRequest{"files"}),
+          "Task publishes typed form and roots requests");
     check(client.get_task(id).at("inputRequests").at("choice") == input,
-          "outstanding task input");
-    client.update_task(id, {{"choice", {{"action", "accept"}}}});
-    check(event->take_response("choice")->at("action") == "accept" &&
-              !event->take_response("choice"),
-          "task input delivered once");
-    check(!event->request_input("choice", input), "input keys remain unique");
+          "Typed form follows the MRTR wire format");
+    const mcp::Json answer{{"action", "accept"}, {"content", {{"ok", true}}}};
+    const mcp::Json invalid_roots{{"roots", {{{"uri", "https://wrong.example/"}}}}};
+    bool rejected = false;
+    try {
+        client.update_task(id, {{"choice", answer}, {"files", invalid_roots}});
+    } catch (const mcp::CallError &error) {
+        rejected = error.code() == -32602;
+    }
+    check(rejected && !event->take_response("choice") &&
+              client.get_task(id).at("inputRequests").size() == 2,
+          "An invalid matched response cannot consume any responses in the batch");
+    client.update_task(id, {{"choice", answer}, {"unknown", mcp::Json::object()}});
+    check(client.get_task(id).at("status") == "input_required" &&
+              client.get_task(id).at("inputRequests").size() == 1 &&
+              !event->take_response("unknown"),
+          "Partial answers preserve outstanding input and ignore unknown keys");
+    const auto delivered = event->take_response("choice");
+    check(delivered == answer && !event->take_response("choice"),
+          "Task input is delivered once");
+    check(!event->request_input("choice", input), "Input keys remain unique");
+    const mcp::Json roots{{"roots", {{{"uri", "file:///workspace"}}}}};
+    const auto pending = client.get_task(id);
+    bool unsupported = false;
+    try {
+        (void)client.answer_task_inputs(pending);
+    } catch (const mcp::CallError &error) {
+        unsupported = error.kind() == mcp::CallError::Kind::invalid_result;
+    }
+    check(unsupported && client.get_task(id).at("inputRequests").contains("files"),
+          "A missing task input handler does not submit responses");
+    std::stop_source stop;
+    bool cancelled = false;
+    try {
+        (void)client.answer_task_inputs(
+            pending, mcp::call_args::StopToken{stop.get_token()},
+            mcp::call_args::OnRoots{[&](const mcp::RootsRequest &) {
+                stop.request_stop();
+                return std::vector<mcp::Root>{{"file:///workspace"}};
+            }});
+    } catch (const mcp::CallError &error) {
+        cancelled = error.kind() == mcp::CallError::Kind::cancelled;
+    }
+    check(cancelled && !event->take_response("files") &&
+              client.get_task(id).at("inputRequests").contains("files"),
+          "Cancellation inside the callback prevents the update");
+    unsigned prompts = 0;
+    check(client.answer_task_inputs(
+              pending, mcp::call_args::OnRoots{[&](const mcp::RootsRequest &input) {
+                  ++prompts;
+                  check(input.key == "files", "Task input callback receives its key");
+                  return std::vector<mcp::Root>{{"file:///workspace"}};
+              }}) &&
+              prompts == 1 && client.get_task(id).at("status") == "working" &&
+              event->take_response("files") == roots,
+          "The client submits a typed response for the selected task snapshot");
     check(event->complete(mcp::ToolResult::text("done")),
           "external event completes task");
     check(client.get_task(id).at("result").at("content").at(0).at("text") ==
@@ -1926,6 +4497,99 @@ void test_tasks() {
         check(error.code() == -32602, "unknown task identifier");
     }
 
+    for (int retry = 0; retry < 5; ++retry) {
+        bool rejected = false;
+        try {
+            (void)client.call_with_tasks("separate", {{"value", "invalid"}});
+        } catch (const mcp::CallError &error) {
+            rejected = error.kind() == mcp::CallError::Kind::tool;
+        }
+        check(rejected && !typed_event,
+              "typed task validates arguments before allocating a task");
+    }
+    auto typed_call = client.call_with_tasks<SeparateContract>(
+        {.value = 41}, mcp::call_args::StopToken{std::stop_token{}});
+    const auto &typed_task = std::get<mcp::RemoteTask>(typed_call);
+    const auto working = client.get_task<SeparateContract>(typed_task.id);
+    check(!working.result && working.response.at("status") == "working",
+          "typed polling preserves an unfinished snapshot");
+    check(typed_input == 41 && typed_event &&
+              typed_event->complete(
+                  mcp::multimodal_result(typed_input + 1).text("computed")),
+          "external worker completes a task using its typed output");
+    const auto completed = client.get_task<SeparateContract>(typed_task.id);
+    check(completed.result && completed.result->value == 42 &&
+              completed.result->response.at("content").at(0).at("text") == "computed" &&
+              completed.response.at("status") == "completed",
+          "typed polling decodes the scalar and preserves its content");
+    bool wrong_contract = false;
+    try {
+        (void)client.get_task<EmptyResultContract>(typed_task.id);
+    } catch (const mcp::CallError &error) {
+        wrong_contract = error.kind() == mcp::CallError::Kind::invalid_result;
+    }
+    check(wrong_contract, "typed polling rejects an incompatible result");
+    const auto inline_call = client.call_with_tasks<MalformedResultContract>();
+    check(std::get<mcp::TypedCallResult<int>>(inline_call).value == 0,
+          "typed task negotiation decodes an immediate result");
+    check(client.call<SeparateContract>({.value = 41}).value == 42,
+          "typed task fallback returns the same contract without negotiation");
+
+    const auto void_call = client.call_with_tasks<EmptyResultContract>();
+    const auto &void_task = std::get<mcp::RemoteTask>(void_call);
+    const auto empty = client.get_task<EmptyResultContract>(void_task.id);
+    check(completed_void && empty.result &&
+              empty.result->response.at("structuredContent") ==
+                  mcp::Json::object(),
+          "a typed task supports void input and output");
+
+    const auto failed_id =
+        client.call_with_tasks("wait").at("taskId").get<std::string>();
+    check(event->fail(-32603, "execution failed"),
+          "fixture records a task error");
+    const auto failed = client.get_task<SeparateContract>(failed_id);
+    check(!failed.result && failed.response.at("status") == "failed" &&
+              failed.response.at("error").at("code") == -32603,
+          "typed polling preserves a task protocol error");
+
+    const auto tool_error_id =
+        client.call_with_tasks("wait").at("taskId").get<std::string>();
+    check(event->complete(mcp::ToolResult::error(
+              "rejected input", {.code = "approval_denied"})),
+          "fixture records a completed tool error");
+    bool tool_error = false;
+    try {
+        (void)client.get_task<SeparateContract>(tool_error_id);
+    } catch (const mcp::CallError &error) {
+        const auto detail = error.tool_error_details();
+        tool_error = error.kind() == mcp::CallError::Kind::tool &&
+                     std::string_view(error.what()) == "rejected input" &&
+                     detail && detail->code == "approval_denied";
+    }
+    check(tool_error,
+          "typed polling reports a completed tool error distinctly");
+
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+    const auto domain_call =
+        client.call_with_tasks<SeparateContract>({.value = -1});
+    const auto &domain_task = std::get<mcp::RemoteTask>(domain_call);
+    check(typed_event && typed_event->complete(std::expected<int, ArithmeticError>{
+                             std::unexpected(ArithmeticError::negative)}),
+          "typed Task completes with an application error");
+    bool domain_error = false;
+    try {
+        (void)client.get_task<SeparateContract>(domain_task.id);
+    } catch (const mcp::CallError &error) {
+        const auto details = error.tool_error_details();
+        domain_error = error.kind() == mcp::CallError::Kind::tool &&
+                       std::string_view(error.what()) == "Use a nonnegative value" &&
+                       details && details->code == "negative_value" &&
+                       details->path == "/value" &&
+                       details->details.at("minimum") == 0;
+    }
+    check(domain_error, "typed Task preserves the public error traits");
+#endif
+
     mcp::Session legacy_session;
     mcp::Client legacy({[&](const mcp::Json &msg, auto) {
                             reply = server.dispatch(legacy_session, msg);
@@ -1935,11 +4599,84 @@ void test_tasks() {
     check(legacy.call_dynamic("optional_task").at("content").at(0).at("text") ==
               "immediate",
           "legacy client receives the synchronous task fallback");
+    check(legacy.call<SeparateContract>({.value = 41}).value == 42,
+          "legacy typed task fallback wraps the scalar result for the client");
+}
+
+template <class PipeHandle>
+void test_stdio_multiplexing(mcp::ProtocolVersion version, PipeHandle input,
+                             PipeHandle output, PipeHandle peer_input,
+                             PipeHandle peer_output) {
+    using namespace std::chrono_literals;
+    auto peer = std::async(std::launch::async, [&] {
+        auto stream =
+            mcp::stdio_client_transport(peer_input, peer_output);
+        mcp::Server server{"multiplexed-pipe", "1"};
+        server.tool("echo", "", mcp::args("value"),
+                        [](int value) { return value; });
+        mcp::Session session;
+        const mcp::ClientTransport::CallControl guard{
+            std::chrono::steady_clock::now() + 6s, {}};
+        const auto reply = [&](const mcp::Json &message) {
+            stream.send_controlled(*server.dispatch(session, message),
+                                   version, guard);
+        };
+        reply(stream.receive_controlled(guard).value());
+        if (version == mcp::ProtocolVersion::v2025_11_25) {
+            const auto initialized = stream.receive_controlled(guard).value();
+            if (initialized.at("method") != "notifications/initialized") {
+                throw std::runtime_error("Missing legacy initialized notification");
+            }
+            (void)server.dispatch(session, initialized);
+        }
+        const auto single = stream.receive_controlled(guard).value();
+        stream.send_controlled(
+            {{"jsonrpc", "2.0"}, {"id", "unrelated"}, {"result", 0}},
+            version, guard);
+        reply(single);
+        const auto first = stream.receive_controlled(guard).value();
+        const auto second = stream.receive_controlled(guard).value();
+        reply(second);
+        reply(first);
+    });
+    mcp::Client client(mcp::stdio_client_transport(
+        input, output,
+        mcp::stdio_args::MaxParallelClientRequests{1},
+        mcp::stdio_args::MaxParallelClientRequests{2},
+        mcp::stdio_args::MaxInFlightBytes{4096}));
+    (void)client.connect(version, "multiplexer-test", "1");
+    const auto unwrap = [version](const mcp::Json &result) {
+        const auto &content = result.at("structuredContent");
+        return version == mcp::ProtocolVersion::v2025_11_25
+                   ? content.at("value").get<int>() : content.get<int>();
+    };
+    check(unwrap(client.call_async("echo", {{"value", 3}}, {.timeout = 4s})
+                     .get()) == 3,
+          "A response with a foreign string ID cannot consume a numeric request");
+    auto first = client.call_async("echo", {{"value", 1}}, {.timeout = 4s});
+    auto second = client.call_async("echo", {{"value", 2}}, {.timeout = 4s});
+    check(unwrap(first.get()) == 1 && unwrap(second.get()) == 2,
+          "Concurrent MCP calls match out-of-order replies on one pipe");
+    peer.get();
+    check(client.close(2s), "Closing multiplexed stdio stops the shared reader");
 }
 
 #ifndef _WIN32
 void test_controlled_stdio_pipe() {
     using namespace std::chrono_literals;
+
+    {
+        std::istringstream input;
+        std::ostringstream output;
+        bool rejected = false;
+        try {
+            (void)mcp::stdio_client_transport(
+                input, output, mcp::stdio_args::MaxParallelClientRequests{2});
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        check(rejected, "Blocking stdio streams reject client multiplexing");
+    }
 
     struct Pipe {
         int ends[2]{-1, -1};
@@ -1978,6 +4715,96 @@ void test_controlled_stdio_pipe() {
         }
         check(broken_pipe,
               "Closed MCP pipe returned an error without raising SIGPIPE");
+    }
+
+    {
+        Pipe requests;
+        Pipe replies;
+        auto stream = mcp::stdio_client_transport(replies.ends[0], requests.ends[1]);
+        constexpr std::string_view frame = "{}\n";
+        check(::write(replies.ends[1], frame.data(), frame.size()) ==
+                  static_cast<ssize_t>(frame.size()),
+              "Write a frame to the nonblocking response pipe");
+        std::atomic<std::size_t> remaining{1};
+        try {
+            (void)stream.receive_controlled(
+                {.deadline = std::chrono::steady_clock::now() + 2s,
+                 .response_budget = &remaining});
+            check(false, "Nonblocking stdio ignored the response budget");
+        } catch (const mcp::CallError &error) {
+            check(error.kind() == mcp::CallError::Kind::response_too_large,
+                  "Nonblocking stdio reports the response byte limit");
+        }
+    }
+
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        Pipe requests;
+        Pipe replies;
+        test_stdio_multiplexing(version, replies.ends[0], requests.ends[1],
+                                requests.ends[0], replies.ends[1]);
+    }
+
+    {
+        Pipe requests;
+        Pipe replies;
+        std::stop_source stop;
+        auto peer = std::async(std::launch::async, [&] {
+            auto stream =
+                mcp::stdio_client_transport(requests.ends[0], replies.ends[1]);
+            mcp::Server server{"cancel-multiplexed-pipe", "1"};
+            server.tool("echo", "", mcp::args("value"),
+                            [](int value) { return value; });
+            mcp::Session session;
+            const mcp::ClientTransport::CallControl guard{
+                std::chrono::steady_clock::now() + 6s, {}};
+            const auto reply = [&](const mcp::Json &message) {
+                stream.send_controlled(*server.dispatch(session, message),
+                                       mcp::ProtocolVersion::v2026_07_28, guard);
+            };
+            reply(stream.receive_controlled(guard).value());
+            auto stale = stream.receive_controlled(guard).value();
+            auto next = stream.receive_controlled(guard).value();
+            if (stale.at("params").at("arguments").at("value") == 2) {
+                std::swap(stale, next);
+            }
+            stop.request_stop();
+            const auto notice = stream.receive_controlled(guard).value();
+            if (notice.at("method") != "notifications/cancelled" ||
+                notice.at("params").at("requestId") != stale.at("id")) {
+                throw std::runtime_error("Wrong cancellation on multiplexed pipe");
+            }
+            reply(stale);
+            const mcp::Json progress{
+                {"jsonrpc", "2.0"}, {"method", "notifications/progress"},
+                {"params", {{"progressToken", next.at("id")}, {"progress", 1}}}};
+            stream.send_controlled(progress, mcp::ProtocolVersion::v2026_07_28,
+                                   guard);
+            reply(next);
+        });
+        mcp::Client client(mcp::stdio_client_transport(
+            replies.ends[0], requests.ends[1],
+            {.max_parallel_client_requests = 2}));
+        (void)client.connect_auto("multiplexer-cancel-test", "1");
+        auto abandoned = client.call_async(
+            "echo", {{"value", 1}}, {.timeout = 4s, .stop_token = stop.get_token()});
+        int progress_events = 0;
+        auto next = client.call_async(
+            "echo", {{"value", 2}},
+            {.timeout = 4s, .on_progress = [&](const mcp::ProgressUpdate &) {
+                 ++progress_events;
+             }});
+        bool was_cancelled = false;
+        try {
+            (void)abandoned.get();
+        } catch (const mcp::CallError &error) {
+            was_cancelled = error.kind() == mcp::CallError::Kind::cancelled;
+        }
+        check(was_cancelled,
+              "Multiplexed stdio sends cancellation for the abandoned request");
+        check(next.get().at("structuredContent") == 2 && progress_events == 1,
+              "A late reply after cancellation does not block progress or the next result");
+        peer.get();
     }
 
     for (const bool timeout : {true, false}) {
@@ -2028,7 +4855,296 @@ void test_controlled_stdio_pipe() {
         }
     }
 }
+#else
+void test_controlled_stdio_pipe() {
+    using namespace std::chrono_literals;
+    using Pipe = std::unique_ptr<void, decltype(&CloseHandle)>;
+    const auto prefix = L"\\\\.\\pipe\\libmcp-test-" +
+                        std::to_wstring(GetCurrentProcessId());
+    const auto make_pipe = [&](const std::wstring &name, DWORD direction) {
+        Pipe pipe(CreateNamedPipeW(name.c_str(), direction | FILE_FLAG_OVERLAPPED,
+                                  PIPE_TYPE_BYTE, 1, 256, 256, 0, nullptr),
+                  CloseHandle);
+        check(pipe.get() != INVALID_HANDLE_VALUE, "Create overlapped pipe");
+        return pipe;
+    };
+    const auto open_peer = [](const std::wstring &name, DWORD access,
+                              DWORD flags = FILE_ATTRIBUTE_NORMAL) {
+        Pipe peer(CreateFileW(name.c_str(), access, 0, nullptr, OPEN_EXISTING,
+                              flags, nullptr),
+                  CloseHandle);
+        check(peer.get() != INVALID_HANDLE_VALUE, "Open overlapped pipe peer");
+        return peer;
+    };
+    const auto incoming = make_pipe(prefix + L"-incoming", PIPE_ACCESS_INBOUND);
+    const auto outgoing = make_pipe(prefix + L"-outgoing", PIPE_ACCESS_OUTBOUND);
+    const auto writer = open_peer(prefix + L"-incoming", GENERIC_WRITE);
+    const auto reader = open_peer(prefix + L"-outgoing", GENERIC_READ);
+    const auto rejects_synchronous = [](HANDLE input, HANDLE output) {
+        try {
+            (void)mcp::stdio_client_transport(input, output);
+            return false;
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+    };
+    check(rejects_synchronous(reader.get(), outgoing.get()) &&
+              rejects_synchronous(incoming.get(), writer.get()),
+          "Windows stdio rejects either synchronous pipe handle");
+    auto transport = mcp::stdio_client_transport(incoming.get(), outgoing.get());
+    try {
+        (void)transport.receive_controlled(
+            {.deadline = std::chrono::steady_clock::now() + 50ms});
+        check(false, "Windows stdio pending read ignored its deadline");
+    } catch (const mcp::CallError &error) {
+        check(error.kind() == mcp::CallError::Kind::timeout,
+              "Windows stdio reports a read timeout");
+    }
+    std::stop_source stop;
+    std::jthread cancel([&] {
+        std::this_thread::sleep_for(30ms);
+        stop.request_stop();
+    });
+    try {
+        (void)transport.receive_controlled(
+            {.deadline = std::chrono::steady_clock::now() + 2s,
+             .stop_token = stop.get_token()});
+        check(false, "Windows stdio pending read ignored a stop request");
+    } catch (const mcp::CallError &error) {
+        check(error.kind() == mcp::CallError::Kind::cancelled,
+              "Windows stdio reports read cancellation");
+    }
+    DWORD bytes{};
+    constexpr char frame[] = "{}\n";
+    check(WriteFile(writer.get(), frame, sizeof(frame) - 1, &bytes, nullptr),
+          "Write a complete frame after cancelling the pending read");
+    check(transport.receive_controlled(
+              {.deadline = std::chrono::steady_clock::now() + 2s}) ==
+              mcp::Json::object(),
+          "Windows stdio receives a frame after cancelling the prior read");
+    transport.send_controlled(mcp::Json::object(), {},
+                              {.deadline = std::chrono::steady_clock::now() + 2s});
+    char received[sizeof(frame)]{};
+    check(ReadFile(reader.get(), received, sizeof(frame) - 1, &bytes, nullptr) &&
+              std::string_view(received, bytes) == frame,
+          "Windows stdio sends a newline-delimited frame");
+    check(WriteFile(writer.get(), frame, sizeof(frame) - 1, &bytes, nullptr),
+          "Write a frame to the overlapped response pipe");
+    std::atomic<std::size_t> remaining{1};
+    try {
+        (void)transport.receive_controlled(
+            {.deadline = std::chrono::steady_clock::now() + 2s,
+             .response_budget = &remaining});
+        check(false, "Overlapped stdio ignored the response budget");
+    } catch (const mcp::CallError &error) {
+        check(error.kind() == mcp::CallError::Kind::response_too_large,
+              "Overlapped stdio reports the response byte limit");
+    }
+    try {
+        transport.send_controlled(
+            mcp::Json{{"data", std::string(256 * 1024, 'x')}}, {},
+            {.deadline = std::chrono::steady_clock::now() + 50ms});
+        check(false, "Windows stdio blocked write ignored its deadline");
+    } catch (const mcp::CallError &error) {
+        check(error.kind() == mcp::CallError::Kind::timeout,
+              "Windows stdio reports a write timeout");
+    }
+
+    const auto mux_in = make_pipe(prefix + L"-mux-in", PIPE_ACCESS_INBOUND);
+    const auto mux_out = make_pipe(prefix + L"-mux-out", PIPE_ACCESS_OUTBOUND);
+    const auto mux_writer =
+        open_peer(prefix + L"-mux-in", GENERIC_WRITE, FILE_FLAG_OVERLAPPED);
+    const auto mux_reader =
+        open_peer(prefix + L"-mux-out", GENERIC_READ, FILE_FLAG_OVERLAPPED);
+    for (const auto version : {mcp::ProtocolVersion::v2025_11_25,
+                               mcp::ProtocolVersion::v2026_07_28}) {
+        test_stdio_multiplexing(version, mux_in.get(), mux_out.get(),
+                                mux_reader.get(), mux_writer.get());
+    }
+}
 #endif
+
+void test_client_executor() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"executor", "1"};
+    server.add_tool<SeparateContract>(
+        [](ExplicitCallbackInput input) { return input.value + 1; });
+    mcp::Session session;
+    std::optional<mcp::Json> reply;
+    unsigned forks = 0;
+    unsigned sends = 0;
+    unsigned closes = 0;
+    bool slow_factory = false;
+    bool accept = true;
+    std::function<void()> queued;
+    mcp::Client client(
+        {.send = [&](const mcp::Json &message,
+                     auto) { reply = server.dispatch(session, message); },
+         .receive = [&] { return std::exchange(reply, std::nullopt); },
+         .close_exchange = [&](const auto &) { ++closes; },
+         .max_async_requests = 1,
+         .prepare_fork_exchange =
+             [&] {
+                 return [&, snapshot = session]() mutable {
+                     ++forks;
+                     if (slow_factory) {
+                         std::this_thread::sleep_for(20ms);
+                     }
+                     auto child = std::make_shared<mcp::Session>(snapshot);
+                     auto result = std::make_shared<std::optional<mcp::Json>>();
+                     return mcp::ClientTransport{
+                         .send = [](const mcp::Json &, auto) {},
+                         .receive =
+                             [result] {
+                                 return std::exchange(*result, std::nullopt);
+                             },
+                         .send_controlled =
+                             [&, child,
+                              result](const mcp::Json &message, auto,
+                                      const mcp::ClientTransport::CallControl
+                                          &control) {
+                                 ++sends;
+                                 *result = server.dispatch(*child, message,
+                                                           control.stop_token);
+                             },
+                     };
+                 };
+             }},
+        [&](std::function<void()> work) {
+            if (!accept) {
+                return false;
+            }
+            queued = std::move(work);
+            return true;
+        });
+    (void)client.initialize("test", "1");
+    const auto expect_error = [](auto &future, mcp::CallError::Kind kind) {
+        if (future.wait_for(0s) != std::future_status::ready) {
+            return false;
+        }
+        try {
+            (void)future.get();
+        } catch (const mcp::CallError &error) {
+            return error.kind() == kind;
+        }
+        return false;
+    };
+
+    std::stop_source stop;
+    auto cancelled =
+        client.call_async("separate", {{"value", 41}},
+                          mcp::call_args::StopToken{stop.get_token()});
+    bool limited = false;
+    try {
+        (void)client.call_async("separate");
+    } catch (const mcp::CallError &error) {
+        limited = error.kind() == mcp::CallError::Kind::binding;
+    }
+    stop.request_stop();
+    check(limited && expect_error(cancelled, mcp::CallError::Kind::cancelled),
+          "queued client calls count against capacity and can settle before "
+          "execution");
+    std::exchange(queued, {})();
+    check(forks == 0, "cancelled host work does not open a client exchange");
+
+    auto timed_out = client.call_async(
+        "separate", {{"value", 41}},
+        mcp::call_args::Deadline{std::chrono::steady_clock::now() - 1s});
+    std::exchange(queued, {})();
+    check(expect_error(timed_out, mcp::CallError::Kind::timeout) && forks == 0,
+          "an expired queued call does not open a client exchange");
+
+    accept = false;
+    auto rejected = client.call_async("separate", {{"value", 41}});
+    check(expect_error(rejected, mcp::CallError::Kind::binding) && forks == 0,
+          "host rejection settles the future without connection I/O");
+    accept = true;
+    auto typed = client.call_async<SeparateContract>({.value = 41});
+    std::exchange(queued, {})();
+    check(typed.get().value == 42 && forks == 1,
+          "host executor returns a typed result");
+
+    unsigned completions = 0;
+    int value = 0;
+    client.call_async_then<SeparateContract>(
+        {.value = 41},
+        [owned = std::make_unique<int>(1), &value, &completions](auto outcome) {
+            ++completions;
+            value = std::get<0>(outcome).value + *owned;
+        },
+        mcp::call_args::Timeout{1s});
+    check(completions == 0, "completion waits for the host scheduler");
+    std::exchange(queued, {})();
+    check(completions == 1 && value == 43 && forks == 2,
+          "host executor delivers a typed result to a move-only callback");
+
+    std::optional<mcp::CallError::Kind> callback_error;
+    const auto capture_error = [&](mcp::CallOutcome<mcp::Json> outcome) {
+        ++completions;
+        if (const auto *error = std::get_if<1>(&outcome)) {
+            try {
+                std::rethrow_exception(*error);
+            } catch (const mcp::CallError &failure) {
+                callback_error = failure.kind();
+            }
+        }
+    };
+    accept = false;
+    client.call_async_then("separate", {{"value", 41}}, capture_error);
+    check(completions == 2 && callback_error == mcp::CallError::Kind::binding,
+          "executor rejection reaches the callback inline");
+    accept = true;
+    std::stop_source callback_stop;
+    client.call_async_then("separate", {{"value", 41}}, capture_error,
+                           mcp::call_args::StopToken{callback_stop.get_token()});
+    callback_stop.request_stop();
+    std::exchange(queued, {})();
+    check(completions == 3 &&
+              callback_error == mcp::CallError::Kind::cancelled && forks == 2,
+          "queued cancellation delivers one callback and never opens a "
+          "connection");
+
+    std::optional<mcp::CallError::Kind> void_callback_error;
+    client.call_async_then<EmptyResultContract>(
+        [&](mcp::CallOutcome<mcp::TypedCallResult<void>> outcome) {
+            try {
+                std::rethrow_exception(std::get<1>(outcome));
+            } catch (const mcp::CallError &error) {
+                void_callback_error = error.kind();
+            }
+        },
+        mcp::call_args::Deadline{std::chrono::steady_clock::now() - 1s});
+    std::exchange(queued, {})();
+    check(void_callback_error == mcp::CallError::Kind::timeout && forks == 2,
+          "a no-argument typed callback respects its deadline modifier");
+
+    slow_factory = true;
+    const auto previous_sends = sends;
+    auto factory_timeout = client.call_async(
+        "separate", {{"value", 41}}, mcp::call_args::Timeout{1ms});
+    std::exchange(queued, {})();
+    check(expect_error(factory_timeout, mcp::CallError::Kind::timeout) &&
+              sends == previous_sends && forks == 3,
+          "a deferred connection factory consumes the call timeout");
+
+    bool cancelled_during_close = false;
+    client.call_async_then("separate", {{"value", 41}},
+        [&](mcp::CallOutcome<mcp::Json> outcome) {
+            std::this_thread::sleep_for(20ms);
+            try {
+                std::rethrow_exception(std::get<1>(outcome));
+            } catch (const mcp::CallError &error) {
+                cancelled_during_close = error.kind() == mcp::CallError::Kind::cancelled;
+            }
+        });
+    check(!client.close(1ms) && cancelled_during_close && closes == 0,
+          "close does not start transport shutdown after a slow cancellation callback");
+    check(client.close(1s) && closes == 1,
+          "close retry completes transport shutdown after callbacks settle");
+    std::exchange(queued, {})();
+    check(forks == 3,
+          "host work invoked after close does not open another exchange");
+}
 
 void test_client_close_deadline() {
     using namespace std::chrono_literals;
@@ -2063,7 +5179,8 @@ void test_client_close_deadline() {
         .max_async_requests = 1,
     });
     (void)client.initialize("test", "1");
-    auto call = client.call_async("wait");
+    auto call = client.call_async("wait", mcp::Json::object(),
+                                  mcp::call_args::Timeout{5s});
     check(started.try_acquire_for(2s), "Slow exchange entered the transport");
     const auto drained = client.close(10ms);
     finish.release();
@@ -2124,8 +5241,22 @@ void test_stdio_worker_reuse() {
     });
     std::istream input(&input_buffer);
     std::ostream output(&output_buffer);
+    static_assert(!mcp::StdioModifier<mcp::call_args::Timeout>);
+    try {
+        (void)mcp::stdio_client_transport(input, output,
+                                          mcp::stdio_args::MaxMessageBytes{0});
+        check(false, "stdio client accepted an invalid limit from a modifier");
+    } catch (const std::invalid_argument &) {
+    }
+    try {
+        (void)mcp::run_stdio(server, input, output,
+                             mcp::stdio_args::MaxJsonDepth{0});
+        check(false, "stdio server accepted an invalid limit from a modifier");
+    } catch (const std::invalid_argument &) {
+    }
     check(mcp::run_stdio(server, input, output,
-                         {.max_concurrent_requests = 1}) == 0,
+                         mcp::stdio_args::MaxConcurrentRequests{0},
+                         mcp::stdio_args::MaxConcurrentRequests{1}) == 0,
           "stdio pool ran to completion");
     std::istringstream responses(output_buffer.str());
     std::string line;
@@ -2137,39 +5268,631 @@ void test_stdio_worker_reuse() {
     }
 }
 
-void test_stdio_cancel() {
+void test_stdio_write_failure() {
     using namespace std::chrono_literals;
-    mcp::Server server{"cancel", "1"};
-    std::atomic<bool> stopped = false;
+    std::binary_semaphore written(0);
+    class OutputBuffer : public std::stringbuf {
+      public:
+        explicit OutputBuffer(std::binary_semaphore &written)
+            : written_(written) {}
+        int sync() override {
+            written_.release();
+            return -1;
+        }
+
+      private:
+        std::binary_semaphore &written_;
+    } sink(written);
+    class InputBuffer : public std::stringbuf {
+      public:
+        InputBuffer(std::string frame, std::binary_semaphore &written)
+            : std::stringbuf(std::move(frame), std::ios::in),
+              written_(written) {}
+        int_type underflow() override {
+            if (!written_.try_acquire_for(3s)) {
+                throw std::runtime_error("worker did not flush its reply");
+            }
+            return traits_type::eof();
+        }
+
+      private:
+        std::binary_semaphore &written_;
+    } source(
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"probe","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}})"
+        "\n",
+        written);
+    mcp::Server server{"write-failure", "1"};
+    server.add_tool("probe", "", mcp::arguments(), [] { return 1; });
+    std::istream input(&source);
+    std::ostream output(&sink);
+    check(mcp::run_stdio(server, input, output,
+                         {.max_concurrent_requests = 1}) == 3,
+          "stdio propagates a worker write failure at EOF");
+}
+
+void test_stdio_write_failure_stops_workers() {
+    using namespace std::chrono_literals;
+    std::binary_semaphore entered{0};
+    std::binary_semaphore reading{0};
+    std::binary_semaphore stopped{0};
+    bool stopped_while_reading = false;
+    class BrokenOutput : public std::stringbuf {
+      public:
+        int sync() override { return -1; }
+    } sink;
+    class BlockingInput : public std::stringbuf {
+      public:
+        BlockingInput(std::string frames, std::binary_semaphore &reading,
+                      std::binary_semaphore &stopped, bool &observed)
+            : std::stringbuf(std::move(frames), std::ios::in),
+              reading_(reading), stopped_(stopped), observed_(observed) {}
+
+        int_type underflow() override {
+            reading_.release();
+            observed_ = stopped_.try_acquire_for(2s);
+            return traits_type::eof();
+        }
+
+      private:
+        std::binary_semaphore &reading_;
+        std::binary_semaphore &stopped_;
+        bool &observed_;
+    } source(
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}})" "\n"
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"break","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}})" "\n",
+        reading, stopped, stopped_while_reading);
+    mcp::Server server{"write-failure-stop", "1"};
     server.add_tool("wait", "", mcp::arguments(),
                     [&](const mcp::RequestContext &context) {
                         std::mutex mutex;
                         std::condition_variable_any changed;
                         std::unique_lock lock(mutex);
-                        changed.wait_for(lock, context.stop_token, 5s,
-                                         [] { return false; });
+                        const std::stop_callback signal(
+                            context.stop_token, [&] { stopped.release(); });
+                        entered.release();
+                        changed.wait(lock, context.stop_token, [] { return false; });
+                        return 1;
+                    });
+    server.tool("break", mcp::args(), [&] {
+        if (!entered.try_acquire_for(3s) || !reading.try_acquire_for(3s)) {
+            throw std::runtime_error("Worker or input did not start");
+        }
+        return 2;
+    });
+    std::istream input(&source);
+    std::ostream output(&sink);
+    check(mcp::run_stdio(server, input, output,
+                         {.max_concurrent_requests = 2}) == 3 &&
+              stopped_while_reading,
+          "A worker receives stop after output fails while input is still blocked");
+}
+
+void test_stdio_legacy_server_input() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"legacy-stdio", "1"};
+    server.add_tool("confirm", "", mcp::arguments(),
+                    [](const mcp::RequestContext &context) {
+                        if (!context.input_responses) {
+                            return mcp::ToolResult::input_required(
+                                {{"confirmation", "Continue?",
+                                  {{"type", "object"},
+                                   {"properties", {{"ok", {{"type", "boolean"}}}}}}}});
+                        }
+                        return mcp::ToolResult::text(
+                            context.input_responses->at("confirmation")
+                                .at("content").at("ok") == true ? "Approved" : "Declined");
+                    });
+    std::counting_semaphore<4> frames(0);
+    class Output final : public std::stringbuf {
+      public:
+        explicit Output(std::counting_semaphore<4> &ready) : ready_(ready) {}
+        int sync() override {
+            ready_.release();
+            return 0;
+        }
+      private:
+        std::counting_semaphore<4> &ready_;
+    } output_buffer(frames);
+    class Input final : public std::stringbuf {
+      public:
+        explicit Input(std::counting_semaphore<4> &ready)
+            : std::stringbuf(
+                  R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{"form":{}}},"clientInfo":{"name":"client","version":"1"}}})" "\n"
+                  R"({"jsonrpc":"2.0","method":"notifications/initialized"})" "\n"
+                  R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"confirm"}})" "\n",
+                  std::ios::in),
+              ready_(ready) {}
+        int_type underflow() override {
+            if (!ready_.try_acquire_for(3s)) {
+                return traits_type::eof();
+            }
+            if (answered_ || !ready_.try_acquire_for(3s)) {
+                return traits_type::eof();
+            }
+            answered_ = true;
+            str(R"({"jsonrpc":"2.0","id":"mcp-stdio-input-1","result":{"action":"accept","content":{"ok":true}}})" "\n");
+            return std::stringbuf::underflow();
+        }
+      private:
+        std::counting_semaphore<4> &ready_;
+        bool answered_ = false;
+    } input_buffer(frames);
+    std::istream input(&input_buffer);
+    std::ostream output(&output_buffer);
+    check(mcp::run_stdio(server, input, output,
+                         mcp::stdio_args::MaxConcurrentRequests{1},
+                         mcp::stdio_args::LegacyInputTimeout{2s}) == 0,
+          "Legacy stdio server shuts down after its reverse request");
+    std::istringstream replies(output_buffer.str());
+    std::string line;
+    (void)std::getline(replies, line);
+    check(static_cast<bool>(std::getline(replies, line)) &&
+              mcp::Json::parse(line).at("method") == "elicitation/create",
+          "Legacy stdio emits a reverse request while the tool is pending");
+    check(static_cast<bool>(std::getline(replies, line)) &&
+              mcp::Json::parse(line).at("result").at("content").at(0).at("text") == "Approved",
+          "Legacy stdio correlates the response and resumes the original tool");
+}
+
+void test_custom_task_storage() {
+    using namespace std::chrono_literals;
+    class Execution final : public mcp::TaskExecution {
+      public:
+        std::stop_token stop_token() const override { return stop.get_token(); }
+        mcp::Json snapshot() const override { return wire; }
+        bool complete(mcp::Json result) override {
+            if (stop.stop_requested() || wire.at("status") != "working") {
+                return false;
+            }
+            wire["status"] = "completed";
+            wire["result"] = std::move(result);
+            return true;
+        }
+        bool fail(int code, std::string message) override {
+            wire["status"] = "failed";
+            wire["error"] = {{"code", code}, {"message", std::move(message)}};
+            return true;
+        }
+        bool request_input(std::string key, mcp::Json request) override {
+            wire["status"] = "input_required";
+            wire["inputRequests"] = {{std::move(key), std::move(request)}};
+            return true;
+        }
+        std::optional<mcp::Json> take_response(std::string_view key) override {
+            const auto it = responses.find(key);
+            if (it == responses.end()) {
+                return std::nullopt;
+            }
+            auto response = std::move(*it);
+            responses.erase(it);
+            return response;
+        }
+        mcp::Json wire;
+        mcp::Json responses = mcp::Json::object();
+        std::stop_source stop;
+    };
+    class Storage final : public mcp::TaskStorage {
+      public:
+        mcp::TaskHandle create(const mcp::AuthContext *auth,
+                               std::vector<std::string> required_scopes,
+                               std::optional<std::chrono::milliseconds> ttl) override {
+            owner = auth->subject;
+            issuer = auth->issuer;
+            scopes = std::move(required_scopes);
+            observed_ttl = ttl;
+            execution = std::make_shared<Execution>();
+            execution->wire = {
+                {"taskId", "external-" + std::to_string(++count)},
+                {"status", "working"}, {"ttlMs", ttl.value_or(1s).count()},
+                {"createdAt", "2026-12-01T00:00:00Z"},
+                {"lastUpdatedAt", "2026-12-01T00:00:00Z"}};
+            return mcp::TaskHandle(execution);
+        }
+        std::optional<mcp::Json> get(const std::string &id,
+                                     const mcp::AuthContext *auth) const override {
+            if (fail_reads) {
+                throw std::runtime_error("private storage details");
+            }
+            return permits(id, auth) ? std::optional{execution->snapshot()}
+                                     : std::nullopt;
+        }
+        bool cancel(const std::string &id, const mcp::AuthContext *auth) override {
+            if (!permits(id, auth)) {
+                return false;
+            }
+            execution->wire["status"] = "cancelled";
+            execution->stop.request_stop();
+            return true;
+        }
+        bool update(const std::string &id, const mcp::Json &responses,
+                    const mcp::AuthContext *auth) override {
+            if (!permits(id, auth)) {
+                return false;
+            }
+            execution->responses = responses;
+            execution->wire.erase("inputRequests");
+            execution->wire["status"] = "working";
+            return true;
+        }
+
+        std::shared_ptr<Execution> execution;
+        std::optional<std::chrono::milliseconds> observed_ttl;
+        std::string owner;
+        std::string issuer;
+        std::vector<std::string> scopes;
+        unsigned count = 0;
+        bool fail_reads = false;
+
+      private:
+        bool permits(const std::string &id, const mcp::AuthContext *auth) const {
+            return execution && execution->wire.at("taskId") == id &&
+                   auth && auth->subject == owner && auth->issuer == issuer &&
+                   mcp::detail::permits_scopes(auth, scopes);
+        }
+    };
+    auto storage = std::make_shared<Storage>();
+    mcp::Server server{"custom-tasks", "1"};
+    server.enable_task_storage(storage);
+    std::optional<mcp::TaskHandle> handle;
+    server.add_task_tool("defer", "", mcp::arguments().schema(),
+                         [&](mcp::TaskHandle task, const mcp::RequestContext &,
+                             const mcp::Json &) { handle = std::move(task); },
+                         {"tasks:write"}, {}, 22s);
+    const mcp::AuthContext alice{
+        .subject = "alice", .issuer = "host", .scopes = {"tasks:write"}};
+    auto bob = alice;
+    bob.subject = "bob";
+    mcp::Session session;
+    const auto invoke = [&](std::string method, mcp::Json params,
+                            const mcp::AuthContext &auth) {
+        params["_meta"] = {
+            {"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+            {"io.modelcontextprotocol/clientCapabilities",
+             {{"extensions", {{"io.modelcontextprotocol/tasks", mcp::Json::object()}}}}}};
+        return *server.dispatch(session, request(std::move(method), std::move(params)),
+                                {}, &auth);
+    };
+    const auto created = invoke("tools/call", {{"name", "defer"}}, alice).at("result");
+    const auto id = created.at("taskId").get<std::string>();
+    check(created.at("resultType") == "task" && handle &&
+              storage->observed_ttl == 22s && storage->owner == "alice" &&
+              storage->scopes == std::vector<std::string>{"tasks:write"},
+          "The server forwards task ownership, scopes and TTL to custom storage");
+    check(handle->request_input(mcp::FormElicitation{
+              "confirm", "Continue?",
+              {{"type", "object"}, {"properties", mcp::Json::object()}}}) &&
+              invoke("tasks/get", {{"taskId", id}}, alice).at("result")
+                  .at("status") == "input_required",
+          "A custom handle exposes intermediate state through tasks/get");
+    const mcp::Json update{
+        {"taskId", id},
+        {"inputResponses", {{"confirm", {{"action", "accept"},
+                                         {"content", mcp::Json::object()}}}}}};
+    check(invoke("tasks/update", update, bob).contains("error") &&
+              !handle->take_response("confirm") &&
+              invoke("tasks/update", update, alice).contains("result") &&
+              handle->take_response("confirm")->at("action") == "accept",
+          "Input responses reach the custom handle only for its owner");
+    check(handle->complete(mcp::ToolResult::text("stored")) &&
+              invoke("tasks/get", {{"taskId", id}}, alice).at("result").at("result")
+                  .at("resultType") == "complete",
+          "The custom execution provider receives a complete MCP tool result");
+    storage->fail_reads = true;
+    const auto failure = invoke("tasks/get", {{"taskId", id}}, alice).at("error");
+    check(failure.at("code") == -32603 && failure.at("message") == "Task provider failed",
+          "Custom task backend failures return a sanitized protocol error");
+    storage->fail_reads = false;
+    const auto next = invoke("tools/call", {{"name", "defer"}}, alice).at("result");
+    check(invoke("tasks/cancel", {{"taskId", next.at("taskId")}}, alice)
+                  .contains("result") &&
+              handle->stop_token().stop_requested() &&
+              !handle->complete(mcp::ToolResult::text("too late")),
+          "Custom task cancellation reaches application workers");
+}
+
+void test_stdio_host_identity() {
+    mcp::Server server{"stdio-identity", "1"};
+    auto store = std::make_shared<mcp::TaskStore>();
+    server.enable_tasks(store);
+    const mcp::AuthContext alice{
+        .subject = "alice", .issuer = "test-host", .scopes = {"project:read"}};
+    unsigned calls = 0;
+    auto protected_tool = mcp::ToolDefinition::contextual(
+        "identity", mcp::arguments().schema(),
+        [&](const mcp::RequestContext &context, const mcp::Json &) {
+            ++calls;
+            return mcp::ToolResult::text(context.auth ? context.auth->subject : "");
+        });
+    protected_tool.require_scope("project:read");
+    server.add_tool(std::move(protected_tool));
+    const auto wire = [](std::string method, mcp::Json params) {
+        params["_meta"] = {
+            {"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+            {"io.modelcontextprotocol/clientCapabilities",
+             {{"extensions", {{"io.modelcontextprotocol/tasks", mcp::Json::object()}}}}},
+            {"example.com/identity", "mallory"}};
+        return request(std::move(method), std::move(params));
+    };
+    const auto exchange = [&](const mcp::Json &message, mcp::StdioOptions options) {
+        std::istringstream input(message.dump() + '\n');
+        std::ostringstream output;
+        check(mcp::run_stdio(server, input, output, std::move(options)) == 0,
+              "stdio processes the request");
+        return mcp::parse_message(output.str());
+    };
+    const auto call = wire("tools/call", {{"name", "identity"}});
+    check(exchange(call, {}).contains("error"),
+          "Client metadata does not authorize a protected stdio operation");
+    for (const bool scheduled : {false, true}) {
+        auto options = mcp::detail::compose_configuration<mcp::StdioOptions>(
+            mcp::stdio_args::Identity{alice});
+        if (scheduled) {
+            options.max_concurrent_requests = 1;
+            options.executor = [](std::function<void()> work) {
+                work();
+                return true;
+            };
+        }
+        check(exchange(call, options).at("result").at("content").at(0).at("text") ==
+                  "alice",
+              "The host identity reaches both direct and scheduled dispatch");
+        options.identity->expires_at = std::chrono::system_clock::now();
+        check(exchange(call, options).at("error").at("code") == -32000,
+              "An expired stdio identity is rejected before dispatch");
+    }
+    unsigned decisions = 0;
+    auto options = mcp::detail::compose_configuration<mcp::StdioOptions>(
+        mcp::stdio_args::Identity{alice},
+        mcp::stdio_args::Authorize{
+            [&](const mcp::AuthContext *identity, const mcp::Json &message) {
+                ++decisions;
+                return identity && identity->subject == "alice" &&
+                       message.at("method") == "tools/call" &&
+                       message.at("params").at("name") == "identity" &&
+                       message.at("params").value("arguments", mcp::Json::object())
+                           .value("project", "") == "current";
+            }});
+    options.max_concurrent_requests = 1;
+    options.executor = [](std::function<void()> work) {
+        work();
+        return true;
+    };
+    std::size_t calls_before_policy = calls;
+    check(exchange(call, options).at("error").at("code") == -32001 &&
+              calls == calls_before_policy && decisions == 1,
+          "A host policy can refuse a request with valid scopes before dispatch");
+    auto permitted = call;
+    permitted.at("params")["arguments"] = {{"project", "current"}};
+    check(exchange(permitted, options).contains("result") &&
+              calls == calls_before_policy + 1 && decisions == 2,
+          "A host policy receives trusted identity, method and arguments");
+    ++calls_before_policy;
+    options.authorize = [](const mcp::AuthContext *, const mcp::Json &) -> bool {
+        throw std::runtime_error("never disclose auth provider details");
+    };
+    const auto rejected = exchange(call, options).at("error");
+    check(rejected.at("code") == -32603 &&
+              rejected.at("message") == "Stdio authorization provider failed" &&
+              calls == calls_before_policy,
+          "A failed host policy denies dispatch and suppresses provider details");
+    const auto task = store->create(&alice, {"project:read"});
+    const auto get = wire("tasks/get", {{"taskId", store->snapshot(task).at("taskId")}});
+    auto bob = alice;
+    bob.subject = "bob";
+    check(exchange(get, {.identity = alice}).contains("result") &&
+              exchange(get, {.identity = bob}).contains("error"),
+          "StdIO task access is isolated by host identity across streams");
+}
+
+void test_stdio_cancel(bool host_executor = false) {
+    using namespace std::chrono_literals;
+    mcp::Server server{"cancel", "1"};
+    std::atomic<bool> stopped = false;
+    std::atomic<bool> progress_before_stop = false;
+    std::atomic<bool> progress_after_stop = false;
+    std::atomic<int> invoked = 0;
+    std::binary_semaphore started(0);
+    server.add_tool("wait", "", mcp::arguments(),
+                    [&](const mcp::RequestContext &context) {
+                        ++invoked;
+                        std::binary_semaphore interrupted(0);
+                        const std::stop_callback wake(context.stop_token,
+                                                      [&] { interrupted.release(); });
+                        progress_before_stop = context.report_progress(0);
+                        started.release();
+                        (void)interrupted.try_acquire_for(5s);
                         stopped.store(context.stop_token.stop_requested());
+                        progress_after_stop = context.report_progress(1);
                         return 1;
                     });
     mcp::Json meta{
         {"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+        {"progressToken", "wait"},
         {"io.modelcontextprotocol/clientCapabilities", mcp::Json::object()}};
     auto call = request("tools/call", {{"name", "wait"}, {"_meta", meta}});
+    std::stop_source cancelled_before_dispatch;
+    cancelled_before_dispatch.request_stop();
+    mcp::Session session;
+    const auto cancelled =
+        server.dispatch(session, call, cancelled_before_dispatch.get_token());
+    check(cancelled && cancelled->at("result").at("isError") == true &&
+              invoked == 0,
+          "a callback is skipped if its request is already cancelled");
     auto busy = call;
     busy["id"] = 2;
     mcp::Json cancel{{"jsonrpc", "2.0"},
                      {"method", "notifications/cancelled"},
                      {"params", {{"requestId", 1}}}};
-    std::istringstream input(call.dump() + "\n" + busy.dump() + "\n" +
-                             cancel.dump() + "\n");
+    class InputBuffer : public std::stringbuf {
+      public:
+        InputBuffer(std::string first, std::string rest,
+                    std::binary_semaphore &started)
+            : std::stringbuf(std::move(first), std::ios::in),
+              rest_(std::move(rest)), started_(started) {}
+
+      protected:
+        int_type underflow() override {
+            if (rest_.empty() || !started_.try_acquire_for(3s)) {
+                return traits_type::eof();
+            }
+            str(std::exchange(rest_, {}));
+            return std::stringbuf::underflow();
+        }
+
+      private:
+        std::string rest_;
+        std::binary_semaphore &started_;
+    } buffer(call.dump() + "\n", busy.dump() + "\n" + cancel.dump() + "\n",
+             started);
+    std::istream input(&buffer);
     std::ostringstream output;
-    check(mcp::run_stdio(server, input, output,
-                         {.max_concurrent_requests = 1}) == 0,
+    std::jthread worker;
+    mcp::StdioOptions options{.max_concurrent_requests = 1};
+    if (host_executor) {
+        options.executor = [&](std::function<void()> work) {
+            worker = std::jthread(std::move(work));
+            return true;
+        };
+    }
+    check(mcp::run_stdio(server, input, output, std::move(options)) == 0,
           "asynchronous stdio");
-    const auto response = mcp::Json::parse(output.str());
-    check(response.at("id") == 2 && response.contains("error") && stopped,
+    std::istringstream frames(output.str());
+    std::string line;
+    check(static_cast<bool>(std::getline(frames, line)) &&
+              mcp::parse_message(line).at("method") == "notifications/progress",
+          "async stdio writes progress before cancellation");
+    check(static_cast<bool>(std::getline(frames, line)),
+          "the busy request receives its error");
+    const auto response = mcp::parse_message(line);
+    check(progress_before_stop && !progress_after_stop &&
+              !std::getline(frames, line),
+          "cancellation suppresses subsequent notification frames");
+    check(response.at("id") == 2 && response.contains("error") && stopped &&
+              invoked == 1,
           "capacity enforced, cancellation observed and cancelled reply "
           "suppressed");
+}
+
+void test_stdio_executor_admission() {
+    unsigned invoked = 0;
+    mcp::Server server{"host-executor", "1"};
+    server.tool("run", mcp::args(), [&] { return ++invoked; });
+    const auto call =
+        request("tools/call",
+                {{"name", "run"},
+                 {"_meta",
+                  {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                   {"io.modelcontextprotocol/clientCapabilities",
+                    mcp::Json::object()}}}});
+    const auto frame = call.dump() + "\n";
+    std::function<void()> queued;
+    mcp::StdioOptions options{.max_concurrent_requests = 1,
+                              .executor = [&](std::function<void()> work) {
+                                  queued = std::move(work);
+                                  return true;
+                              }};
+    {
+        std::istringstream input(frame);
+        std::ostringstream output;
+        check(mcp::run_stdio(server, input, output, options) == 0 && queued &&
+                  invoked == 0 && output.str().empty(),
+              "shutdown discards queued host work");
+    }
+    std::exchange(queued, {})();
+    check(invoked == 0,
+          "late host work is safe after the streams are destroyed");
+
+    class CancelledInput : public std::stringbuf {
+      public:
+        CancelledInput(std::string content, std::function<void()> &queued)
+            : std::stringbuf(std::move(content), std::ios::in),
+              queued_(queued) {}
+        int_type underflow() override {
+            if (queued_) {
+                std::exchange(queued_, {})();
+                submitted = true;
+            }
+            return traits_type::eof();
+        }
+        bool submitted = false;
+
+      private:
+        std::function<void()> &queued_;
+    } buffer(
+        frame +
+            R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})"
+            "\n",
+        queued);
+    std::istream input(&buffer);
+    std::ostringstream output;
+    check(mcp::run_stdio(server, input, output, options) == 0 &&
+              buffer.submitted && invoked == 0 && output.str().empty(),
+          "cancelled host work is discarded before dispatch even before EOF");
+
+    options.max_in_flight_bytes = frame.size() - 1;
+    std::istringstream retry(frame + frame);
+    std::ostringstream replies;
+    unsigned submissions = 0;
+    options.executor = [&](std::function<void()> work) {
+        if (++submissions == 1) {
+            return false;
+        }
+        work();
+        work();
+        return true;
+    };
+    check(mcp::run_stdio(server, retry, replies, options) == 0 &&
+              submissions == 2 && invoked == 1,
+          "executor rejection releases the request ID and completion occurs "
+          "once");
+    std::istringstream responses(replies.str());
+    std::string line;
+    check(static_cast<bool>(std::getline(responses, line)) &&
+              mcp::Json::parse(line).contains("error") &&
+              static_cast<bool>(std::getline(responses, line)) &&
+              mcp::Json::parse(line).contains("result") &&
+              !std::getline(responses, line),
+          "executor rejection and completion each produce one reply");
+
+    std::istringstream after_cancel(
+        frame +
+        R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})"
+        "\n" + frame);
+    std::ostringstream after_cancel_output;
+    unsigned accepted = 0;
+    options.executor = [&](std::function<void()> work) {
+        if (++accepted == 1) {
+            queued = std::move(work);
+        } else {
+            std::exchange(queued, {})();
+            work();
+        }
+        return true;
+    };
+    check(mcp::run_stdio(server, after_cancel, after_cancel_output, options) == 0 &&
+              accepted == 2 && invoked == 2 &&
+              mcp::parse_message(after_cancel_output.str()).contains("result"),
+          "cancelling queued work releases its ID, slot and bytes before the host runs it");
+
+    auto second_call = call;
+    second_call["id"] = 2;
+    CancelledInput saturated(frame + second_call.dump() + "\n", queued);
+    std::istream saturated_input(&saturated);
+    std::ostringstream saturated_output;
+    options.max_concurrent_requests = 2;
+    options.executor = [&](std::function<void()> work) {
+        queued = std::move(work);
+        return true;
+    };
+    check(mcp::run_stdio(server, saturated_input, saturated_output, options) == 0 &&
+              saturated.submitted && invoked == 3,
+          "stdio admits only the request that fits the concurrent byte budget");
+    std::istringstream bounded(saturated_output.str());
+    std::getline(bounded, line);
+    const auto excess = mcp::parse_message(line);
+    check(excess.at("id") == 2 &&
+              excess.at("error").at("message") == "Concurrent request byte limit reached",
+          "stdio rejects excess input independently of the request count");
 }
 
 void test_probe_fallback() {
@@ -2210,6 +5933,41 @@ void test_probe_fallback() {
     }
 }
 
+void test_modern_discovery_retry() {
+    for (const bool accepted : {false, true}) {
+        mcp::Server server{"modern", "1"};
+        mcp::Session session;
+        std::optional<mcp::Json> reply;
+        std::vector<mcp::Json> sent;
+        mcp::Client client({
+            [&](const mcp::Json &message, auto) {
+                sent.push_back(message);
+                if (sent.size() == 1) {
+                    reply = mcp::rpc_error(message.at("id"), -32022, "Retry discovery");
+                    (*reply)["error"]["data"] = {
+                        {"requested", "2026-07-28"}, {"supported", {"2026-07-28"}}};
+                } else if (accepted) {
+                    reply = server.dispatch(session, message);
+                } else {
+                    reply = mcp::rpc_error(message.at("id"), -32601, "Discovery rejected");
+                }
+            },
+            [&] { return std::exchange(reply, std::nullopt); }});
+        bool connected = false;
+        try {
+            (void)client.connect_auto("test", "1");
+            connected = true;
+        } catch (const mcp::CallError &error) {
+            check(error.code() == -32601, "Discovery retry preserves the peer error");
+        }
+        check(connected == accepted && sent.size() == 2 &&
+                  sent.at(1).at("method") == "server/discover" &&
+                  sent.at(0).at("id") != sent.at(1).at("id") &&
+                  sent.at(0).at("params") == sent.at(1).at("params"),
+              "Modern discovery retries once without switching to initialize");
+    }
+}
+
 void test_standalone_tool() {
     mcp::Server server{"standalone", "1"};
     server.add_tool(StandaloneCounter{});
@@ -2238,21 +5996,37 @@ void test_standalone_tool() {
 
 int main() {
     try {
+        test_typed_task_input_stage();
         test_tasks();
+        test_custom_task_storage();
+        test_stdio_host_identity();
         test_stdio_cancel();
+        test_stdio_legacy_server_input();
+        test_stdio_cancel(true);
+        test_stdio_executor_admission();
+        test_stdio_write_failure();
+        test_stdio_write_failure_stops_workers();
+        test_stdio_server_response_budget();
         test_stdio_worker_reuse();
+        test_client_executor();
         test_client_close_deadline();
-#ifndef _WIN32
         test_controlled_stdio_pipe();
-#endif
         test_probe_fallback();
+        test_modern_discovery_retry();
         test_protocol_revisions();
         test_request_context();
+        test_dynamic_parameters();
         test_client_errors();
         test_client_response_ids();
         test_remote_rpc_error();
         test_initialize_result();
         test_catalog_pagination();
+        test_legacy_logging();
+        test_legacy_input_callbacks();
+        test_client_extension_advertisement();
+        test_required_client_capability();
+        test_implicit_catalog_options();
+        test_catalog_byte_budget();
         test_resource_templates();
         test_completion();
         test_prompt_registration();
@@ -2262,8 +6036,28 @@ int main() {
         test_registry_publication();
         test_tool_execution_policy();
         test_typed_result_content();
+        test_app_resource();
+        test_binary_multimodal_result();
         test_shared_structured_result();
         test_stdio_invalid_response();
+        test_stdio_progress();
+        test_client_progress_filter();
+        test_call_metadata_and_notifications();
+        test_trace_context();
+        test_request_observer();
+        test_legacy_session_identity();
+        test_expired_dispatch_identity();
+        test_cache_hints();
+        test_stdio_client_send_budget();
+        test_stdio_response_budget();
+        test_subscription_backpressure();
+        test_subscription_shared_capacity();
+        test_subscription_peer_validation();
+        test_tool_elicitation();
+        test_modern_roots();
+        test_modern_sampling();
+        test_prompt_and_resource_elicitation();
+        test_url_elicitation();
         test_inferred_tools();
         test_tool_groups();
         test_standalone_tool();
@@ -2433,7 +6227,7 @@ int main() {
             "\n{bad}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
         std::ostringstream output;
         check(mcp::run_stdio(server, input, output,
-                             {.max_message_bytes = 100}) == 0,
+                             {.max_message_bytes = 100, .max_response_bytes = 512}) == 0,
               "stdio return");
         std::istringstream lines(output.str());
         std::string line;

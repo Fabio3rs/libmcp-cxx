@@ -2,6 +2,7 @@
 #include <mcp/protocol.hpp>
 #include <mcp/server.hpp>
 
+#include "bounded_json.hpp"
 #include "http_parameters.hpp"
 #include "protocol_messages.hpp"
 #include "random_id.hpp"
@@ -9,6 +10,7 @@
 #include <httplib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -16,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,45 +36,12 @@ using Clock = std::chrono::steady_clock;
 
 using detail::http_wire::lower;
 using detail::http_wire::trim;
+using detail::http_wire::valid_host;
+using detail::http_wire::valid_oauth_scope;
 using detail::http_wire::valid_session_id;
-
-bool valid_host(std::string_view authority) {
-    const auto separator =
-        authority.starts_with("[") ? authority.find(']') : authority.find(':');
-    const bool ipv6 = authority.starts_with("[");
-    if (ipv6 && separator == std::string_view::npos) {
-        return false;
-    }
-    const auto hostname = authority.substr(0, separator);
-    if (ipv6) {
-        const auto address = std::string(hostname.substr(1));
-        if (address.find(':') == std::string::npos ||
-            !httplib::detail::is_ip_address(address)) {
-            return false;
-        }
-    } else if (hostname.empty() ||
-               hostname.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJ"
-                                          "KLMNOPQRSTUVWXYZ0123456789-.") !=
-                   std::string_view::npos) {
-        return false;
-    }
-    if (separator == std::string_view::npos) {
-        return true;
-    }
-    auto port = authority.substr(separator + (ipv6 ? 1 : 0));
-    if (ipv6 && port.empty()) {
-        return true;
-    }
-    if (!port.starts_with(":")) {
-        return false;
-    }
-    port.remove_prefix(1);
-    unsigned value{};
-    const auto [end, error] =
-        std::from_chars(port.data(), port.data() + port.size(), value);
-    return error == std::errc{} && end == port.data() + port.size() &&
-           value > 0 && value <= 65535;
-}
+using detail::protocol::bounded_json;
+using detail::protocol::bounded_rpc;
+using detail::protocol::ResponseSizeLimit;
 
 // A media type with q=0 is explicitly unacceptable. This deliberately requires
 // both MIME types named by MCP instead of assuming a browser's */* is
@@ -130,18 +100,240 @@ void fail(httplib::Response &response, int status, std::string message) {
                          "application/json");
 }
 
+constexpr std::string_view sse_prefix = "data: ";
+constexpr std::string_view sse_suffix = "\n\n";
+constexpr auto sse_overhead = sse_prefix.size() + sse_suffix.size();
+
+std::optional<std::string> notification_frame(const Json &note, std::size_t limit) {
+    if (limit <= sse_overhead) {
+        return std::nullopt;
+    }
+    try {
+        return "data: " + bounded_json(note, limit - sse_overhead) + "\n\n";
+    } catch (const ResponseSizeLimit &) {
+        return std::nullopt;
+    } catch (const Json::type_error &) {
+        return std::nullopt;
+    }
+}
+
 void rpc_reply_body(httplib::Response &response, std::string body) {
+    if (body.empty()) {
+        response.status = httplib::StatusCode::InternalServerError_500;
+        return;
+    }
     response.status = httplib::StatusCode::OK_200;
     response.set_content(std::move(body), "application/json");
 }
 
-void rpc_reply(httplib::Response &response, const std::optional<Json> &reply) {
-    if (reply) {
-        rpc_reply_body(response,
-                       detail::protocol::serialize_response(*reply).text);
-    } else {
+bool rpc_reply(httplib::Response &response, const std::optional<Json> &reply,
+               std::size_t limit) {
+    if (!reply) {
         response.status = httplib::StatusCode::Accepted_202;
+        return true;
     }
+    auto encoded = bounded_rpc(*reply, limit);
+    rpc_reply_body(response, std::move(encoded.text));
+    return !encoded.fallback;
+}
+
+void modern_rpc_reply(httplib::Response &response,
+                      const std::optional<Json> &reply, std::size_t limit) {
+    namespace code = detail::protocol::error_code;
+    if (rpc_reply(response, reply, limit) && reply && reply->contains("error")) {
+        const auto error = reply->at("error").at("code");
+        if (error == code::method_not_found) {
+            response.status = httplib::StatusCode::NotFound_404;
+        } else if (error == code::unsupported_version ||
+                   error == code::missing_capability ||
+                   error == code::invalid_request ||
+                   error == code::invalid_params) {
+            response.status = httplib::StatusCode::BadRequest_400;
+        }
+    }
+}
+
+bool requests_notifications(const Json &input, bool modern = false) {
+    namespace protocol = detail::protocol;
+    const auto envelope = protocol::read_envelope(input);
+    const auto *request = std::get_if<protocol::Request>(&envelope);
+    if (!request) {
+        return false;
+    }
+    const auto meta = request->operation.params.find("_meta");
+    if (meta == request->operation.params.end() || !meta->is_object()) {
+        return false;
+    }
+    const auto token = meta->find("progressToken");
+    const auto *level = modern ? protocol::read_string(*meta, protocol::log_level_key)
+                               : nullptr;
+    return (token != meta->end() && protocol::read_id(*token).has_value()) ||
+           (level && protocol::read_log_level(*level).has_value() &&
+            protocol::supports_input_required(request->operation.method));
+}
+
+struct StreamReply {
+    std::optional<Json> body;
+    bool session_closed = false;
+};
+
+class ResponseStream {
+  public:
+    ResponseStream(const httplib::Request &request, std::size_t limit)
+        : disconnected_(request.is_connection_closed), limit_(limit) {}
+
+    ~ResponseStream() { cancel(); }
+
+    template <class Dispatch> void start(Dispatch dispatch, Json id) {
+        worker_ = std::jthread([this, dispatch = std::move(dispatch),
+                                id = std::move(id)]() mutable {
+            StreamReply reply;
+            try {
+                auto operation = std::move(dispatch);
+                reply = operation(stop_.get_token(), [this](const Json &note) {
+                    return publish(note);
+                });
+            } catch (...) {
+                reply.body = rpc_error(
+                    std::move(id), detail::protocol::error_code::internal_error,
+                    "Could not process request");
+            }
+            {
+                std::scoped_lock lock(mutex_);
+                reply_ = std::move(reply);
+                finished_ = true;
+            }
+            changed_.notify_all();
+        });
+    }
+
+    void respond(httplib::Response &response,
+                 const std::shared_ptr<ResponseStream> &owner, bool modern) {
+        std::unique_lock lock(mutex_);
+        if (!wait_ready(lock)) {
+            return;
+        }
+        if (!frame_) {
+            auto reply = std::move(reply_);
+            lock.unlock();
+            if (reply.session_closed) {
+                fail(response, httplib::StatusCode::NotFound_404,
+                     "MCP session has ended");
+            } else if (modern) {
+                modern_rpc_reply(response, reply.body, limit_);
+            } else {
+                rpc_reply(response, reply.body, limit_);
+            }
+            return;
+        }
+        lock.unlock();
+        response.status = httplib::StatusCode::OK_200;
+        response.set_header("Cache-Control", "no-store");
+        response.set_chunked_content_provider(
+            "text/event-stream", [owner](std::size_t, httplib::DataSink &sink) {
+                return owner->send(sink);
+            });
+    }
+
+  private:
+    void cancel() {
+        {
+            std::scoped_lock lock(mutex_);
+            stopping_ = true;
+        }
+        changed_.notify_all();
+        stop_.request_stop();
+    }
+
+    bool publish(const Json &note) {
+        auto frame = notification_frame(note, limit_);
+        if (!frame) {
+            return false;
+        }
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, [&] { return stopping_ || !frame_; });
+        if (stopping_) {
+            return false;
+        }
+        frame_ = std::move(frame);
+        changed_.notify_all();
+        return true;
+    }
+
+    bool wait_ready(std::unique_lock<std::mutex> &lock) {
+        while (!frame_ && !finished_ && !stopping_) {
+            changed_.wait_for(lock, std::chrono::milliseconds(25));
+            lock.unlock();
+            if (disconnected_()) {
+                cancel();
+            }
+            lock.lock();
+        }
+        return !stopping_;
+    }
+
+    bool send(httplib::DataSink &sink) {
+        std::unique_lock lock(mutex_);
+        while (wait_ready(lock)) {
+            if (!frame_) {
+                auto reply = std::move(reply_.body);
+                lock.unlock();
+                if (reply && limit_ > sse_overhead) {
+                    auto encoded = bounded_rpc(*reply, limit_ - sse_overhead);
+                    if (!encoded.text.empty()) {
+                        const auto frame = "data: " + std::move(encoded.text) + "\n\n";
+                        if (!sink.write(frame.data(), frame.size())) {
+                            cancel();
+                            return false;
+                        }
+                    }
+                }
+                sink.done();
+                return true;
+            }
+            // Keep the slot occupied until the current frame reaches the
+            // socket. The producer may only inspect whether the slot has a
+            // value here.
+            const auto &frame = *frame_;
+            lock.unlock();
+            if (!sink.write(frame.data(), frame.size())) {
+                cancel();
+                return false;
+            }
+            lock.lock();
+            frame_.reset();
+            changed_.notify_all();
+        }
+        return false;
+    }
+
+    std::function<bool()> disconnected_;
+    std::size_t limit_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::stop_source stop_;
+    std::optional<std::string> frame_;
+    StreamReply reply_;
+    bool finished_ = false;
+    bool stopping_ = false;
+    std::jthread worker_;
+};
+
+template <class Dispatch>
+void serve_stream(const httplib::Request &request, httplib::Response &response,
+                  const Json &input, std::size_t limit, bool modern,
+                  Dispatch dispatch) {
+    const auto id = input.find("id");
+    auto stream = std::make_shared<ResponseStream>(request, limit);
+    try {
+        stream->start(std::move(dispatch),
+                      id == input.end() ? Json(nullptr) : *id);
+    } catch (const std::system_error &) {
+        fail(response, httplib::StatusCode::ServiceUnavailable_503,
+             "Could not start MCP response stream");
+        return;
+    }
+    stream->respond(response, stream, modern);
 }
 
 std::string route_pattern(std::string_view path) {
@@ -160,21 +352,161 @@ std::string route_pattern(std::string_view path) {
     return result;
 }
 
+struct HttpsUrl {
+    std::string_view origin;
+    std::string_view path;
+};
+
+HttpsUrl oauth_https_url(std::string_view url) {
+    constexpr std::string_view scheme = "https://";
+    if (!url.starts_with(scheme)) {
+        throw std::invalid_argument("OAuth discovery requires an HTTPS URL");
+    }
+    const auto slash = url.find('/', scheme.size());
+    const auto origin = url.substr(0, slash);
+    const auto path = slash == std::string_view::npos ? std::string_view{}
+                                                      : url.substr(slash);
+    constexpr std::string_view path_chars =
+        "/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+    if (!valid_host(origin.substr(scheme.size())) ||
+        path.find_first_not_of(path_chars) != std::string_view::npos ||
+        path.contains("//") || path.contains("/./") || path.contains("/../") ||
+        path.ends_with("/.") || path.ends_with("/..")) {
+        throw std::invalid_argument("Invalid OAuth discovery URL");
+    }
+    return {origin, path};
+}
+
+std::string oauth_scope_list(const std::vector<std::string> &scopes) {
+    std::string result;
+    for (const auto &scope : scopes) {
+        if (!valid_oauth_scope(scope)) {
+            throw std::invalid_argument("Invalid OAuth scope token");
+        }
+        if (!result.empty()) {
+            result += ' ';
+        }
+        result += scope;
+    }
+    return result;
+}
+
+struct OAuthDiscovery {
+    std::string endpoint;
+    std::string metadata_path;
+    std::string challenge;
+    std::string initial_scopes;
+    std::string document;
+};
+
+OAuthDiscovery oauth_discovery(const OAuthResourceMetadata &config) {
+    const auto resource = oauth_https_url(config.resource);
+    if (config.authorization_servers.empty()) {
+        throw std::invalid_argument(
+            "OAuth metadata requires an authorization server");
+    }
+    for (const auto &issuer : config.authorization_servers) {
+        (void)oauth_https_url(issuer);
+    }
+    (void)oauth_scope_list(config.scopes_supported);
+    auto initial_scopes = oauth_scope_list(config.initial_scopes);
+    const auto endpoint =
+        resource.path.empty() ? "/" : std::string(resource.path);
+    auto metadata_path = std::string("/.well-known/oauth-protected-resource");
+    if (endpoint != "/") {
+        metadata_path += endpoint;
+    }
+    std::string challenge = "Bearer resource_metadata=\"";
+    challenge += resource.origin;
+    challenge += metadata_path + "\"";
+    Json document{{"resource", config.resource},
+                  {"authorization_servers", config.authorization_servers},
+                  {"bearer_methods_supported", {"header"}}};
+    if (!config.scopes_supported.empty()) {
+        document.emplace("scopes_supported", config.scopes_supported);
+    }
+    return {endpoint, std::move(metadata_path), std::move(challenge),
+            std::move(initial_scopes), document.dump()};
+}
+
+std::optional<std::string_view> oauth_bearer_token(std::string_view header) {
+    if (header.size() < 8 ||
+        lower(std::string(header.substr(0, 7))) != "bearer ") {
+        return std::nullopt;
+    }
+    auto token = header.substr(7);
+    const auto first = token.find_first_not_of(' ');
+    if (first == std::string_view::npos) {
+        return std::nullopt;
+    }
+    token.remove_prefix(first);
+    if (!detail::http_wire::valid_bearer_token(token)) {
+        return std::nullopt;
+    }
+    return token;
+}
+
 } // namespace
 
-struct HttpTransport::State {
+struct HttpTransport::State : std::enable_shared_from_this<State> {
+    struct ReverseReply {
+        std::vector<std::string> scopes;
+        std::optional<std::chrono::system_clock::time_point> expires;
+
+        bool expired() const {
+            return expires && *expires <= std::chrono::system_clock::now();
+        }
+
+        std::optional<Json> result{};
+        bool ready = false;
+    };
+
     struct Connection {
         std::mutex mutex;
         Session rpc;
         AuthContext identity;
         Clock::time_point last_used = Clock::now();
         bool closed = false;
+        std::size_t active_input_streams = 0;
+        bool listening = false;
+        std::condition_variable_any input_changed;
+        std::map<Json, ReverseReply> reverse_inputs;
     };
 
     std::shared_ptr<const Server> server;
     HttpOptions options;
+    std::optional<OAuthDiscovery> oauth;
+    struct CachedIdentity {
+        AuthContext identity;
+        Clock::time_point verified_at;
+    };
+    mutable std::mutex validation_cache_mutex;
+    mutable std::map<OAuthValidationCache::Fingerprint, CachedIdentity>
+        validation_cache;
     std::mutex sessions_mutex;
     std::unordered_map<std::string, std::shared_ptr<Connection>> sessions;
+
+    std::atomic_size_t in_flight{0};
+
+    std::shared_ptr<State> admit(httplib::Response &response) {
+        auto active = in_flight.load(std::memory_order_relaxed);
+        while (active < options.max_in_flight_requests) {
+            if (in_flight.compare_exchange_weak(active, active + 1,
+                                                std::memory_order_relaxed)) {
+                return std::shared_ptr<State>(
+                    this, [owner = shared_from_this()](State *) {
+                        owner->in_flight.fetch_sub(1, std::memory_order_relaxed);
+                    });
+            }
+        }
+        fail(response, httplib::StatusCode::ServiceUnavailable_503,
+             "MCP concurrent request limit reached");
+        return {};
+    }
+
+    std::size_t response_limit() const {
+        return options.max_response_bytes.value_or(options.max_body_bytes);
+    }
 
     bool common_headers(const httplib::Request &request,
                         httplib::Response &response) const {
@@ -235,6 +567,74 @@ struct HttpTransport::State {
         return true;
     }
 
+    static bool cache_entry_is_current(const CachedIdentity &entry,
+                                       const OAuthValidationCache &policy) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   Clock::now() - entry.verified_at) < policy.ttl &&
+               *entry.identity.expires_at > std::chrono::system_clock::now();
+    }
+
+    std::optional<AuthContext>
+    oauth_identity(const httplib::Request &request) const {
+        const auto authorization = request.get_header_value("Authorization");
+        const auto token = oauth_bearer_token(authorization);
+        if (!token) {
+            return std::nullopt;
+        }
+        if (!options.oauth_verify_token) {
+            return options.authenticate(request);
+        }
+        const auto &policy = options.oauth_validation_cache;
+        std::optional<OAuthValidationCache::Fingerprint> key;
+        if (policy) {
+            key = policy->fingerprint(*token);
+            std::scoped_lock lock(validation_cache_mutex);
+            const auto cached = validation_cache.find(*key);
+            if (cached != validation_cache.end()) {
+                if (cache_entry_is_current(cached->second, *policy)) {
+                    return cached->second.identity;
+                }
+                validation_cache.erase(cached);
+            }
+        }
+        const auto started = Clock::now();
+        auto claims = options.oauth_verify_token(*token);
+        const auto &resource = *options.oauth_resource;
+        const auto now = std::chrono::system_clock::now();
+        if (!claims || claims->identity.subject.empty() ||
+            !claims->identity.expires_at ||
+            *claims->identity.expires_at <= now ||
+            (claims->not_before && *claims->not_before > now) ||
+            std::ranges::find(resource.authorization_servers,
+                              claims->identity.issuer) ==
+                resource.authorization_servers.end() ||
+            std::ranges::find(claims->audiences, resource.resource) ==
+                claims->audiences.end() ||
+            !std::ranges::all_of(claims->identity.scopes, valid_oauth_scope)) {
+            return std::nullopt;
+        }
+        if (key) {
+            CachedIdentity entry{claims->identity, started};
+            std::scoped_lock lock(validation_cache_mutex);
+            if (cache_entry_is_current(entry, *policy)) {
+                const auto existing = validation_cache.find(*key);
+                if (existing == validation_cache.end()) {
+                    if (validation_cache.size() == policy->max_entries) {
+                        const auto oldest = std::ranges::min_element(
+                            validation_cache, {}, [](const auto &cached) {
+                                return cached.second.verified_at;
+                            });
+                        validation_cache.erase(oldest);
+                    }
+                    validation_cache.emplace(*key, std::move(entry));
+                } else if (existing->second.verified_at < started) {
+                    existing->second = std::move(entry);
+                }
+            }
+        }
+        return std::move(claims->identity);
+    }
+
     std::optional<AuthContext> authenticate(const httplib::Request &request,
                                             httplib::Response &response) const {
         if (!common_headers(request, response)) {
@@ -244,7 +644,8 @@ struct HttpTransport::State {
             return AuthContext{};
         }
         try {
-            auto identity = options.authenticate(request);
+            auto identity =
+                oauth ? oauth_identity(request) : options.authenticate(request);
             if (identity && !identity->issuer.empty() &&
                 !identity->subject.empty() &&
                 (!identity->expires_at ||
@@ -254,7 +655,14 @@ struct HttpTransport::State {
         } catch (...) {
             // Provider failures fail closed without disclosing credentials.
         }
-        response.set_header("WWW-Authenticate", "Bearer");
+        auto challenge = oauth ? oauth->challenge : "Bearer";
+        if (oauth && !oauth->initial_scopes.empty()) {
+            challenge += ", scope=\"" + oauth->initial_scopes + "\"";
+        }
+        if (oauth && request.has_header("Authorization")) {
+            challenge += ", error=\"invalid_token\"";
+        }
+        response.set_header("WWW-Authenticate", std::move(challenge));
         fail(response, httplib::StatusCode::Unauthorized_401,
              "Authentication required");
         return std::nullopt;
@@ -268,12 +676,91 @@ struct HttpTransport::State {
                 return false;
             }
             if (pair.second->closed ||
-                now - pair.second->last_used > options.session_ttl) {
+                (pair.second->active_input_streams == 0 &&
+                 now - pair.second->last_used > options.session_ttl)) {
                 pair.second->closed = true;
+                server->close_legacy_subscriptions(pair.second->rpc);
                 return true;
             }
             return false;
         });
+    }
+
+    static std::optional<Json> reverse_input(
+        Connection &connection, const AuthContext &identity,
+        const Server::NotificationSink &notify, std::string_view method,
+        const Json &params, std::chrono::milliseconds timeout,
+        std::stop_token stop) {
+        const Json id = detail::random_id();
+        {
+            std::scoped_lock lock(connection.mutex);
+            if (connection.closed || stop.stop_requested() ||
+                !connection.reverse_inputs.try_emplace(
+                    id, ReverseReply{.scopes = identity.scopes,
+                                     .expires = identity.expires_at}).second) {
+                return std::nullopt;
+            }
+        }
+        bool sent = false;
+        try {
+            sent = notify({{"jsonrpc", "2.0"}, {"id", id}, {"method", method},
+                           {"params", params}});
+        } catch (...) {
+            // The pending registration is removed below.
+        }
+        std::unique_lock lock(connection.mutex);
+        auto pending = connection.reverse_inputs.find(id);
+        const auto &reply = pending->second;
+        if (sent && !reply.expired()) {
+            const auto ready = [&] {
+                return connection.closed || reply.ready || reply.expired();
+            };
+            if (reply.expires &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    *reply.expires - std::chrono::system_clock::now()) < timeout) {
+                (void)connection.input_changed.wait_until(
+                    lock, stop, *reply.expires, ready);
+            } else {
+                (void)connection.input_changed.wait_for(lock, stop, timeout, ready);
+            }
+        }
+        const bool usable = !connection.closed && !stop.stop_requested() &&
+                            !reply.expired();
+        auto result = std::move(pending->second.result);
+        connection.reverse_inputs.erase(pending);
+        return usable ? std::move(result) : std::nullopt;
+    }
+
+    static void accept_reverse_reply(Connection &connection,
+                                     const detail::protocol::Response &reply,
+                                     const AuthContext &identity,
+                                     httplib::Response &response) {
+        namespace protocol = detail::protocol;
+        std::scoped_lock lock(connection.mutex);
+        const auto pending = connection.reverse_inputs.find(protocol::write_id(reply.id));
+        if (connection.closed || pending == connection.reverse_inputs.end() ||
+            pending->second.ready || pending->second.expired()) {
+            fail(response, httplib::StatusCode::NotFound_404,
+                 "MCP reverse request is not pending");
+            return;
+        }
+        if (!detail::permits_scopes(&identity, pending->second.scopes)) {
+            fail(response, httplib::StatusCode::Forbidden_403,
+                 "Insufficient scope for the reverse response");
+            return;
+        }
+        if (std::holds_alternative<protocol::InvalidResponse>(reply.payload)) {
+            fail(response, httplib::StatusCode::BadRequest_400,
+                 "Invalid MCP reverse response");
+            return;
+        }
+        if (const auto *result =
+                std::get_if<std::reference_wrapper<const Json>>(&reply.payload)) {
+            pending->second.result = result->get();
+        }
+        pending->second.ready = true;
+        connection.input_changed.notify_all();
+        response.status = httplib::StatusCode::Accepted_202;
     }
 
     std::shared_ptr<Connection> lookup(const httplib::Request &request,
@@ -310,14 +797,15 @@ struct HttpTransport::State {
                     const AuthContext &identity) {
         auto connection = std::make_shared<Connection>();
         connection->identity = identity;
+        server->prepare_legacy_subscriptions(connection->rpc);
         const auto reply =
             server->dispatch(connection->rpc, input, {}, &identity);
         if (!reply || !reply->contains("result") ||
             connection->rpc.phase != Session::Phase::initialized) {
-            rpc_reply(response, reply);
+            rpc_reply(response, reply, response_limit());
             return;
         }
-        auto encoded = detail::protocol::serialize_response(*reply);
+        auto encoded = bounded_rpc(*reply, response_limit());
         if (encoded.fallback) {
             rpc_reply_body(response, std::move(encoded.text));
             return;
@@ -417,6 +905,24 @@ struct HttpTransport::State {
             return false;
         }
 
+        const auto reject = [&](int code, std::string message) {
+            const auto id = input.find("id");
+            if (rpc_reply(response,
+                          rpc_error(id != input.end() && protocol::read_id(*id)
+                                        ? *id
+                                        : Json(nullptr),
+                                    code, std::move(message)),
+                          response_limit())) {
+                response.status = httplib::StatusCode::BadRequest_400;
+            }
+            return true;
+        };
+        if (!body_version) {
+            return reject(
+                protocol::error_code::invalid_params,
+                "Modern requests require a protocol version in _meta");
+        }
+
         const auto field = (method != nullptr)
                                ? detail::http_wire::name_field(*method)
                                : std::string_view{};
@@ -426,8 +932,7 @@ struct HttpTransport::State {
             (method != nullptr) && *method == "tools/call" && (name != nullptr);
         const auto *schema =
             call ? server->tool_input_schema(*name, &identity) : nullptr;
-        if ((body_version == nullptr) ||
-            request.get_header_value_count("MCP-Protocol-Version") != 1 ||
+        if (request.get_header_value_count("MCP-Protocol-Version") != 1 ||
             version != *body_version || (method == nullptr) ||
             request.get_header_value_count("Mcp-Method") != 1 ||
             request.get_header_value("Mcp-Method") != *method ||
@@ -438,32 +943,54 @@ struct HttpTransport::State {
               !detail::http_wire::matches_value(header_name, *name))) ||
             ((schema != nullptr) &&
              !matches_parameters(request, *schema, fields))) {
-            const auto id = input.find("id");
-            rpc_reply(response,
-                      rpc_error(id != input.end() && protocol::read_id(*id)
-                                    ? *id
-                                    : Json(nullptr),
-                                detail::protocol::error_code::header_mismatch,
-                                "Missing or inconsistent MCP request headers"));
-            response.status = httplib::StatusCode::BadRequest_400;
-            return true;
+            return reject(protocol::error_code::header_mismatch,
+                          "Missing or inconsistent MCP request headers");
         }
         // A dynamically registered tool could appear between lookup and
         // dispatch. Only invoke handlers whose immutable descriptor was checked
         // above.
         if (call && (schema == nullptr) &&
             version == protocol_version_name(ProtocolVersion::v2026_07_28)) {
-            const auto id = input.find("id");
-            rpc_reply(response,
-                      rpc_error(id != input.end() && protocol::read_id(*id)
-                                    ? *id
-                                    : Json(nullptr),
-                                detail::protocol::error_code::invalid_params,
-                                "Unknown tool"));
-            response.status = httplib::StatusCode::BadRequest_400;
+            return reject(protocol::error_code::invalid_params, "Unknown tool");
+        }
+        auto admission = admit(response);
+        if (!admission) {
             return true;
         }
-        Session stateless;
+        if (*method == "subscriptions/listen" || requests_notifications(input, true)) {
+            serve_stream(
+                request, response, input, response_limit(), true,
+                [admission = std::move(admission), server = server, input, identity,
+                 authorize = options.authorize,
+                 required_scopes = options.oauth_required_scopes](
+                    std::stop_token stop, Server::NotificationSink notify) {
+                    Session stateless{.can_listen = true};
+                    const auto permits = [&](const Json &message) {
+                        return (!authorize || authorize(identity, message)) &&
+                               (!required_scopes ||
+                                detail::permits_scopes(
+                                    &identity, required_scopes(identity, message)));
+                    };
+                    if (authorize || required_scopes) {
+                        stateless.authorize_subscription = [&] {
+                            return permits(input);
+                        };
+                        stateless.authorize_subscription_resource =
+                            [&](std::string_view uri) {
+                                return permits(
+                                    {{"jsonrpc", "2.0"},
+                                     {"id", input.at("id")},
+                                     {"method", "resources/read"},
+                                     {"params", {{"uri", uri},
+                                                 {"_meta", input.at("params").at("_meta")}}}});
+                            };
+                    }
+                    return StreamReply{server->dispatch(
+                        stateless, input, stop, &identity, std::move(notify))};
+                });
+            return true;
+        }
+        Session stateless{.can_listen = true};
         std::optional<Json> reply;
         if (*method == "tools/call" || *method == "resources/read" ||
             *method == "prompts/get" || *method == "completion/complete") {
@@ -491,20 +1018,7 @@ struct HttpTransport::State {
         } else {
             reply = server->dispatch(stateless, input, {}, &identity);
         }
-        rpc_reply(response, reply);
-        if (reply && reply->contains("error")) {
-            const auto code = reply->at("error").at("code");
-            if (code == detail::protocol::error_code::method_not_found) {
-                response.status = httplib::StatusCode::NotFound_404;
-            } else if (code ==
-                           detail::protocol::error_code::unsupported_version ||
-                       code ==
-                           detail::protocol::error_code::missing_capability ||
-                       code == detail::protocol::error_code::invalid_request ||
-                       code == detail::protocol::error_code::invalid_params) {
-                response.status = httplib::StatusCode::BadRequest_400;
-            }
-        }
+        modern_rpc_reply(response, reply, response_limit());
         return true;
     }
 
@@ -549,28 +1063,41 @@ struct HttpTransport::State {
         }
         Json input;
         try {
-            input = parse_message(body);
+            input = parse_message(body, options.max_json_depth);
         } catch (const std::exception &) {
-            response.status = httplib::StatusCode::BadRequest_400;
-            response.set_content(
-                rpc_error(nullptr, detail::protocol::error_code::parse_error,
-                          "Parse error")
-                    .dump(),
-                "application/json");
+            if (rpc_reply(response,
+                          rpc_error(nullptr, detail::protocol::error_code::parse_error,
+                                    "Parse error"),
+                          response_limit())) {
+                response.status = httplib::StatusCode::BadRequest_400;
+            }
             return;
         }
-        if (options.authorize) {
-            try {
-                if (!options.authorize(*identity, input)) {
-                    fail(response, httplib::StatusCode::Forbidden_403,
-                         "Operation forbidden");
-                    return;
-                }
-            } catch (...) {
-                fail(response, httplib::StatusCode::InternalServerError_500,
-                     "Authorization provider failed");
+        try {
+            if (options.authorize && !options.authorize(*identity, input)) {
+                fail(response, httplib::StatusCode::Forbidden_403,
+                     "Operation forbidden");
                 return;
             }
+            if (options.oauth_required_scopes) {
+                const auto required =
+                    options.oauth_required_scopes(*identity, input);
+                const auto scopes = oauth_scope_list(required);
+                if (!detail::permits_scopes(&*identity, required)) {
+                    response.set_header(
+                        "WWW-Authenticate",
+                        oauth->challenge +
+                            ", error=\"insufficient_scope\", scope=\"" +
+                            scopes + "\"");
+                    fail(response, httplib::StatusCode::Forbidden_403,
+                         "Insufficient scope");
+                    return;
+                }
+            }
+        } catch (...) {
+            fail(response, httplib::StatusCode::InternalServerError_500,
+                 "Authorization provider failed");
+            return;
         }
         if (serve_modern(request, response, input, *identity)) {
             return;
@@ -579,11 +1106,82 @@ struct HttpTransport::State {
                           input.at("method").is_string() &&
                           input.at("method") == "initialize";
         if (init && !request.has_header("Mcp-Session-Id")) {
-            initialize(input, response, *identity);
+            if (const auto admission = admit(response)) {
+                initialize(input, response, *identity);
+            }
             return;
         }
         auto connection = lookup(request, response, *identity);
         if (!connection) {
+            return;
+        }
+        bool log_stream = false;
+        const auto envelope = detail::protocol::read_envelope(input);
+        if (options.legacy_input_timeout.count() > 0) {
+            if (const auto *reply = std::get_if<detail::protocol::Response>(&envelope)) {
+                accept_reverse_reply(*connection, *reply, *identity, response);
+                return;
+            }
+        }
+        auto admission = admit(response);
+        if (!admission) {
+            return;
+        }
+        bool reverse_stream = false;
+        if (const auto *call = std::get_if<detail::protocol::Request>(&envelope);
+            call && detail::protocol::supports_input_required(call->operation.method)) {
+            std::scoped_lock lock(connection->mutex);
+            log_stream = connection->rpc.log_level.has_value();
+            const auto &caps = connection->rpc.legacy_client_capabilities;
+            reverse_stream = options.legacy_input_timeout.count() > 0 &&
+                call->operation.method == detail::protocol::Method::call_tool &&
+                (caps.contains("elicitation") || caps.contains("sampling") ||
+                 caps.contains("roots"));
+        }
+        if (!init && (requests_notifications(input) || log_stream || reverse_stream)) {
+            serve_stream(
+                request, response, input, response_limit(), false,
+                [admission = std::move(admission), server = server, connection, input,
+                 identity = *identity,
+                 reverse_stream, timeout = options.legacy_input_timeout,
+                 limit = options.max_legacy_input_streams](
+                    std::stop_token stop, Server::NotificationSink notify) {
+                    std::unique_lock lock(connection->mutex);
+                    if (connection->closed) {
+                        return StreamReply{.body = std::nullopt, .session_closed = true};
+                    }
+                    if (reverse_stream) {
+                        if (connection->active_input_streams >= limit) {
+                            return StreamReply{rpc_error(
+                                input.at("id"), detail::protocol::error_code::internal_error,
+                                "Legacy input stream limit reached")};
+                        }
+                        auto rpc = connection->rpc;
+                        ++connection->active_input_streams;
+                        lock.unlock();
+                        struct ReleaseStream {
+                            Connection &connection;
+                            ~ReleaseStream() {
+                                std::scoped_lock lock(connection.mutex);
+                                --connection.active_input_streams;
+                                connection.last_used = Clock::now();
+                            }
+                        } release{*connection};
+                        rpc.legacy_input_exchange =
+                            [&connection, &identity, &notify, timeout](
+                                std::string_view method, const Json &params,
+                                std::stop_token stop_token) {
+                                return reverse_input(*connection, identity, notify,
+                                                     method, params, timeout, stop_token);
+                            };
+                        return StreamReply{server->dispatch(rpc, input, stop,
+                                                            &identity, notify)};
+                    }
+                    auto reply = server->dispatch(connection->rpc, input, stop,
+                                                  &identity, std::move(notify));
+                    connection->last_used = Clock::now();
+                    return StreamReply{std::move(reply)};
+                });
             return;
         }
         std::scoped_lock lock(connection->mutex);
@@ -593,9 +1191,119 @@ struct HttpTransport::State {
             return;
         }
         // Missing version header can be inferred from this negotiated session.
-        rpc_reply(response,
-                  server->dispatch(connection->rpc, input, {}, &*identity));
+        if (const auto *call = std::get_if<detail::protocol::Request>(&envelope);
+            call && input.at("method") == "resources/subscribe" &&
+            connection->rpc.legacy_subscriptions) {
+            auto rpc = connection->rpc;
+            rpc.authorize_subscription_resource = [&](std::string_view uri) {
+                return may_read_subscription(*identity, uri);
+            };
+            rpc_reply(response, server->dispatch(rpc, input, {}, &*identity),
+                      response_limit());
+        } else {
+            rpc_reply(response,
+                      server->dispatch(connection->rpc, input, {}, &*identity),
+                      response_limit());
+        }
         connection->last_used = Clock::now();
+    }
+
+    bool may_read_subscription(const AuthContext &identity,
+                               std::string_view uri) const {
+        const Json read{{"jsonrpc", "2.0"}, {"id", 0},
+                        {"method", "resources/read"}, {"params", {{"uri", uri}}}};
+        return (!options.authorize || options.authorize(identity, read)) &&
+               (!options.oauth_required_scopes ||
+                detail::permits_scopes(
+                    &identity, options.oauth_required_scopes(identity, read)));
+    }
+
+    void listen(const httplib::Request &request, httplib::Response &response,
+                const std::shared_ptr<Connection> &connection,
+                const AuthContext &identity) const {
+        std::unique_lock lock(connection->mutex);
+        if (connection->closed) {
+            fail(response, httplib::StatusCode::NotFound_404, "MCP session has ended");
+            return;
+        }
+        if (!connection->rpc.legacy_subscriptions) {
+            response.status = httplib::StatusCode::MethodNotAllowed_405;
+            response.set_header("Allow", "POST, DELETE");
+            return;
+        }
+        if (!accepts(request, "text/event-stream")) {
+            fail(response, httplib::StatusCode::NotAcceptable_406,
+                 "Accept must allow text/event-stream");
+            return;
+        }
+        if (connection->rpc.phase != Session::Phase::ready ||
+            connection->listening) {
+            fail(response, httplib::StatusCode::Conflict_409,
+                 "MCP session is not ready or already has a listener");
+            return;
+        }
+        connection->listening = true;
+        connection->last_used = Clock::now();
+        lock.unlock();
+        response.status = httplib::StatusCode::OK_200;
+        response.set_header("Cache-Control", "no-store");
+        response.set_chunked_content_provider(
+            "text/event-stream",
+            [server = server, connection, identity, state = shared_from_this(),
+             disconnected = request.is_connection_closed](
+                std::size_t offset, httplib::DataSink &sink) {
+                constexpr std::string_view heartbeat_comment = ": mcp\n\n";
+                const auto comment = state->response_limit() >= heartbeat_comment.size()
+                                         ? heartbeat_comment : std::string_view("\n");
+                if (offset == 0) {
+                    return sink.write(comment.data(), comment.size());
+                }
+                const auto heartbeat = Clock::now() + std::chrono::seconds(1);
+                while (!disconnected()) {
+                    Json note;
+                    {
+                        std::scoped_lock guard(connection->mutex);
+                        if (connection->closed ||
+                            Clock::now() - connection->last_used >
+                                state->options.session_ttl ||
+                            (identity.expires_at && *identity.expires_at <=
+                                std::chrono::system_clock::now()) ||
+                            !server->take_legacy_notification(connection->rpc,
+                                                              note, &identity)) {
+                            break;
+                        }
+                    }
+                    if (!note.is_null()) {
+                        try {
+                            if (state->may_read_subscription(
+                                    identity, note.at("params").at("uri")
+                                                  .get_ref<const std::string &>())) {
+                                const auto frame =
+                                    notification_frame(note, state->response_limit());
+                                if (!frame) {
+                                    break;
+                                }
+                                return sink.write(frame->data(), frame->size());
+                            }
+                        } catch (...) {
+                            break;
+                        }
+                    }
+                    if (Clock::now() >= heartbeat) {
+                        return sink.write(comment.data(), comment.size());
+                    }
+                    std::unique_lock guard(connection->mutex);
+                    connection->input_changed.wait_for(
+                        guard, std::chrono::milliseconds(50),
+                        [&] { return connection->closed; });
+                }
+                sink.done();
+                return true;
+            },
+            [connection](bool) {
+                std::scoped_lock guard(connection->mutex);
+                connection->listening = false;
+            });
     }
 
     void remove(const httplib::Request &request, httplib::Response &response) {
@@ -610,7 +1318,9 @@ struct HttpTransport::State {
         {
             std::scoped_lock lock(connection->mutex);
             connection->closed = true;
+            server->close_legacy_subscriptions(connection->rpc);
         }
+        connection->input_changed.notify_all();
         {
             std::scoped_lock lock(sessions_mutex);
             sessions.erase(request.get_header_value("Mcp-Session-Id"));
@@ -626,13 +1336,17 @@ HttpTransport::HttpTransport(std::shared_ptr<const Server> server,
         throw std::invalid_argument("HTTP transport requires a server");
     }
     if (options.max_sessions == 0 || options.max_body_bytes == 0 ||
+        options.max_response_bytes == 0 || options.max_in_flight_requests == 0 ||
+        options.max_json_depth == 0 ||
+        options.legacy_input_timeout.count() < 0 ||
+        (options.legacy_input_timeout.count() > 0 && !options.max_legacy_input_streams) ||
         options.session_ttl.count() <= 0) {
         throw std::invalid_argument("HTTP limits must be positive");
     }
     using Access = HttpOptions::Access;
     using Tls = HttpOptions::TlsDeployment;
     if ((options.access != Access::InsecureLocalDevelopment &&
-         !options.authenticate) ||
+         !options.authenticate && !options.oauth_verify_token) ||
         (options.access == Access::Remote &&
          (options.allowed_hosts.empty() || options.tls == Tls::none)) ||
         (options.tls == Tls::trusted_proxy &&
@@ -655,13 +1369,61 @@ HttpTransport::HttpTransport(std::shared_ptr<const Server> server,
     if (!options.session_id_generator) {
         options.session_id_generator = detail::random_id;
     }
+    if (options.oauth_verify_token &&
+        (!options.oauth_resource || options.authenticate)) {
+        throw std::invalid_argument(
+            "OAuth token verification requires metadata and a single "
+            "authentication provider");
+    }
+    if (const auto &cache = options.oauth_validation_cache;
+        cache && (!options.oauth_verify_token || !cache->fingerprint ||
+                  cache->ttl.count() <= 0 || cache->max_entries == 0)) {
+        throw std::invalid_argument("Invalid OAuth validation cache policy");
+    }
+    if (options.oauth_required_scopes && !options.oauth_resource) {
+        throw std::invalid_argument(
+            "OAuth scope challenges require resource metadata");
+    }
+    if (options.oauth_resource) {
+        if (options.access == Access::InsecureLocalDevelopment ||
+            options.tls == Tls::none) {
+            throw std::invalid_argument(
+                "OAuth metadata requires protected HTTPS deployment");
+        }
+        state_->oauth = oauth_discovery(*options.oauth_resource);
+    }
     state_->server = std::move(server);
     state_->options = std::move(options);
 }
 
 void HttpTransport::mount(httplib::Server &http,
                           const std::string &path) const {
+    if (state_->options.tls == HttpOptions::TlsDeployment::direct) {
+#ifdef MCP_HTTP_MTLS
+        const auto *tls = dynamic_cast<const httplib::SSLServer *>(&http);
+        if (tls == nullptr || !tls->is_valid()) {
+            throw std::invalid_argument(
+                "Direct MCP TLS requires a valid HTTPS listener");
+        }
+#else
+        throw std::invalid_argument(
+            "Direct MCP TLS requires an OpenSSL-enabled HTTP build");
+#endif
+    }
     const auto route = route_pattern(path);
+    if (state_->oauth) {
+        if (state_->oauth->endpoint != "/" && path != state_->oauth->endpoint) {
+            throw std::invalid_argument(
+                "OAuth resource URL does not match the MCP mount path");
+        }
+        http.Get(route_pattern(state_->oauth->metadata_path),
+                 [state = state_](const httplib::Request &request,
+                                  httplib::Response &response) {
+                     if (state->common_headers(request, response)) {
+                         rpc_reply_body(response, state->oauth->document);
+                     }
+                 });
+    }
     http.Post(route, [state = state_](const httplib::Request &request,
                                       httplib::Response &response,
                                       const httplib::ContentReader &reader) {
@@ -677,11 +1439,7 @@ void HttpTransport::mount(httplib::Server &http,
         if (!connection) {
             return;
         }
-        response.status =
-            httplib::StatusCode::MethodNotAllowed_405; // An independent
-                                                       // server-to-client SSE
-                                                       // stream is optional.
-        response.set_header("Allow", "POST, DELETE");
+        state->listen(request, response, connection, *identity);
     });
     http.Delete(route, [state = state_](const httplib::Request &request,
                                         httplib::Response &response) {

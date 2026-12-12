@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea3d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -26,8 +26,9 @@ jobs:
           cmake -S . -B build/conformance -G Ninja \
             -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=Release \
             -DMCP_ENABLE_HTTP=ON -DMCP_BUILD_CONFORMANCE_FIXTURE=ON \
-            -DMCP_BUILD_EXAMPLES=OFF -DMCP_BUILD_TESTS=OFF -DMCP_INSTALL=OFF
-          cmake --build build/conformance --target mcp_conformance_fixture
+            -DMCP_BUILD_EXAMPLES=ON -DMCP_BUILD_TESTS=OFF -DMCP_INSTALL=OFF
+          cmake --build build/conformance --parallel 2 --target \
+            mcp_conformance_fixture mcp_http_server mcp_http_client_demo
       - name: Install pinned conformance runner
         run: |
           mkdir -p build/conformance-npm
@@ -38,6 +39,11 @@ jobs:
           python3 tests/conformance/run.py \
             build/conformance-npm/node_modules/.bin/conformance \
             build/conformance/mcp_conformance_fixture build/conformance-results
+      - name: Verify interoperability with the pinned TypeScript SDK
+        run: |
+          timeout 45s node tests/typescript_sdk.mjs \
+            build/conformance-npm/package.json \
+            build/conformance/mcp_http_server build/conformance/mcp_http_client_demo
       - name: Upload conformance reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

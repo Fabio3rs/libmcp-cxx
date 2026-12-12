@@ -73,6 +73,12 @@ int main(int argc, char **argv) {
                 .description = "Project guide"};
         });
     if (argc == 1) {
+        server->add_tool("measure_progress", "", mcp::arguments(),
+                         [](const mcp::RequestContext &context) {
+                             context.report_progress(0, 2, "starting");
+                             context.report_progress(2, 2, "finished");
+                             return 42;
+                         });
         return mcp::run_stdio(*server);
     }
 #if defined(MCP_CODEC_FIXTURE_HTTP)

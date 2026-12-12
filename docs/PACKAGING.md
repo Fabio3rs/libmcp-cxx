@@ -181,13 +181,22 @@ está documentada na seção de módulos.
 ## Conan 2
 
 A receita contém componentes `core`, `stdio` e `http`, as opções `shared`,
-`fPIC` e `with_http`, e um `test_package` que usa a instalação resultante.
+`fPIC`, `with_http` e `with_http_mtls`, e um `test_package` que usa a
+instalação resultante.
 Conan usa os pacotes de dependências do seu próprio grafo; o build dessa receita
 desabilita headers incluídos no arquivo de fontes e o fallback FetchContent.
 
 ```sh
 conan profile detect  # apenas se ainda não houver um perfil apropriado
 conan create . -s compiler.cppstd=23 -o '&:with_http=True' --build=missing
+```
+
+Para mTLS, habilite também `with_http_mtls`. O componente `mcp::http`
+propaga o backend OpenSSL do cpp-httplib e as dependências de SSL e Crypto.
+
+```sh
+conan create . -s compiler.cppstd=23 -o '&:with_http=True' \
+  -o '&:with_http_mtls=True' --build=missing
 ```
 
 O suporte de HTTP é opcional:
@@ -200,14 +209,65 @@ Uma aplicação consumidora pode usar `CMakeDeps` e `CMakeToolchain` e continuar
 usando `find_package(mcp_cpp CONFIG REQUIRED COMPONENTS stdio)` e `mcp::stdio`.
 Os nomes de alvos correspondem aos da instalação CMake direta.
 
-A receita com HTTP habilitado foi criada e testada com Conan 2, GCC 14.2,
-nlohmann_json/3.12.0 e cpp-httplib/0.20.1 reais do ConanCenter. O consumidor
-executou um ping via stdio e também construiu o adaptador HTTP, montando-o em um
-`httplib::Server`. Os recursos opcionais de OpenSSL, zlib, Brotli e Zstandard
-permaneceram nos defaults desabilitados das dependências. Não houve publicação
-de pacote nem criação de entrada no ConanCenter.
+Em Linux com GCC 14.2, o `test_package` passou nas configurações stdio,
+HTTP e HTTP com mTLS. Foram usados nlohmann_json 3.12.0, cpp-httplib 0.65.0
+e, na configuração mTLS, OpenSSL 3.6.5 do ConanCenter. O consumidor mTLS
+verifica as definições do target e instancia o listener TLS. O teste
+de loopback também foi compilado contra o pacote Conan instalado.
+
+O job Linux de mTLS verifica as bibliotecas estáticas e compartilhadas.
+Para reproduzir a variante compartilhada com consumidores externos CMake e
+pkg-config, incluindo os pacotes relocados dos arquivos TGZ e ZIP:
+
+```sh
+python scripts/verify.py --http --mtls --shared \
+  --build-dir build/verify-mtls-shared --archives-dir build/verify-mtls-shared/packages
+```
+
+O consumidor exige as definições de OpenSSL exportadas pelo pacote e usa a
+API pública mTLS e o transporte OAuth. Para verificar a variante estática,
+use outro diretório de build e omita `--shared`.
+
+## Consumidor Qt
+
+O [exemplo Qt](../examples/qt_consumer) consome o SDK instalado e usa
+`QThreadPool` como executor de um cliente HTTP. A conclusão tipada volta
+à thread da aplicação por `QMetaObject::invokeMethod` com conexão em fila.
+A fixture abre um listener temporário em loopback e encerra o cliente e o
+pool ao terminar. Para compilar, use Qt 6.4 ou posterior e aponte
+`CMAKE_PREFIX_PATH` para a instalação MCP e, se necessário, para o Qt.
+
+```sh
+cmake -S examples/qt_consumer -B build/qt-consumer -DCMAKE_PREFIX_PATH=/path/to/mcp
+cmake --build build/qt-consumer
+ctest --test-dir build/qt-consumer --output-on-failure
+```
+
+O job Linux de bibliotecas compartilhadas executa esse consumidor contra
+o pacote instalado pelo CI. O job Windows Qt usa compilador, Qt e runtime
+do mesmo ambiente MSYS2 UCRT64. A matriz WinLibs via LLVMUP continua como
+validação separada do SDK. [MSYS2 no CI](https://www.msys2.org/docs/ci/) ·
+[Pacote Qt para UCRT64](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-qt6-base).
+
+## MSVC
+
+O job `windows-msvc` usa Visual Studio 2026 x64 para compilar o SDK
+compartilhado com stdio e HTTP, executar os testes e verificar consumidores
+das instalações relocadas e dos arquivos TGZ e ZIP. O verificador propaga
+o gerador, a plataforma e o toolset do build para os consumidores.
+
+```powershell
+cmake -S . -B build/ci-msvc -G "Visual Studio 18 2026" -A x64 -DMCP_ENABLE_HTTP=ON -DMCP_BUILD_SHARED=ON
+python scripts/verify.py --http --shared --build-dir build/ci-msvc --archives-dir build/ci-msvc/packages
+```
+
+[Gerador Visual Studio 18 no CMake](https://cmake.org/cmake/help/latest/generator/Visual%20Studio%2018%202026.html).
 
 ## CPack e verificação
+
+O CI extrai os pacotes de fontes TGZ e ZIP, confere o manifesto e compila
+o SDK com HTTP habilitado em cada árvore extraída. As dependências já
+resolvidas pelo build do CI podem ser reaproveitadas sem novos downloads.
 
 Para gerar arquivos binários a partir do build instalado:
 
@@ -234,8 +294,9 @@ staging, arquivos compactados, presets locais gerados e caches Python são
 excluídos dessa configuração.
 No CI Linux, os arquivos de fontes TGZ e ZIP passam pela conferência do
 manifesto após extração. Cada árvore extraída também passa por um build
-Release de stdio e pelos testes nativos de tipagem e protocolo, com o
-download de dependências desabilitado.
+Release com stdio, HTTP e os testes nativos, com o download de dependências
+desabilitado. O arquivo de fontes inclui o servidor e o asset HTML do
+[exemplo MCP Apps](../examples/mcp_apps/README.md).
 
 A validação de empacotamento incluiu:
 

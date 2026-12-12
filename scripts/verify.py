@@ -41,10 +41,16 @@ def consumer_toolchain(entries):
     for name, option in generator_options:
         if entries.get(name):
             configure.extend((option, entries[name]))
-    compiler = entries["CMAKE_CXX_COMPILER"]
-    configure.append(f"-DCMAKE_CXX_COMPILER={compiler}")
+    visual_studio = entries["CMAKE_GENERATOR"].startswith("Visual Studio ")
+    if visual_studio:
+        if instance := entries.get("CMAKE_GENERATOR_INSTANCE"):
+            configure.append(f"-DCMAKE_GENERATOR_INSTANCE={instance}")
+        compiler = None
+    else:
+        compiler = entries["CMAKE_CXX_COMPILER"]
+        configure.append(f"-DCMAKE_CXX_COMPILER={compiler}")
     compiler_arg = entries.get("CMAKE_CXX_COMPILER_ARG1", "")
-    if compiler_arg:
+    if compiler is not None and compiler_arg:
         configure.append(f"-DCMAKE_CXX_COMPILER_ARG1={compiler_arg}")
     flags_keys = ("CMAKE_CXX_FLAGS", "CMAKE_CXX_FLAGS_RELEASE",
                   "CMAKE_EXE_LINKER_FLAGS", "CMAKE_EXE_LINKER_FLAGS_RELEASE")
@@ -53,6 +59,8 @@ def consumer_toolchain(entries):
         if key in entries:
             configure.append(f"-D{key}={entries[key]}")
 
+    if compiler is None:
+        return configure, []
     command = [compiler, *shlex.split(compiler_arg, posix=os.name != "nt")]
     # The direct pkg-config consumer also needs the SDK's compiler ABI and
     # runtime settings. CMake applies these itself for the other consumers.
@@ -63,13 +71,14 @@ def consumer_toolchain(entries):
     return configure, command
 
 
-def verify_consumer(root, build, relocated, suffix, *, toolchain, http, shared, modules, jobs,
+def verify_consumer(root, build, relocated, suffix, *, toolchain, http, mtls, shared, modules, jobs,
                     package_config=None):
     compiler_options, compiler = toolchain
     consumer_build = build / ("consumer-" + suffix)
     configure = ["cmake", "-S", root / "examples/consumer", "-B", consumer_build,
                  *compiler_options,
                  "-DCMAKE_BUILD_TYPE=Release",
+                 f"-DCONSUMER_WITH_MTLS={'ON' if mtls else 'OFF'}",
                  f"-DCONSUMER_WITH_HTTP={'ON' if http else 'OFF'}",
                  f"-DCONSUMER_WITH_MODULE={'ON' if modules else 'OFF'}"]
     if package_config is None:
@@ -103,12 +112,16 @@ def verify_consumer(root, build, relocated, suffix, *, toolchain, http, shared, 
             libdir = subprocess.check_output(["pkg-config", "--variable=libdir", "mcp-core"],
                                              env=environment, text=True).strip()
             link_flags.append("-Wl,-rpath," + libdir)
-        run([*compiler, "-std=c++23", *consumer_flags, root / "examples/consumer/main.cpp",
+        source = root / "examples/consumer/main.cpp"
+        if mtls:
+            consumer_flags.append("-DMCP_TEST_EXPECT_MTLS")
+            source = root / "test_package/main.cpp"
+        run([*compiler, "-std=c++23", *consumer_flags, source,
              "-o", binary, *flags, *link_flags], env=environment)
         run([binary], env=environment)
 
 
-def verify_subproject(root, build, relocated, suffix, *, toolchain, http, shared, modules, jobs):
+def verify_subproject(root, build, relocated, suffix, *, toolchain, http, mtls, shared, modules, jobs):
     consumer = build / ("subproject-" + suffix)
     headers = next(relocated.rglob("mcp_cpp/vendor"), None)
     configure = ["cmake", "-S", root / "examples/consumer", "-B", consumer,
@@ -116,6 +129,7 @@ def verify_subproject(root, build, relocated, suffix, *, toolchain, http, shared
                  "-DCMAKE_BUILD_TYPE=Release", f"-DCONSUMER_MCP_SOURCE={root}",
                  "-DMCP_FETCH_DEPENDENCIES=OFF",
                  f"-DMCP_BUILD_SHARED={'ON' if shared else 'OFF'}",
+                 f"-DCONSUMER_WITH_MTLS={'ON' if mtls else 'OFF'}",
                  f"-DCONSUMER_WITH_HTTP={'ON' if http else 'OFF'}",
                  f"-DCONSUMER_WITH_MODULE={'ON' if modules else 'OFF'}"]
     if headers is not None:
@@ -131,7 +145,7 @@ def verify_subproject(root, build, relocated, suffix, *, toolchain, http, shared
         run([executable(consumer, "mcp_module_consumer")], env=environment)
 
 
-def verify_archives(root, build, output, *, toolchain, http, shared, modules, jobs):
+def verify_archives(root, build, output, *, toolchain, http, mtls, shared, modules, jobs):
     session = uuid.uuid4().hex[:8]
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="binary-", dir=output) as workspace:
@@ -146,7 +160,7 @@ def verify_archives(root, build, output, *, toolchain, http, shared, modules, jo
             unpacked.mkdir()
             run(["cmake", "-E", "tar", "xf", archive], cwd=unpacked)
             package_config, = unpacked.rglob("mcp_cppConfig.cmake")
-            verify_consumer(root, build, unpacked, tag, http=http, shared=shared,
+            verify_consumer(root, build, unpacked, tag, http=http, mtls=mtls, shared=shared,
                             modules=modules, jobs=jobs, toolchain=toolchain, package_config=package_config)
             archives.append(archive)
         for archive in archives:
@@ -159,6 +173,7 @@ def main():
                         help="Enable tests against the official Python SDK and Hypothesis")
     parser.add_argument("--offline", action="store_true", help="Require dependencies available locally")
     parser.add_argument("--http", action="store_true")
+    parser.add_argument("--mtls", action="store_true", help="Verify installed HTTP with OpenSSL")
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--subproject", action="store_true",
@@ -167,12 +182,15 @@ def main():
                         help="Create CPack TGZ and ZIP archives and run consumers from both")
     parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
+    if args.mtls and not args.http:
+        parser.error("--mtls requires --http")
     root = Path(__file__).resolve().parents[1]
     build = (args.build_dir or root / "build" / ("verify-shared" if args.shared else "verify")).resolve()
     configure = ["cmake", "-S", root, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
                  "-DMCP_BUILD_TESTS=ON", "-DMCP_BUILD_EXAMPLES=ON", "-DMCP_INSTALL=ON",
                  f"-DMCP_FETCH_DEPENDENCIES={'OFF' if args.offline else 'ON'}",
                  f"-DMCP_ENABLE_HTTP={'ON' if args.http else 'OFF'}",
+                 f"-DMCP_ENABLE_HTTP_MTLS={'ON' if args.mtls else 'OFF'}",
                  f"-DMCP_BUILD_SHARED={'ON' if args.shared else 'OFF'}"]
     if args.python_sdk:
         configure += ["-DMCP_TEST_PYTHON_SDK=ON", f"-DPython3_EXECUTABLE={sys.executable}"]
@@ -198,14 +216,14 @@ def main():
     relocated = build / ("stage-relocated-" + suffix)
     run(["cmake", "--install", build, "--config", "Release", "--prefix", original])
     original.rename(relocated)
-    verify_consumer(root, build, relocated, suffix, http=args.http, shared=args.shared,
+    verify_consumer(root, build, relocated, suffix, http=args.http, mtls=args.mtls, shared=args.shared,
                     modules=modules, jobs=args.jobs, toolchain=toolchain)
     if args.subproject:
-        verify_subproject(root, build, relocated, suffix, http=args.http, shared=args.shared,
+        verify_subproject(root, build, relocated, suffix, http=args.http, mtls=args.mtls, shared=args.shared,
                           modules=modules, jobs=args.jobs, toolchain=toolchain)
     if args.archives_dir:
         verify_archives(root, build, args.archives_dir.resolve(),
-                        http=args.http, shared=args.shared, modules=modules, jobs=args.jobs, toolchain=toolchain)
+                        http=args.http, mtls=args.mtls, shared=args.shared, modules=modules, jobs=args.jobs, toolchain=toolchain)
     print("PASS: build, protocol, installed package and relocation checks")
 
 

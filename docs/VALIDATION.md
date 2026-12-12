@@ -1,5 +1,83 @@
 # Validação executada
 
+A regressão de correlação stdio reproduziu uma resposta com ID textual
+alheio consumindo a única chamada pendente. Após a correção, o teste
+compartilhado exercitou as duas revisões em POSIX e Windows. No Native Lab,
+passaram os 18 testes ASan/UBSan, 801 verificações de protocolo sob
+`strace` e 829 no executável MinGW POSIX sob Wine. A detecção de leaks
+foi desativada somente na execução sob `strace`.
+
+A composição de modificadores de registro foi verificada nos catálogos
+das duas revisões, incluindo os argumentos inferidos dos Prompts e os
+metadados dos resources. No Native Lab, os 18 testes com ASan/UBSan e o
+teste de importação com Clang/libc++ passaram. O runner oficial executado
+em loopback sob `strace` manteve os quatro baselines.
+
+Após a correção do shutdown stdio por falha de escrita, o Native Lab
+executou novamente os 18 testes com ASan e UBSan. O executável Windows
+compilado com MinGW POSIX passou 820 verificações sob Wine. A matriz de
+conformidade em loopback sob `strace` manteve os quatro baselines e passou
+os gates de Tasks, preservação de JSON Schema e cabeçalhos HTTP.
+
+## Matriz local de encerramento
+
+No Native Lab, a configuração HTTP com Clang 18 e ASan/UBSan passou os 18
+testes CTest em 21,33 s, incluindo sete testes com o SDK Python e os três
+alvos de fuzzing. Uma build compartilhada executou o teste `http_mtls`
+com ASan/UBSan. O SDK TypeScript 1.32.2 passou na interoperabilidade HTTP
+nos papéis de cliente e servidor em loopback sob `strace`.
+[Documentação dos gates](../tests/conformance/README.md).
+
+## Pacotes de fontes e binários
+
+No Native Lab, os pacotes de fontes TGZ e ZIP passaram na conferência de
+`SHA256SUMS` depois da extração. Cada árvore compilou com GCC 14, HTTP e
+exemplos sem buscar dependências na rede, incluindo `mcp_apps_demo`, e
+passou seus oito testes CTest.
+
+O verificador também passou com HTTP e mTLS compartilhados sob `strace` e
+com stdio estático e módulos usando Clang 23.1.2 e libc++. Nas duas
+configurações, compilou e executou consumidores CMake e pkg-config no
+prefixo movido e nos pacotes binários TGZ e ZIP, além de montar a biblioteca
+como subprojeto. O teste de importação exercitou o modificador de tool
+e a leitura dos metadados de MCP Apps.
+[Procedimento de empacotamento](PACKAGING.md#cpack-e-verificação).
+
+A instalação stdio com módulos foi refeita em um prefixo separado no
+Native Lab. Fora do diretório de fontes, o `cxx_execute` encontrou
+`import mcp` pelo pkg-config, e o teste oficial Python abriu duas sessões e
+executou a tool em ambas. O verificador de pacotes estáticos com mTLS também
+passou os nove testes e executou consumidores CMake e pkg-config no prefixo
+relocado e nos arquivos TGZ e ZIP, sob `strace`. Em um cache isolado
+do Conan 2, `conan create` reconstruiu o SDK com GCC 13 nas configurações
+stdio, HTTP e HTTP com mTLS. O `test_package` compilou e executou
+o consumidor instalado nas três configurações, com dependências já em cache.
+
+## MCP Apps
+
+No Native Lab, o Chromium abriu o exemplo de temperatura pelo host
+`basic-host` de `ext-apps`, com a capability anunciada pelo cliente.
+O painel renderizou 68 °F para 20 °C e uma chamada disparada pelo botão
+do iframe exibiu 212 °F para 100 °C. O servidor C++ rodou em loopback
+sob `strace`. Com o cliente TypeScript sem a capability de Apps, a mesma
+tool retornou texto e `structuredContent.value` igual a 68.
+[Teste reproduzível com a revisão fixada do host](../examples/mcp_apps/README.md).
+
+## Multiplexação do cliente stdio
+
+Em pipes POSIX nonblocking no Native Lab, o peer respondeu fora de ordem a
+duas chamadas na mesma conexão em MCP 2025-11-25 e 2026-07-28. O teste moderno
+também verificou a notificação de cancelamento, o descarte da resposta tardia
+e a entrega de progresso e resultado à outra chamada. O teste de protocolo
+passou cinco vezes com ASan e UBSan e uma vez sob `strace`, com detecção de
+leaks desativada somente durante a execução rastreada. O teste de importação
+passou com Clang e libc++. O ThreadSanitizer passou com a unidade de teste
+compilada em `-O0` após uma falha interna do Clang 18 em `-O1`. A
+conformidade HTTP em loopback manteve os quatro baselines. A suíte MinGW
+POSIX compartilhada executou 795 verificações sob Wine, incluindo respostas
+fora de ordem nas duas revisões usando named pipes Windows com I/O overlapped.
+[Testes](../tests/protocol_tests.cpp).
+
 ## Prompts
 
 O cliente oficial Python 2.3.0 fez `prompts/list` e `prompts/get` contra
@@ -54,6 +132,28 @@ O build com ASan e UBSan passou nos 16 testes. No cross-build MinGW POSIX,
 o executável de protocolo passou nas 318 verificações sob Wine e o teste
 HTTP passou em loopback. O gerador de IDs de Tasks e de sessões usa
 BCryptGenRandom no Windows.
+
+A rodada de estabilização do pool stdio também executou a suíte atual
+de protocolo com a build compartilhada MinGW POSIX no Wine. Foram 629
+verificações aprovadas, incluindo cancelamento no pool e no executor do
+host, resposta reversa legada e I/O overlapped com limite por chamada.
+
+Um consumidor CMake em Debug testou as constantes `default_capacity` e
+`default_ttl` de `TaskStore` pela instalação. O executável Linux passou
+nativamente. O executável MinGW passou no Wine sob `strace` usando as DLLs
+instaladas. A suíte de protocolo dessa build compartilhada passou 636
+verificações no Wine.
+
+O consumidor instalado também chama a factory de transporte OAuth.
+A configuração Windows compartilhada passou no Wine compilada com
+`-Werror=attributes`, e o consumidor Linux com OpenSSL construiu o
+transporte. O teste mTLS verificou o transporte OAuth em loopback sob
+`strace`.
+
+A identidade stdio fornecida pelo host foi exercitada na execução direta
+e no executor do host. Os testes cobriram scopes, expiração e propriedade
+de Tasks entre streams. A suíte MinGW passou 649 verificações no Wine sob
+`strace`. Protocolo e fuzzing stdio passaram com ASan e UBSan.
 
 A configuração com Clang 23/libc++ passou nos três testes, incluindo
 `module_import`. Consumidores de header e módulo em uma árvore temporária

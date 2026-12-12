@@ -14,7 +14,7 @@ from typing import Annotated
 
 
 def python_server(mode="stdio"):
-    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver import Context, MCPServer
     from pydantic import BaseModel, ConfigDict, Field
 
     server = MCPServer("official-python-sdk", version="1")
@@ -28,6 +28,12 @@ def python_server(mode="stdio"):
     def sum(a: Int32, b: Int32) -> SumOutput:
         return SumOutput(value=a + b)
 
+    if mode == "subscriptions":
+        @server.tool()
+        async def publish(ctx: Context) -> str:
+            await ctx.notify_tools_changed()
+            return "published"
+
     if mode == "stdio":
         server.run(transport="stdio")
     else:
@@ -37,7 +43,9 @@ def python_server(mode="stdio"):
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             port = listener.getsockname()[1]
-            app = server.streamable_http_app(json_response=mode == "json")
+            app = server.streamable_http_app(
+                json_response=mode == "json", stateless_http=mode == "subscriptions"
+            )
             print(f"MCP_HTTP_PORT={port}", file=sys.stderr, flush=True)
             uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listener])
 
@@ -107,14 +115,17 @@ def quiet_legacy_server(late):
     assert sys.stdin.readline() == ""
 
 
-async def verify_http(client, command, *client_args):
+async def verify_http(client, command, *client_args, verifier=None):
     server = await asyncio.create_subprocess_exec(*command, stderr=asyncio.subprocess.PIPE)
     try:
         line = await asyncio.wait_for(server.stderr.readline(), timeout=15)
         if not line.startswith(b"MCP_HTTP_PORT="):
             raise RuntimeError(f"HTTP server did not publish its port: {line!r}")
         port = str(int(line.split(b"=", 1)[1]))
-        await asyncio.to_thread(subprocess.run, [client, port, *client_args], check=True, timeout=15)
+        if verifier is None:
+            await asyncio.to_thread(subprocess.run, [client, port, *client_args], check=True, timeout=15)
+        else:
+            await verifier(client, port)
     finally:
         if server.returncode is None:
             server.terminate()
@@ -151,12 +162,40 @@ def verify_http_cap(client):
             listener.join()
 
 
+async def verify_subscriptions(client, port):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    peer = await asyncio.create_subprocess_exec(
+        client, port, "--listen", stdout=asyncio.subprocess.PIPE
+    )
+    try:
+        ready = await asyncio.wait_for(peer.stdout.readline(), timeout=6)
+        if ready.strip() != b"Listening for tool changes":
+            raise RuntimeError(f"C++ client did not acknowledge the subscription: {ready!r}")
+        async with streamable_http_client(f"http://127.0.0.1:{port}/mcp") as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.call_tool("publish", {})
+                if result.is_error:
+                    raise RuntimeError(f"Python server did not publish the event: {result!r}")
+        output, _ = await asyncio.wait_for(peer.communicate(), timeout=6)
+        if peer.returncode != 0 or output.strip() != b"Tools list changed":
+            raise RuntimeError(f"C++ client did not consume the Python event: {output!r}")
+    finally:
+        if peer.returncode is None:
+            peer.kill()
+            await peer.wait()
+
+
 async def verify_all_http(client, server):
     await verify_http(client, [server, "0"])
     for mode in ("json", "sse"):
         await verify_http(client, [sys.executable, __file__, "--server", mode])
     await verify_http(client, [server, "0"], "--async")
     await verify_http(client, [sys.executable, __file__, "--server", "json"], "--async")
+    await verify_http(client, [sys.executable, __file__, "--server", "subscriptions"],
+                      verifier=verify_subscriptions)
     await asyncio.to_thread(verify_http_cap, client)
 
 

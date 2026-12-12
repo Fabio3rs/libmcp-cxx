@@ -52,14 +52,25 @@ try {
 const server = new Server(
     { name: "typescript-fixture", version: "1" },
     { capabilities: { tools: {} } });
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [{
-        name: "sum",
-        inputSchema: { type: "object", properties: {
-            a: { type: "integer" }, b: { type: "integer" },
-        }, required: ["a", "b"] },
-    }],
-}));
+const catalogCursor = "later/opaque+catalog";
+let firstPageRequests = 0;
+let continuationRequests = 0;
+server.setRequestHandler(ListToolsRequestSchema, async ({ params }) => {
+    if (params?.cursor === undefined) {
+        ++firstPageRequests;
+        return { tools: [], nextCursor: catalogCursor };
+    }
+    assert.equal(params.cursor, catalogCursor);
+    ++continuationRequests;
+    return {
+        tools: [{
+            name: "sum",
+            inputSchema: { type: "object", properties: {
+                a: { type: "integer" }, b: { type: "integer" },
+            }, required: ["a", "b"] },
+        }],
+    };
+});
 server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     const value = params.arguments.a + params.arguments.b;
     return { content: [{ type: "text", text: String(value) }],
@@ -82,7 +93,9 @@ try {
         http.listen(0, "127.0.0.1", ready);
     });
     await promisify(execFile)(cppClient,
-        [String(http.address().port), "--async"], { timeout: 15000 });
+        [String(http.address().port), "--bind-async"], { timeout: 15000 });
+    assert.equal(firstPageRequests, 1);
+    assert.equal(continuationRequests, 1);
 } finally {
     await server.close();
     http.closeAllConnections();

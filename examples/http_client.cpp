@@ -7,9 +7,12 @@
 #include <string_view>
 
 int main(int argc, char **argv) {
-    const bool async = argc == 3 && std::string_view(argv[2]) == "--async";
-    if (argc != 2 && !async) {
-        std::cerr << "Usage: mcp_http_client_demo PORT [--async]\n";
+    const bool bind_async = argc == 3 && std::string_view(argv[2]) == "--bind-async";
+    const bool async = bind_async ||
+                       (argc == 3 && std::string_view(argv[2]) == "--async");
+    const bool listen = argc == 3 && std::string_view(argv[2]) == "--listen";
+    if (argc != 2 && !async && !listen) {
+        std::cerr << "Usage: mcp_http_client_demo PORT [--async|--bind-async|--listen]\n";
         return 2;
     }
     const std::string_view argument(argv[1]);
@@ -33,6 +36,10 @@ int main(int argc, char **argv) {
             });
             mcp::Client client(transport.transport());
             (void)client.connect_auto("parallel-demo", "1");
+            if (bind_async) {
+                (void)client.bind<SumInput, SumOutput>(
+                    "sum", mcp::call_args::Timeout{5s});
+            }
             auto first = client.call_async("sum", {{"a", 20}, {"b", 22}},
                                            {.timeout = 5s});
             auto second =
@@ -57,6 +64,28 @@ int main(int argc, char **argv) {
         http.set_write_timeout(5s);
         http.set_keep_alive(true);
         mcp::HttpClientTransport transport(http);
+        if (listen) {
+            mcp::Client client(transport.transport());
+            (void)client.connect_auto("subscription-demo", "1");
+            std::stop_source stop;
+            const auto end = client.listen(
+                {.tools_list_changed = true},
+                [&](const mcp::SubscriptionEvent &event) {
+                    if (const auto *ack =
+                            std::get_if<mcp::SubscriptionAcknowledged>(&event)) {
+                        if (!ack->honored.tools_list_changed) {
+                            throw std::runtime_error("Server declined tools-list notifications");
+                        }
+                        std::cout << "Listening for tool changes" << std::endl;
+                    }
+                    if (std::holds_alternative<mcp::ToolsListChanged>(event)) {
+                        std::cout << "Tools list changed\n";
+                        stop.request_stop();
+                    }
+                },
+                {.timeout = 10s, .stop_token = stop.get_token()});
+            return end == mcp::SubscriptionEnd::stopped ? 0 : 1;
+        }
         run_sum_client(transport.transport());
         transport.close();
         transport.close();

@@ -17,8 +17,10 @@ class McpCppConan(ConanFile):
     description = "C++23 typed tools and MCP server prototypes"
     settings = "os", "arch", "compiler", "build_type"
     options = {"shared": [True, False], "fPIC": [True, False], "with_http": [True, False],
+               "with_http_mtls": [True, False],
                "http_windows_target": ["ANY"]}
     default_options = {"shared": False, "fPIC": True, "with_http": False,
+                       "with_http_mtls": False,
                        "http_windows_target": "0x0A00"}
     exports_sources = (
         "CMakeLists.txt", "cmake/*", "include/*", "src/*",
@@ -34,13 +36,25 @@ class McpCppConan(ConanFile):
             self.options.rm_safe("fPIC")
         if self.settings.os != "Windows" or not self.options.with_http:
             self.options.rm_safe("http_windows_target")
+        if self.options.with_http:
+            self.options["cpp-httplib"].with_openssl = bool(self.options.with_http_mtls)
 
     def requirements(self):
         self.requires("nlohmann_json/3.12.0", transitive_headers=True)
         if self.options.with_http:
             self.requires("cpp-httplib/0.65.0", transitive_headers=True, transitive_libs=True)
+            if self.options.with_http_mtls:
+                self.requires("openssl/[>=3 <4]", transitive_headers=True, transitive_libs=True)
 
     def validate(self):
+        if self.options.with_http_mtls and not self.options.with_http:
+            raise ConanInvalidConfiguration("with_http_mtls requires with_http")
+        if self.options.with_http:
+            backend = self.dependencies["cpp-httplib"].options
+            if (bool(backend.with_openssl) != bool(self.options.with_http_mtls)
+                    or backend.get_safe("with_mbedtls", False)
+                    or backend.get_safe("with_wolfssl", False)):
+                raise ConanInvalidConfiguration("cpp-httplib TLS options must match with_http_mtls")
         if self.settings.compiler.get_safe("cppstd"):
             check_min_cppstd(self, 23)
         target = self.options.get_safe("http_windows_target")
@@ -56,6 +70,7 @@ class McpCppConan(ConanFile):
         tc = CMakeToolchain(self)
         tc.variables["MCP_BUILD_SHARED"] = bool(self.options.shared)
         tc.variables["MCP_ENABLE_HTTP"] = bool(self.options.with_http)
+        tc.variables["MCP_ENABLE_HTTP_MTLS"] = bool(self.options.with_http_mtls)
         tc.variables["MCP_BUILD_EXAMPLES"] = False
         tc.variables["MCP_BUILD_TESTS"] = False
         tc.variables["MCP_INSTALL"] = True
@@ -100,8 +115,13 @@ class McpCppConan(ConanFile):
             http.requires = ["core", "cpp-httplib::cpp-httplib"]
             http.set_property("cmake_target_name", "mcp::http")
             http.set_property("pkg_config_name", "mcp-http")
+            if self.options.with_http_mtls:
+                http.requires.extend(["openssl::ssl", "openssl::crypto"])
+                http.defines.extend(["MCP_HTTP_MTLS", "CPPHTTPLIB_OPENSSL_SUPPORT"])
             if self.settings.os == "Windows":
                 http.system_libs = ["ws2_32"]
+                if self.options.with_http_mtls:
+                    http.system_libs.append("crypt32")
                 target = str(self.options.http_windows_target)
                 http.defines.extend([f"_WIN32_WINNT={target}", f"WINVER={target}"])
             if self.options.shared:

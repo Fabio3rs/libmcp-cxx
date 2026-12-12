@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Temperature converter</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 1rem; }
+  form { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+  input { width: 8ch; }
+</style>
+<h1>Temperature converter</h1>
+<form>
+  <label>Celsius <input name="celsius" type="number" step="any" value="20" required></label>
+  <button disabled>Convert</button>
+</form>
+<p role="status">Connecting to host…</p>
+<script>
+  const form = document.querySelector("form");
+  const input = form.elements.celsius;
+  const button = form.querySelector("button");
+  const status = document.querySelector("[role=status]");
+  let hostOrigin = "*";
+  let pendingConversion;
+
+  function send(message) {
+    window.parent.postMessage({jsonrpc: "2.0", ...message}, hostOrigin);
+  }
+
+  function show(result) {
+    const fahrenheit = result?.structuredContent?.value ?? result?.structuredContent;
+    status.textContent = typeof fahrenheit === "number"
+      ? `${Number(fahrenheit.toFixed(2))} °F`
+      : result?.content?.find(block => block.type === "text")?.text ?? "Conversion failed.";
+  }
+
+  window.addEventListener("message", event => {
+    if (event.source !== window.parent ||
+        (hostOrigin !== "*" && event.origin !== hostOrigin)) return;
+    const message = event.data;
+    if (message?.jsonrpc !== "2.0") return;
+
+    if (message.id === 1 && !message.method && hostOrigin === "*") {
+      if (message.result?.protocolVersion !== "2026-01-26") {
+        status.textContent = "The host could not initialize this panel.";
+        return;
+      }
+      hostOrigin = event.origin === "null" ? "*" : event.origin;
+      send({method: "ui/notifications/initialized"});
+      status.textContent = "Ready";
+      button.disabled = !message.result.hostCapabilities?.serverTools;
+    } else if (message.method === "ui/notifications/tool-input") {
+      const value = message.params?.arguments?.celsius;
+      if (Number.isFinite(value)) input.value = value;
+    } else if (message.method === "ui/notifications/tool-result") {
+      show(message.params);
+    } else if (message.id === pendingConversion && message.id !== undefined && !message.method) {
+      pendingConversion = undefined;
+      button.disabled = false;
+      show(message.result);
+    } else if (message.id !== undefined &&
+               ["ping", "ui/resource-teardown"].includes(message.method)) {
+      send({id: message.id, result: {}});
+    }
+  });
+
+  let nextId = 2;
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    if (button.disabled || !Number.isFinite(input.valueAsNumber)) return;
+    button.disabled = true;
+    pendingConversion = nextId++;
+    send({id: pendingConversion, method: "tools/call", params: {
+      name: "convert_temperature", arguments: {celsius: input.valueAsNumber}
+    }});
+  });
+
+  send({id: 1, method: "ui/initialize", params: {
+    protocolVersion: "2026-01-26", appInfo: {name: "Temperature converter", version: "1"},
+    appCapabilities: {}
+  }});
+</script>

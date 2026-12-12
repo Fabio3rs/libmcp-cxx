@@ -2,10 +2,10 @@
 
 | Revisão e transporte | Servidor | Cliente |
 | --- | --- | --- |
-| 2025-11-25 stdio | Handshake, ping, tools, resources e prompts. Workers e cancelamento por ID opcionais. | Handshake, ping, listagem, chamadas dinâmicas e tipadas, leitura de resources. |
-| 2025-11-25 HTTP | Sessões com expiração e DELETE, tools, resources e prompts. | POST com sessão, JSON ou SSE finito, tools e resources. |
-| 2026-07-28 stdio | Descoberta, capabilities por requisição, identificação, tools, resources, prompts e Tasks. | Descoberta explícita ou sondagem, resultados tipados, polling, atualização e cancelamento de Tasks. |
-| 2026-07-28 HTTP | POST sem sessão, conferência de versão, método, nome e parâmetros anotados, tools, resources, prompts e Tasks. | Metadados, cabeçalhos padrão e parâmetros anotados por requisição, recursos por URI e operações de Tasks por ID. |
+| 2025-11-25 stdio | Handshake, catálogos, progresso, logging e pedidos reversos quando habilitados. Workers e cancelamento por ID opcionais. | Handshake, catálogos, chamadas tipadas e dinâmicas, progresso, logging e callbacks de pedidos reversos. |
+| 2025-11-25 HTTP | Sessões por identidade com expiração e DELETE, JSON, SSE incremental por POST e subscriptions por URI via GET. Pedidos reversos opcionais. | Sessões, catálogos, ferramentas, SSE incremental, retomada limitada, subscriptions por URI e respostas a pedidos reversos. |
+| 2026-07-28 stdio | Descoberta, capabilities por requisição, catálogos, progresso, MRTR e Tasks opcionais. | Descoberta, catálogos, chamadas tipadas e dinâmicas, progresso, MRTR e operações de Tasks. |
+| 2026-07-28 HTTP | POST sem sessão, validação de cabeçalhos e parâmetros anotados, JSON, SSE incremental, MRTR, Tasks e subscriptions filtradas. | Descoberta, cabeçalhos padrão e parâmetros anotados, catálogos, chamadas paralelas em conexões independentes, SSE, MRTR, Tasks e subscriptions filtradas. |
 
 | Contrato | 2025-11-25 | 2026-07-28 |
 | --- | --- | --- |
@@ -19,25 +19,96 @@ nas duas revisões. Os testes com o SDK Python exercitam tools em ambos os
 transportes. Os testes C++ cobrem o ciclo de Tasks com entrada externa no
 dispatcher e criação e polling em loopback HTTP.
 
-O servidor anuncia `prompts` quando há templates registrados. Nas duas
-revisões, a listagem cabe em uma página e o registro fecha ao começar a
-servir, inclusive com tools dinâmicas. O cliente C++ ainda não tem métodos
-dedicados para Prompts. Autocomplete, alterações da lista e pedidos de
-entrada adicional durante a renderização ficam para uma etapa posterior.
-Na revisão moderna, `prompts/get` com `requestState` ou `inputResponses`
-retorna `-32602` antes de executar o callback.
+O servidor pagina tools, resources, Resource Templates e Prompts por
+quantidade de itens e bytes nas duas revisões. O cliente C++ lista e consulta
+Prompts, lista Resource Templates e solicita Completion para argumentos de
+Prompts e Resource Templates. O registro fecha ao começar a servir, salvo
+quando a aplicação habilita novas inserções em runtime. Na revisão moderna,
+as variantes interativas de tools, Prompts e resources podem emitir
+`input_required` e retomar com o estado e as respostas correspondentes.
 
-**Limites atuais.** Em stdio, o cliente aguarda três segundos pela descoberta
-antes de iniciar o handshake legacy. O prazo é configurável. Depois do
-handshake, a leitura síncrona depende do processo ou do encerramento do pipe.
-O cliente mantém uma operação de aplicação em voo. Em HTTP moderno, fechar a
-conexão dedicada interrompe uma chamada cooperativa. Templates de
-resources e subscriptions continuam pendentes. O store de Tasks usa memória
-local com TTL e precisa ser separado por domínio de autorização pelo host.
-As verificações locais descritas em VALIDATION cobrem um subconjunto da
-conformance oficial. O clang-format passou nos 73 arquivos C++ e o clang-tidy
-passou nas sete unidades de tradução da biblioteca com os diagnósticos
-configurados tratados como erros.
+**Limites atuais.** O cliente stdio pode habilitar chamadas simultâneas em
+uma única conexão por descritores POSIX nonblocking ou named pipes Windows
+com I/O overlapped. Respostas e progresso são correlacionados por ID.
+Mensagens sem correlação exigem uma única requisição em voo.
+O adaptador por streams C++ continua síncrono. Em HTTP, há chamadas paralelas por conexões independentes e
+cancelamento cooperativo no servidor. O cliente pode usar um executor do host
+para essas chamadas. O store de Tasks usa memória local,
+TTL e isolamento por identidade e scopes quando há autenticação. O registro
+tipado de Tasks usa `ToolContract` para entrada, conclusão e fallback. O cliente
+pode usar o mesmo contrato para negociar Tasks e decodificar o resultado. HTTP publica
+Protected Resource Metadata e desafios Bearer quando configurado. O SDK
+confere claims normalizados por um verificador externo de tokens ou aceita
+a identidade validada pelo host. O cache opcional de validações positivas
+é limitado por transporte, TTL e expiração do token. O host pode configurar desafios de step-up
+para operações POST. O cliente HTTP analisa desafios Bearer e oferece
+descoberta explícita de metadados OAuth e OpenID Connect com rede delegada
+ao host. O cliente público com ID conhecido pode obter tokens por
+Authorization Code com PKCE S256 e renovar credenciais vinculadas.
+O armazenamento de credenciais é fornecido pelo host. O transporte OAuth
+carrega o token desse store por requisição nas builds HTTP com OpenSSL.
+Clientes públicos
+podem usar pré-registro, Client ID Metadata Documents e DCR explícito.
+O servidor emite progresso por requisição nas duas revisões, em stdio e
+via SSE incremental no POST HTTP. O cliente C++ oferece callbacks de
+progresso por chamada nos dois transportes. MCP 2026-07-28 tem MRTR para
+elicitação por formulário e URL em tools, prompts e resources, nos dois papéis.
+Cliente e servidor HTTP suportam subscriptions modernas com filtros e eventos
+tipados. Em loopback no Native Lab, o cliente C++ recebeu a confirmação de
+inscrição e uma notificação `notifications/tools/list_changed` de um servidor
+do SDK oficial Python 2.3.0 e encerrou a escuta por cancelamento local.
+Os fluxos MRTR de `roots/list` e `sampling/createMessage` estão disponíveis
+em MCP 2026-07-28. O servidor HTTP legado suporta assinatura e
+cancelamento por URI, com entrega pelo SSE GET da sessão autenticada.
+O cliente C++ expõe a escuta moderna e o GET SSE legado com inscrição por URI.
+No Native Lab, o cliente C++ assinou um recurso, recebeu a notificação e
+removeu a assinatura em uma sessão do SDK TypeScript oficial 1.32.2.
+Tasks podem usar o `TaskStore` em memória ou um provedor
+`TaskStorage` do host. O provedor implementa o lifecycle e as verificações
+de acesso por ID. O dispatcher preserva a validação dos envelopes MCP.
+Os servidores HTTP e stdio limitam o tamanho de cada resposta. HTTP também
+limita operações POST concorrentes e permite configurar a profundidade do
+JSON de entrada. No cliente, a busca paginada de `bind` compartilha o prazo e
+o orçamento de bytes entre páginas. [Opções e limites dos transportes](../README.md).
+
+## Evidências da rodada atual
+
+| Revisão | Servidor | Cliente |
+| --- | --- | --- |
+| 2025-11-25 | 30 cenários obrigatórios, sem exceções no baseline | 18 cenários obrigatórios, sem exceções no baseline |
+| 2026-07-28 | 37 cenários obrigatórios, com dois avisos conhecidos de MRTR | 32 cenários obrigatórios, com dois checks de handshake legado ignorados pelo runner |
+
+O runner oficial executa as quatro combinações em loopback. Os testes
+C++ e o gate HTTP complementar exercitam as retomadas MRTR com o estado
+emitido pelo servidor. O gate confirma a solicitação da resposta ausente,
+o descarte de chaves extras e a rejeição de replay. As exceções do runner
+oficial são registradas por papel e gravidade.
+[Baselines e procedimento](../tests/conformance/README.md) ·
+[Testes de protocolo](../tests/protocol_tests.cpp) ·
+[Testes HTTP](../tests/http_session_tests.cpp).
+
+A distribuição estática e compartilhada de mTLS foi validada localmente
+no Linux com consumidores externos. A execução do novo job MSVC na árvore
+atual ainda depende do runner hospedado. MCP Apps já tem publicação e
+leitura de resources `ui://`, associação de tools e descoberta pelo cliente
+C++. O exemplo foi exercitado no host de referência em loopback.
+A multiplexação stdio por descritores é opt-in. [Empacotamento](PACKAGING.md).
+
+## Critérios da rodada de maturidade
+
+| Critério | Evidência na árvore atual | Limite de validação |
+| --- | --- | --- |
+| G0.1–G0.2. Baseline, matriz por revisão e gates | [Workflow de conformidade](../.github/workflows/conformance.yml), [baseline por papel e revisão](../tests/conformance/README.md), [gates de sanitizers e Conan](../.github/workflows/ci.yml) e [execuções locais](VALIDATION.md). | Os relatórios oficiais mantêm dois avisos conhecidos e dois checks ignorados em 2026-07-28. |
+| G0.3–G0.4. Lifecycle e documentação | [Testes de Tasks, pool stdio e falha de escrita](../tests/protocol_tests.cpp), matriz acima e [contratos de integração](DESIGN.md). | O cancelamento de handlers em execução é cooperativo. |
+| G1.1–G1.7. Modificadores e argumentos | [Composição](../include/mcp/configuration.hpp), [API cliente](../include/mcp/client.hpp), [parâmetros dinâmicos](../include/mcp/arguments.hpp), [testes de módulo](../tests/module_tests.cpp) e [precedência e exemplos](../README.md). | A API de cache expõe hints ao consumidor, que controla retenção e reuso de resultados. |
+| G2.1–G2.4. Implantação, identidade e mTLS | [Políticas e testes HTTP](../tests/http_session_tests.cpp), [testes TLS](../tests/http_mtls_tests.cpp), [admissão por identidade em stdio e no dispatcher](../tests/protocol_tests.cpp) e [exports e Conan](PACKAGING.md). | O host autentica a origem nos transportes próprios e configura o listener ou proxy. |
+| G3.1–G3.4. OAuth cliente e resource server | [Opções e providers](../include/mcp/http_oauth.hpp), [testes de discovery, PKCE, registro e cache](../tests/http_session_tests.cpp) e [cenários de conformidade](../tests/conformance/README.md). | O host fornece o verificador JWT/JWKS ou de introspecção e o armazenamento das credenciais. |
+| G4.1–G4.2. Execução, deadlines e shutdown | [Testes de admissão, executor, cancelamento e fechamento](../tests/protocol_tests.cpp) e [multiplexação validada no Native Lab](VALIDATION.md). | Conexões HTTP independentes executam em paralelo. A multiplexação no mesmo par de pipes usa stdio por descritores. |
+| MCP Apps, Tasks e interoperabilidade | [Exemplo com host independente](../examples/mcp_apps/README.md), [testes de Tasks](../tests/protocol_tests.cpp), [SDK Python](../tests/python_sdk.py) e [SDK TypeScript](../tests/typescript_sdk.mjs). | O exemplo de navegador foi validado com MCP 2025-11-25. A negociação e o fallback C++ foram testados nas duas revisões. |
+
+MSVC hospedado e o consumidor Qt/MinGW foram adiados nesta rodada.
+As validações MinGW sob Wine da tabela de evidências usam executáveis
+de protocolo e consumidores sem Qt.
 
 ## Auditoria anterior do objetivo static-first
 

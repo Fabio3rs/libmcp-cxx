@@ -1,0 +1,50 @@
+--- a/examples/basic-host/src/implementation.ts
++++ b/examples/basic-host/src/implementation.ts
+@@ -10 +10 @@
+-const SANDBOX_PROXY_BASE_URL = "http://localhost:8081/sandbox.html";
++const SANDBOX_PROXY_BASE_URL = "http://127.0.0.1:8081/sandbox.html";
+@@ -45 +45,3 @@
+-    const client = new Client(IMPLEMENTATION);
++    const client = new Client(IMPLEMENTATION, { capabilities: {
++      extensions: {"io.modelcontextprotocol/ui": {mimeTypes: [RESOURCE_MIME_TYPE]}}
++    } });
+@@ -55 +57,3 @@
+-    const client = new Client(IMPLEMENTATION);
++    const client = new Client(IMPLEMENTATION, { capabilities: {
++      extensions: {"io.modelcontextprotocol/ui": {mimeTypes: [RESOURCE_MIME_TYPE]}}
++    } });
+--- a/examples/basic-host/src/sandbox.ts
++++ b/examples/basic-host/src/sandbox.ts
+@@ -2 +2 @@
+-import { buildAllowAttribute } from "../../../dist/src/app-bridge";
++import { buildAllowAttribute } from "../../../src/app-bridge";
+--- a/examples/basic-host/vite.config.ts
++++ b/examples/basic-host/vite.config.ts
+@@ -12,0 +13,3 @@
++  resolve: { alias: {
++    "@modelcontextprotocol/ext-apps/app-bridge": new URL("../../src/app-bridge.ts", import.meta.url).pathname,
++  } },
+--- a/examples/basic-host/serve.ts
++++ b/examples/basic-host/serve.ts
+@@ -1 +1 @@
+-#!/usr/bin/env npx tsx
++import { request } from "node:http";
+@@ -31,0 +32,12 @@
++hostApp.all("/mcp", (incoming, outgoing) => {
++  const upstream = new URL(process.env.MCP_CPP_ENDPOINT!);
++  const headers = {...incoming.headers, host: upstream.host};
++  delete headers.origin;
++  const forward = request(upstream, { method: incoming.method, headers }, response => {
++    outgoing.writeHead(response.statusCode ?? 502, response.headers);
++    response.pipe(outgoing);
++  });
++  forward.on("error", () => outgoing.destroy());
++  outgoing.on("close", () => forward.destroy());
++  incoming.pipe(forward);
++});
+@@ -133 +145 @@
+-hostApp.listen(HOST_PORT, (err) => {
++hostApp.listen(HOST_PORT, "127.0.0.1", (err) => {
+@@ -141 +153 @@
+-sandboxApp.listen(SANDBOX_PORT, (err) => {
++sandboxApp.listen(SANDBOX_PORT, "127.0.0.1", (err) => {

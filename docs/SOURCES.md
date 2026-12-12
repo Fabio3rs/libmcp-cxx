@@ -31,6 +31,38 @@ resultado desconhecido. [SDK Python v2.3.0](https://github.com/modelcontextproto
 [versionamento](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
 [cenários oficiais de conformance v0.1.16](https://github.com/modelcontextprotocol/conformance/tree/21a9a2febd7100d7c17ac1021ee7f2ed9f66a1e0).
 
+O SDK oficial C# v2.3.0, no commit `9a32782`, é uma referência de
+interoperabilidade para a descoberta moderna. A release documenta que
+`server/discover` pode omitir a identidade do servidor em MCP 2026-07-28.
+O cliente C++ aceita a descoberta sem esse metadado e desconsidera
+identificações protocoladas ao tomar decisões de autorização.
+[SDK C# v2.3.0](https://github.com/modelcontextprotocol/csharp-sdk/releases/tag/v2.3.0).
+
+## MCP Apps
+
+O G11 usa a revisão estável `2026-01-26` da extensão
+`io.modelcontextprotocol/ui`, publicada no commit
+`298e884ec3f02daba085acdb02042d73bd00b355` de `ext-apps`.
+[Especificação fixada](https://github.com/modelcontextprotocol/ext-apps/blob/298e884ec3f02daba085acdb02042d73bd00b355/specification/2026-01-26/apps.mdx).
+
+| Revisão MCP | Anúncio do cliente | Descoberta do servidor |
+| --- | --- | --- |
+| 2025-11-25 | `capabilities.extensions` na requisição `initialize` | `capabilities.extensions` no resultado de `initialize` |
+| 2026-07-28 | `extensions` em `params._meta["io.modelcontextprotocol/clientCapabilities"]` por requisição | `capabilities.extensions` em `server/discover` |
+
+Os descritores da extensão e os assets permanecem os da revisão estável.
+Na revisão MCP moderna, o SDK aplica a negociação de extensões por
+requisição. [Extensões no SDK TypeScript](https://ts.sdk.modelcontextprotocol.io/v2/advanced/extensions.html).
+
+O teste de integração deve abrir o exemplo HTML/JavaScript num host
+independente, como o `basic-host` de `ext-apps`. O servidor C++ publica
+assets fornecidos pela aplicação como resources `ui://` com MIME
+`text/html;profile=mcp-app`. O SDK encaminha os descritores e usa as
+políticas MCP para autorizar o acesso. O host aplica sandbox, CSP e
+permissões do renderer. O fallback textual e estruturado deve ser
+exercitado com um cliente sem a capability de Apps.
+[Host de referência](https://github.com/modelcontextprotocol/ext-apps/tree/main/examples/basic-host).
+
 ## Prompts no SDK Python 2.3.0
 
 A comparação usou os fontes distribuídos com o pacote Python 2.3.0 do

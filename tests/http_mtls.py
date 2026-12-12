@@ -23,6 +23,7 @@ def main(openssl, fixture):
 
         for name, ca, days, san in (
             ("server", "trusted", 3653, "IP:127.0.0.1"),
+            ("server-wrong-host", "trusted", 3653, "IP:127.0.0.2"),
             ("alice", "trusted", 3653, "URI:urn:mcp-test:alice"),
             ("rotated", "trusted", 3653, "URI:urn:mcp-test:alice"),
             ("bob", "trusted", 3653, "URI:urn:mcp-test:bob"),
@@ -31,7 +32,7 @@ def main(openssl, fixture):
         ):
             run("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj",
                 f"/CN={name}", "-keyout", f"{name}.key", "-out", f"{name}.csr")
-            purpose = "serverAuth" if name == "server" else "clientAuth"
+            purpose = "serverAuth" if name.startswith("server") else "clientAuth"
             (root / "leaf.ext").write_text(
                 f"basicConstraints=critical,CA:FALSE\n"
                 f"extendedKeyUsage={purpose}\nsubjectAltName={san}\n",

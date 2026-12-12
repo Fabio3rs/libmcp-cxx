@@ -1,6 +1,7 @@
 #include <mcp/tasks.hpp>
 
 #include "random_id.hpp"
+#include "protocol_messages.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -51,10 +52,36 @@ std::string timestamp() {
     return std::move(iso).str();
 }
 
+bool valid_task_input_request(std::string_view key, const Json &request) {
+    namespace protocol = detail::protocol;
+    const auto *method = protocol::read_string(request, "method");
+    if (key.empty() || !method || method->empty()) {
+        return false;
+    }
+    if (*method == "roots/list") {
+        return protocol::read_roots_request(std::string(key), request).has_value();
+    }
+    const auto params = request.find("params");
+    if (params == request.end() || !params->is_object()) {
+        return false;
+    }
+    if (*method == "sampling/createMessage") {
+        return protocol::valid_sampling_params(*params);
+    }
+    if (*method == "elicitation/create") {
+        if (const auto mode = params->find("mode");
+            mode != params->end() && *mode == "url") {
+            return protocol::read_url_elicitation(std::string(key), request).has_value();
+        }
+        return protocol::read_form_elicitation(std::string(key), request).has_value();
+    }
+    return true;
+}
+
 } // namespace
 
 std::string detail::random_id() {
-    constexpr std::size_t id_bits = 256;
+    constexpr std::size_t id_bits = detail::random_id_hex_size * 4;
     std::array<std::uint32_t,
                id_bits / std::numeric_limits<std::uint32_t>::digits>
         words{};
@@ -91,7 +118,7 @@ std::string detail::random_id() {
     return id;
 }
 
-struct TaskHandle::State {
+struct TaskHandle::State final : TaskExecution {
     State(std::string id, std::chrono::milliseconds ttl)
         : expires(Clock::now() + ttl) {
         const auto created = timestamp();
@@ -102,8 +129,20 @@ struct TaskHandle::State {
         };
     }
 
+    std::stop_token stop_token() const override { return stop.get_token(); }
+
+    Json snapshot() const override {
+        std::scoped_lock lock(mutex);
+        return wire;
+    }
+
+    bool complete(Json result) override;
+    bool fail(int code, std::string message) override;
+    bool request_input(std::string key, Json request) override;
+    std::optional<Json> take_response(std::string_view key) override;
+
     bool active() const {
-        return Clock::now() < expires &&
+        return !closed && Clock::now() < expires &&
                (wire.at("status") == "working" ||
                 wire.at("status") == "input_required");
     }
@@ -119,73 +158,125 @@ struct TaskHandle::State {
     std::vector<std::string> required_scopes;
     std::string issuer;
     std::string subject;
+    bool has_identity = false;
     mutable std::mutex mutex;
     Clock::time_point expires;
+    bool closed = false;
     std::stop_source stop;
     Json wire;
     Json responses = Json::object();
     std::set<std::string, std::less<>> issued_keys;
 };
 
+TaskHandle::TaskHandle(std::shared_ptr<TaskExecution> execution)
+    : execution_(std::move(execution)) {
+    if (!execution_) {
+        throw std::invalid_argument("Task handle requires an execution provider");
+    }
+}
+
 std::stop_token TaskHandle::stop_token() const {
-    return state_->stop.get_token();
+    return execution_->stop_token();
+}
+
+Json TaskHandle::snapshot() const {
+    return execution_->snapshot();
 }
 
 bool TaskHandle::complete(const ToolResult &result) const {
     auto payload = result.json();
     payload.emplace("resultType", "complete");
-    std::scoped_lock lock(state_->mutex);
-    if (!state_->active()) {
-        return false;
-    }
-    state_->wire.emplace("result", std::move(payload));
-    state_->transition("completed");
-    return true;
+    return execution_->complete(std::move(payload));
 }
 
 bool TaskHandle::fail(int code, std::string message) const {
-    std::scoped_lock lock(state_->mutex);
-    if (!state_->active()) {
+    return execution_->fail(code, std::move(message));
+}
+
+bool valid_task_input_response(const Json &request, const Json &response) {
+    if (!response.is_object() || !valid_task_input_request("task-input", request)) {
         return false;
     }
-    state_->wire.emplace("error",
-                         Json{{"code", code}, {"message", std::move(message)}});
-    state_->transition("failed");
-    return true;
+    const auto &method = request.at("method");
+    return (method != "roots/list" && method != "sampling/createMessage" &&
+            method != "elicitation/create") ||
+           detail::protocol::valid_input_answer(request, response);
+}
+
+bool TaskHandle::request_input(TaskInputRequest request) const {
+    InputRequired input;
+    std::visit([&]<class T>(T &value) {
+        if constexpr (std::same_as<T, FormElicitation>) {
+            input.forms.emplace_back(std::move(value));
+        } else if constexpr (std::same_as<T, UrlElicitation>) {
+            input.urls.emplace_back(std::move(value));
+        } else if constexpr (std::same_as<T, RootsRequest>) {
+            input.roots.emplace_back(std::move(value));
+        } else {
+            input.sampling.emplace_back(std::move(value));
+        }
+    }, request);
+    auto requests = detail::protocol::write_input_requests(input);
+    auto entry = requests.begin();
+    return execution_->request_input(entry.key(), std::move(*entry));
 }
 
 bool TaskHandle::request_input(std::string key, Json request) const {
-    if (key.empty() || !request.is_object() || !request.contains("method") ||
-        !request.at("method").is_string() || !request.contains("params") ||
-        !request.at("params").is_object()) {
-        throw std::invalid_argument(
-            "Task input requires a key, method and params");
+    if (!valid_task_input_request(key, request)) {
+        throw std::invalid_argument("Invalid task input request");
     }
-    std::scoped_lock lock(state_->mutex);
-    if (!state_->active() || !state_->issued_keys.insert(key).second) {
-        return false;
-    }
-    auto &pending =
-        *state_->wire.emplace("inputRequests", Json::object()).first;
-    pending.emplace(key, std::move(request));
-    state_->transition("input_required");
-    return true;
+    return execution_->request_input(std::move(key), std::move(request));
 }
 
 std::optional<Json> TaskHandle::take_response(std::string_view key) const {
-    std::scoped_lock lock(state_->mutex);
-    const auto it = state_->responses.find(key);
-    if (it == state_->responses.end()) {
+    return execution_->take_response(key);
+}
+
+bool TaskHandle::State::complete(Json result) {
+    std::scoped_lock lock(mutex);
+    if (!active()) {
+        return false;
+    }
+    wire.emplace("result", std::move(result));
+    transition("completed");
+    return true;
+}
+
+bool TaskHandle::State::fail(int code, std::string message) {
+    std::scoped_lock lock(mutex);
+    if (!active()) {
+        return false;
+    }
+    wire.emplace("error", Json{{"code", code}, {"message", std::move(message)}});
+    transition("failed");
+    return true;
+}
+
+bool TaskHandle::State::request_input(std::string key, Json request) {
+    std::scoped_lock lock(mutex);
+    if (!active() || !issued_keys.insert(key).second) {
+        return false;
+    }
+    auto &pending = *wire.emplace("inputRequests", Json::object()).first;
+    pending.emplace(key, std::move(request));
+    transition("input_required");
+    return true;
+}
+
+std::optional<Json> TaskHandle::State::take_response(std::string_view key) {
+    std::scoped_lock lock(mutex);
+    const auto it = responses.find(key);
+    if (it == responses.end()) {
         return std::nullopt;
     }
     auto response = std::move(*it);
-    state_->responses.erase(it);
+    responses.erase(it);
     return response;
 }
 
 struct TaskStore::Impl {
     std::mutex mutex;
-    std::map<std::string, TaskHandle> entries;
+    std::map<std::string, std::shared_ptr<TaskHandle::State>> entries;
     const std::size_t capacity;
     const std::chrono::milliseconds ttl;
 
@@ -196,17 +287,16 @@ struct TaskStore::Impl {
     std::jthread expiry_worker;
     bool closing = false;
 
-    std::optional<TaskHandle> extract_expired(Clock::time_point now) {
+    std::shared_ptr<TaskHandle::State> extract_expired(Clock::time_point now) {
         for (auto it = entries.begin(); it != entries.end(); ++it) {
-            if (it->second.state_->expires <= now) {
+            if (it->second->expires <= now) {
                 return std::move(entries.extract(it).mapped());
             }
         }
-        return std::nullopt;
+        return {};
     }
 
-    static void stop_expired(const TaskHandle &task) {
-        auto &state = *task.state_;
+    static void stop_expired(TaskHandle::State &state) {
         {
             std::scoped_lock lock(state.mutex);
             const auto &status = state.wire.at("status");
@@ -232,33 +322,32 @@ struct TaskStore::Impl {
             }
             auto deadline = Clock::time_point::max();
             for (const auto &entry : entries) {
-                deadline = std::min(deadline, entry.second.state_->expires);
+                deadline = std::min(deadline, entry.second->expires);
             }
             // A new entry can have an earlier deadline than all current
             // entries.
             changed.wait_until(lock, stop, deadline, [&] {
                 return std::ranges::any_of(
                     entries, [deadline](const auto &entry) {
-                        return entry.second.state_->expires < deadline;
+                        return entry.second->expires < deadline;
                     });
             });
         }
     }
 
-    std::optional<TaskHandle> lookup(const std::string &id,
+    std::shared_ptr<TaskHandle::State> lookup(const std::string &id,
                                      const AuthContext *auth) {
         std::scoped_lock lock(mutex);
         const auto it = entries.find(id);
-        if (it == entries.end() || Clock::now() >= it->second.state_->expires) {
-            return std::nullopt;
+        if (it == entries.end() || Clock::now() >= it->second->expires ||
+            detail::identity_expired(auth)) {
+            return {};
         }
-        const auto &state = *it->second.state_;
-        if (state.issuer !=
-                (auth ? std::string_view(auth->issuer) : std::string_view{}) ||
-            state.subject !=
-                (auth ? std::string_view(auth->subject) : std::string_view{}) ||
+        const auto &state = *it->second;
+        if (state.has_identity != (auth != nullptr) ||
+            (auth && (state.issuer != auth->issuer || state.subject != auth->subject)) ||
             !detail::permits_scopes(auth, state.required_scopes)) {
-            return std::nullopt;
+            return {};
         }
         return it->second;
     }
@@ -280,12 +369,17 @@ TaskStore::~TaskStore() {
     {
         std::scoped_lock lock(impl_->mutex);
         impl_->closing = true;
+        for (const auto &entry : impl_->entries) {
+            auto &state = *entry.second;
+            std::scoped_lock state_lock(state.mutex);
+            state.closed = true;
+        }
     }
     impl_->expiry_worker.request_stop();
     impl_->expiry_worker.join();
     const auto remaining = std::exchange(impl_->entries, {});
     for (const auto &entry : remaining) {
-        entry.second.state_->stop.request_stop();
+        entry.second->stop.request_stop();
     }
 }
 
@@ -312,29 +406,29 @@ TaskHandle TaskStore::create(const AuthContext *auth,
         throw std::runtime_error("Task store is full");
     }
     auto id = detail::random_id();
-    TaskHandle handle(std::make_shared<TaskHandle::State>(id, lifetime));
-    handle.state_->required_scopes = std::move(required_scopes);
+    auto state = std::make_shared<TaskHandle::State>(id, lifetime);
+    state->required_scopes = std::move(required_scopes);
     if (auth) {
-        handle.state_->issuer = auth->issuer;
-        handle.state_->subject = auth->subject;
+        state->has_identity = true;
+        state->issuer = auth->issuer;
+        state->subject = auth->subject;
     }
-    if (!impl_->entries.emplace(std::move(id), handle).second) {
+    if (!impl_->entries.emplace(std::move(id), state).second) {
         throw std::runtime_error("Task identifier collision");
     }
     lock.unlock();
     impl_->changed.notify_one();
-    return handle;
+    return TaskHandle(std::move(state));
 }
 
 Json TaskStore::snapshot(const TaskHandle &handle) const {
-    std::scoped_lock lock(handle.state_->mutex);
-    return handle.state_->wire;
+    return handle.snapshot();
 }
 
 std::optional<Json> TaskStore::get(const std::string &id,
                                    const AuthContext *auth) const {
     if (auto handle = impl_->lookup(id, auth)) {
-        return snapshot(*handle);
+        return handle->snapshot();
     }
     return std::nullopt;
 }
@@ -344,7 +438,7 @@ bool TaskStore::cancel(const std::string &id, const AuthContext *auth) {
     if (!handle) {
         return false;
     }
-    auto &state = *handle->state_;
+    auto &state = *handle;
     {
         std::scoped_lock lock(state.mutex);
         if (!state.active()) {
@@ -370,19 +464,43 @@ bool TaskStore::update(const std::string &id, const Json &responses,
     if (!handle) {
         return false;
     }
-    auto &state = *handle->state_;
+    auto &state = *handle;
     std::scoped_lock lock(state.mutex);
     if (!state.active() || !state.wire.contains("inputRequests")) {
         return true;
     }
     auto &pending = state.wire.at("inputRequests");
+    bool matched = false;
     for (const auto &[key, value] : responses.items()) {
-        if (pending.contains(key)) {
-            state.responses.emplace(key, value);
-            pending.erase(key);
+        const auto request = pending.find(key);
+        if (request != pending.end()) {
+            if (!valid_task_input_response(*request, value)) {
+                return false;
+            }
+            matched = true;
         }
     }
-    state.transition(pending.empty() ? "working" : "input_required");
+    if (!matched) {
+        return true;
+    }
+
+    // Build the new state before publishing either half of the update.
+    auto remaining = pending;
+    auto accepted = state.responses;
+    for (const auto &[key, value] : responses.items()) {
+        if (remaining.erase(key) != 0) {
+            accepted.emplace(key, value);
+        }
+    }
+    Json updated_at = timestamp();
+    Json status = remaining.empty() ? "working" : "input_required";
+    pending.swap(remaining);
+    if (pending.empty()) {
+        state.wire.erase("inputRequests");
+    }
+    state.responses.swap(accepted);
+    state.wire.at("lastUpdatedAt").swap(updated_at);
+    state.wire.at("status").swap(status);
     return true;
 }
 } // namespace mcp

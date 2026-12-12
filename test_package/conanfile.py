@@ -18,6 +18,8 @@ class McpCppTest(ConanFile):
         CMakeDeps(self).generate()
         tc = CMakeToolchain(self)
         tc.variables["TEST_WITH_HTTP"] = bool(self.dependencies["mcp-cpp"].options.with_http)
+        tc.variables["TEST_WITH_HTTP_MTLS"] = bool(
+            self.dependencies["mcp-cpp"].options.with_http_mtls)
         tc.generate()
 
     def build(self):

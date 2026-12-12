@@ -595,9 +595,11 @@ até a conclusão. A thread de leitura processa cancelamentos enquanto as
 operações estão em execução. O padrão é o despacho sequencial.
 
 As mensagens stdio e corpos HTTP têm limite padrão de 1 MiB e a análise JSON
-limita a profundidade em 64. Chaves repetidas são rejeitadas antes do despacho.
-Não há limite geral de tamanho de resposta nem timeout de callback. São lacunas
-concretas para a próxima etapa do SDK.
+limita a profundidade em 64 por padrão. Chaves repetidas são rejeitadas antes
+do despacho. Os dois transportes têm um orçamento configurável por resposta.
+No HTTP, o orçamento também cobre o enquadramento de cada evento SSE e
+há um limite de operações POST em execução por transporte. O cancelamento de
+callbacks em execução é cooperativo.
 
 No HTTP, o estado vive em memória. O TTL mede inatividade a partir da
 conclusão do último POST da sessão, inclusive quando uma chamada dura
@@ -609,8 +611,10 @@ O exemplo é local e opera sem autenticação.
 [BCryptGenRandom](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom) ·
 [arc4random_buf no macOS](https://keith.github.io/xcode-man-pages/arc4random.3.html)
 
-Para uso remoto, autenticação, política de acesso, TLS e limites
-por cliente precisam de implementação e testes próprios.
+O modo remoto exige opt-in, autenticação, allowlist de Host e TLS direto
+ou terminação por proxy confiável. O SDK aplica as verificações do endpoint.
+O host administra o listener e a configuração do proxy. O limite de operações
+POST é por transporte, e a aplicação pode aplicar cotas por identidade.
 
 ## Próximas decisões antes da extração definitiva
 
