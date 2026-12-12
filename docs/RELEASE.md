@@ -36,17 +36,26 @@ A API e a ABI podem mudar durante a fase experimental.
 
 ## Prontidão e pontos em aberto
 
-O baseline hospedado aprovou os 14 jobs, incluindo MSVC e Qt/MinGW.
-A revisão publicada `966d58c` aprovou os 14 jobs da matriz, incluindo
-WinLibs, MSVC, Qt/MinGW e macOS.
-[CI principal](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/49020114681).
-O workflow de conformidade passou os baselines fixados e a
-interoperabilidade com o SDK TypeScript.
-[Conformidade](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/49020114657).
-Há evidência local posterior para o prefixo MSVC relocado, os pacotes
-binários extraídos, a compilação WinLibs e a conformidade nas duas
-revisões. O suporte Qt validado no Windows usa MSYS2 UCRT64. A build
-WinLibs via LLVMUP foi exercitada separadamente.
+A revisão `b8cc665` passou nos 14 jobs da matriz hospedada, incluindo
+WinLibs, MSVC, Qt/MinGW e macOS. MSVC e WinLibs passaram 119 testes
+cada e verificaram consumidores externos com o prefixo relocado e o
+pacote ZIP extraído. Os arquivos-fonte TGZ e ZIP passaram 111 testes
+cada no job Linux HTTP. Esse job também executou consumidores CMake e
+pkg-config com o prefixo relocado e com os dois pacotes binários extraídos.
+O artefato `mcp-cpp-linux-http` contém os quatro arquivos. Nos downloads,
+TGZ e ZIP continham os mesmos arquivos de fontes e os mesmos arquivos
+binários, respectivamente. Os dois pacotes de fontes conferiram com as
+185 entradas do manifesto de `b8cc665`.
+No Native Lab, GCC 14 também compilou e executou os consumidores CMake
+e pkg-config a partir de cada pacote binário baixado do CI.
+[CI principal e artefatos](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/49024032768).
+
+A conformidade aprovou os baselines fixados, os testes complementares
+e a interoperabilidade com o SDK TypeScript.
+[Conformidade](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/49024032717).
+
+O suporte Qt validado no Windows usa MSYS2 UCRT64. A build WinLibs
+via LLVMUP foi exercitada separadamente.
 [Evidências e configurações](VALIDATION.md).
 
 - **Falha histórica sem causa determinada.** O crash de heap no Windows
@@ -65,14 +74,16 @@ WinLibs via LLVMUP foi exercitada separadamente.
   ou `ValidationError`, pois as classes agora guardam o caminho do codec.
   [Empacotamento e ABI](PACKAGING.md).
 
-A evidência atual sustenta a preparação da distribuição experimental.
-A tag deve apontar para a revisão que passar a matriz hospedada e a
-conformidade após a incorporação das alterações. Antes de publicar, conferir
-o manifesto dos arquivos de fontes e executar o consumidor externo com o
-prefixo relocado e os pacotes binários TGZ e ZIP.
+- **Extensões OAuth opcionais.** O relatório do runner ainda contém falhas
+  em Client Credentials, DPoP, WIF e enterprise-managed authorization.
+  Esses cenários ficam fora da pontuação obrigatória da revisão moderna.
+  [Log de conformidade](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/49024032717).
+- **Extensibilidade avaliada.** Registry com substituição e remoção,
+  providers de cache e de continuações e integração avançada com
+  corrotinas dependem de contratos descritos no desenho do SDK.
+  [Decisões de arquitetura](DESIGN.md).
 
-O worktree de consolidação tem validação local em Linux e na VM Windows.
-As medições e os testes locais cobrem os snapshots de código indicados
-nos relatórios. A divisão posterior dos testes de protocolo e tipagem
-foi validada localmente e ainda precisa passar pela matriz hospedada
-se fizer parte da revisão marcada para distribuição.
+A matriz hospedada e a conformidade qualificam `b8cc665` como
+candidato a `0.1.0-alpha.1`. Na revisão escolhida para a tag, conferir
+o manifesto de fontes e executar o consumidor externo com o prefixo
+relocado e os pacotes binários TGZ e ZIP.

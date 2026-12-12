@@ -299,7 +299,8 @@ if(MCP_BUILD_TESTS)
         finite_event_stream incremental_progress server_response_budget
         post_admission subscriptions legacy_resource_subscriptions
         cpp_subscription_client catalog_routing_cache catalog_request_context
-        legacy_reverse_input legacy_reverse_input_stream legacy_reconnect_limit)
+        legacy_reverse_input legacy_reverse_input_stream legacy_reconnect_limit
+        oauth_metadata_discovery oauth_code_flow oauth_client_registration)
       add_test(NAME http_${scenario} COMMAND mcp_http_session_tests ${scenario})
       set_tests_properties(http_${scenario} PROPERTIES TIMEOUT 15)
     endforeach()

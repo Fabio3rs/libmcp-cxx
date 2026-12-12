@@ -2158,6 +2158,11 @@ void test_cpp_subscription_client() {
 int main(int argc, char **argv) {
     using namespace std::chrono_literals;
     try {
+        constexpr std::pair<std::string_view, void (*)()> oauth_scenarios[] = {
+            {"oauth_metadata_discovery", test_oauth_metadata_discovery},
+            {"oauth_code_flow", test_oauth_code_flow},
+            {"oauth_client_registration", test_oauth_client_registration},
+        };
         if (argc > 1) {
             constexpr std::pair<std::string_view, void (*)()> scenarios[] = {
                 {"finite_event_stream", test_finite_event_stream},
@@ -2203,11 +2208,17 @@ int main(int argc, char **argv) {
                     return 0;
                 }
             }
+            for (const auto &[name, run] : oauth_scenarios) {
+                if (name == requested) {
+                    run();
+                    return 0;
+                }
+            }
             throw std::invalid_argument("Unknown HTTP test scenario");
         }
-        test_oauth_metadata_discovery();
-        test_oauth_code_flow();
-        test_oauth_client_registration();
+        for (const auto &scenario : oauth_scenarios) {
+            scenario.second();
+        }
         auto server = std::make_shared<mcp::Server>("session-ttl", "1");
         server->add_tool<AsyncNumber>(
             [](AsyncInput input) { return input.value + 1; });

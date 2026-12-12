@@ -175,6 +175,11 @@ gates complementares.
 
 ## OAuth com provedor independente
 
+O CTest também oferece três casos independentes com fixtures locais,
+`http_oauth_metadata_discovery`, `http_oauth_code_flow` e
+`http_oauth_client_registration`. Com GCC 14 no Native Lab, os três
+passaram junto com `http_session_idle_timeout` e `http_sse_lifecycle`.
+
 No Native Lab, o cliente C++ com OpenSSL 3 completou três execuções
 HTTPS com `oidc-provider` 9.16.1 e Node 24.22.2. A fixture validou
 discovery, Authorization Code com PKCE S256, Resource Indicators,

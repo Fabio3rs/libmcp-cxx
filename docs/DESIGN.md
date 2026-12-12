@@ -20,8 +20,9 @@ argumentos da tool são payloads de extensão lidos por referência durante o
 dispatch. O handshake legacy anuncia 2025-11-25 e a descoberta moderna anuncia as duas revisões. O registro
 mantém descritores e anotações de tools em C++. A listagem serializa esses
 descritores na fronteira e preserva os schemas JSON, inclusive extensões de
-schemas fornecidos por consumidores. O servidor anuncia a lista completa e
-rejeita cursores, pois não emite tokens de paginação. O resultado de uma
+schemas fornecidos por consumidores. Tools, resources, Resource Templates e
+prompts usam paginação por itens e bytes. Quando há mais entradas, o servidor
+emite um cursor opaco vinculado ao contexto da listagem. O resultado de uma
 tool carrega itens de texto, imagem, áudio, links e recursos incorporados
 como tipos C++. Recursos incorporados distinguem texto e blob. As anotações
 e os ícones são tipados, e `_meta` aceita objetos JSON para extensões. O servidor serializa
@@ -728,18 +729,6 @@ O modo remoto exige opt-in, autenticação, allowlist de Host e TLS direto
 ou terminação por proxy confiável. O SDK aplica as verificações do endpoint.
 O host administra o listener e a configuração do proxy. O limite de operações
 POST é por transporte, e a aplicação pode aplicar cotas por identidade.
-
-## Próximas decisões antes da extração definitiva
-
-1. Consolidar a API de descritores e de erros com um consumidor real do etl2md.
-2. Definir executor, cancelamento, contexto de chamada e limites de resposta.
-3. Escolher se JSON continua na API pública ou recebe uma fronteira própria de ABI.
-4. Validar os contratos de resources e prompts do servidor com uma aplicação consumidora.
-5. Escolher o contrato de módulos e manifests junto ao cxx_execute, distribuindo
-   fontes de interface quando suportadas e sem presumir BMIs portáveis.
-6. Montar CI Linux/Windows/macOS e a matriz das opções de backend.
-7. Definir nome, licença e canais de publicação finais; a receita local e os
-   arquivos CMake/pc servem de ponto de partida verificável.
 
 ## Cliente MCP
 
