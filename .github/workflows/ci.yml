@@ -85,7 +85,7 @@ jobs:
             cmake --build "$unpacked/build" --parallel 2
             ctest --test-dir "$unpacked/build" --output-on-failure
           done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mcp-cpp-linux-${{ matrix.variant }}
           path: |
@@ -258,7 +258,7 @@ jobs:
           export CXX="$(command -v g++-14)"
           "$CXX" --version
           python scripts/verify.py --http --shared --build-dir build/ci-portable --archives-dir build/packages
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mcp-cpp-${{ matrix.os }}
           path: |
