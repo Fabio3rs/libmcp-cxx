@@ -3,6 +3,7 @@
 #include <mcp/api.hpp>
 #include <mcp/configuration.hpp>
 #include <mcp/detail/move_only_function.hpp>
+#include <mcp/expected_traits.hpp>
 #include <mcp/protocol.hpp>
 #include <mcp/tool.hpp>
 
@@ -26,6 +27,10 @@
 #include <vector>
 
 namespace mcp {
+namespace detail {
+class DeadlineScheduler;
+}
+
 
 // Return true after accepting work. A rejected submission must not run it.
 // Accepted work may run inline or be queued by the host.
@@ -33,6 +38,20 @@ using ClientExecutor = std::function<bool(std::function<void()>)>;
 
 template <class Result>
 using CallOutcome = std::variant<Result, std::exception_ptr>;
+
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+// Consume a completion without scheduling work or rethrowing its exception.
+template <class Result>
+    requires std::constructible_from<Result, Result &&>
+[[nodiscard]] std::expected<Result, std::exception_ptr>
+call_outcome_as_expected(CallOutcome<Result> &&outcome) {
+    if (auto *value = std::get_if<0>(&outcome)) {
+        return std::expected<Result, std::exception_ptr>(
+            std::in_place, std::move(*value));
+    }
+    return std::unexpected(std::get<1>(std::move(outcome)));
+}
+#endif
 
 struct SubscriptionFilter {
     bool tools_list_changed = false;
@@ -349,6 +368,8 @@ class MCP_CORE_API CallError : public std::runtime_error {
     };
     CallError(Kind kind, std::string message,
               std::optional<std::int64_t> code = {}, Json data = nullptr);
+    CallError(Kind kind, std::string message,
+              std::optional<std::int64_t> code, Json data, std::string path);
 
     [[nodiscard]] Kind kind() const noexcept { return kind_; }
     [[nodiscard]] std::optional<std::int64_t> code() const noexcept {
@@ -356,6 +377,8 @@ class MCP_CORE_API CallError : public std::runtime_error {
     }
     // Structured domain error details explicitly published by the peer.
     [[nodiscard]] std::optional<ToolErrorDetails> tool_error_details() const;
+    // Codec diagnostic or peer-supplied domain path, using the original notation.
+    [[nodiscard]] std::optional<std::string> error_path() const;
     [[nodiscard]] const Json &data() const noexcept MCP_LIFETIME_BOUND {
         return data_;
     }
@@ -364,6 +387,7 @@ class MCP_CORE_API CallError : public std::runtime_error {
     Kind kind_;
     std::optional<std::int64_t> code_;
     Json data_;
+    std::string path_;
 };
 
 struct RemoteTool {
@@ -1144,7 +1168,7 @@ class MCP_CORE_API Client {
             }
         } catch (const ValidationError &error) {
             throw CallError(CallError::Kind::invalid_result, error.what(), {},
-                            std::move(response));
+                            std::move(response), error.path());
         } catch (const Json::exception &error) {
             throw CallError(CallError::Kind::invalid_result, error.what(), {},
                             std::move(response));
@@ -1283,6 +1307,7 @@ class MCP_CORE_API Client {
         std::condition_variable changed;
         std::stop_source stop;
         std::size_t active = 0;
+        std::shared_ptr<detail::DeadlineScheduler> deadlines;
         void release();
     };
     std::shared_ptr<AsyncState> async_ = std::make_shared<AsyncState>();

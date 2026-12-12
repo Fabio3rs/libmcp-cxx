@@ -1,0 +1,22 @@
+{
+  "name": "inspect_assembly",
+  "inputSchema": {
+    "type": "object",
+    "required": ["selection"],
+    "additionalProperties": false,
+    "properties": {
+      "selection": {
+        "type": "object",
+        "required": ["partIds", "coordinateSystem"],
+        "properties": {
+          "partIds": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1}
+          },
+          "coordinateSystem": {"enum": ["assembly", "part"]}
+        }
+      }
+    }
+  }
+}

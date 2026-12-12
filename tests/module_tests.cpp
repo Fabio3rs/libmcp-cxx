@@ -13,6 +13,16 @@
 
 import mcp;
 
+static_assert([] {
+    struct Configuration {
+        unsigned size = 2;
+    };
+    auto configuration = mcp::compose_configuration<Configuration>(
+        [](Configuration &config) { config.size += 3; });
+    mcp::apply_modifiers(configuration, [](Configuration &config) { config.size *= 2; });
+    return configuration.size == 10;
+}());
+
 static_assert(mcp::CallModifier<mcp::call_args::Timeout>);
 static_assert(mcp::CallModifier<mcp::call_args::Deadline>);
 static_assert(mcp::CallModifier<mcp::call_args::StopToken>);
@@ -21,12 +31,33 @@ static_assert(mcp::CallModifier<mcp::call_args::Trace>);
 static_assert(std::same_as<decltype(mcp::read_cache_hint(mcp::Json{})),
                            std::optional<mcp::CacheHint>>);
 static_assert(std::derived_from<mcp::TaskStore, mcp::TaskStorage>);
+static_assert(requires(const mcp::CallError &error) {
+    { error.error_path() } -> std::same_as<std::optional<std::string>>;
+});
+static_assert(requires(const mcp::TaskHandle &task, const mcp::ToolResult &result) {
+    { task.complete_with_status(result) } -> std::same_as<mcp::TaskCompletionStatus>;
+});
+static_assert(requires(mcp::Server &server) {
+    server.set_input_continuation_limits([](mcp::InputContinuationLimits &limits) {
+        limits.max_rounds = 2;
+    });
+});
 static_assert(std::constructible_from<mcp::TaskInputRequest, mcp::FormElicitation>);
 static_assert(std::invocable<mcp::RequestObserver, const mcp::RequestObservation &>);
 static_assert(mcp::CallModifier<mcp::call_args::MaxResponseSize>);
 static_assert(mcp::CallModifier<mcp::call_args::OnNotification>);
 static_assert(mcp::CallModifier<mcp::call_args::RequestCapabilities>);
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+static_assert(requires(mcp::CallOutcome<int> outcome) {
+    { mcp::call_outcome_as_expected(std::move(outcome)) }
+        -> std::same_as<std::expected<int, std::exception_ptr>>;
+});
+#endif
 static_assert(mcp::ToolModifier<mcp::tool_args::ReadOnly>);
+static_assert(requires {
+    { mcp::result(mcp::Structured{42}, mcp::TextContent{"note"}) }
+        -> std::same_as<mcp::MultimodalResult<int>>;
+});
 static_assert(mcp::ToolModifier<mcp::apps::ToolUi>);
 static_assert(mcp::ToolModifier<mcp::tool_args::RequireScope>);
 static_assert(mcp::OperationScopeModifier<mcp::tool_args::RequireScope>);
@@ -37,6 +68,7 @@ static_assert(mcp::StdioModifier<mcp::stdio_args::Authorize>);
 static_assert(mcp::StdioModifier<mcp::stdio_args::MaxMessageBytes>);
 static_assert(mcp::StdioModifier<mcp::stdio_args::MaxParallelClientRequests>);
 static_assert(mcp::StdioModifier<mcp::stdio_args::Executor>);
+static_assert(mcp::StdioModifier<mcp::stdio_args::ObserveRequests>);
 static_assert(mcp::SubscriptionModifier<mcp::subscription_args::MaxResourceUris>);
 static_assert(mcp::TaskStoreModifier<mcp::task_store_args::Ttl>);
 

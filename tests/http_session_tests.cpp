@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -2157,7 +2158,7 @@ void test_cpp_subscription_client() {
 int main(int argc, char **argv) {
     using namespace std::chrono_literals;
     try {
-        if (argc == 2) {
+        if (argc > 1) {
             constexpr std::pair<std::string_view, void (*)()> scenarios[] = {
                 {"finite_event_stream", test_finite_event_stream},
                 {"incremental_progress", test_incremental_progress},
@@ -2174,11 +2175,27 @@ int main(int argc, char **argv) {
             };
             const std::string_view requested = argv[1];
             if (requested == "sse") {
-                for (const auto &scenario : scenarios) {
-                    std::cerr << scenario.first << '\n';
-                    scenario.second();
+                int passes = 1;
+                if (argc == 3) {
+                    const std::string_view count = argv[2];
+                    const auto end = count.data() + count.size();
+                    const auto parsed = std::from_chars(count.data(), end, passes);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || passes < 1) {
+                        throw std::invalid_argument("Expected a positive SSE pass count");
+                    }
+                } else if (argc != 2) {
+                    throw std::invalid_argument("Usage: mcp_http_session_tests sse [passes]");
+                }
+                for (int pass = 0; pass < passes; ++pass) {
+                    for (const auto &[name, run] : scenarios) {
+                        std::cerr << "SSE pass " << pass + 1 << ": " << name << '\n';
+                        run();
+                    }
                 }
                 return 0;
+            }
+            if (argc != 2) {
+                throw std::invalid_argument("Expected a single HTTP test scenario");
             }
             for (const auto &[name, run] : scenarios) {
                 if (name == requested) {

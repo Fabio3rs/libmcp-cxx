@@ -8,6 +8,7 @@ module;
 export module mcp;
 
 export namespace mcp {
+using ::mcp::apply_modifiers;
 using ::mcp::AudioContent;
 using ::mcp::AuthContext;
 using ::mcp::BlobResourceContents;
@@ -16,7 +17,11 @@ using ::mcp::CallError;
 using ::mcp::CallModifier;
 using ::mcp::CallOptions;
 using ::mcp::CallOutcome;
+#if defined(__cpp_lib_expected) && __cpp_lib_expected >= 202202L
+using ::mcp::call_outcome_as_expected;
+#endif
 using ::mcp::CatalogLimits;
+using ::mcp::InputContinuationLimits;
 using ::mcp::CatalogModifier;
 using ::mcp::CacheHint;
 using ::mcp::CacheOperation;
@@ -30,6 +35,7 @@ using ::mcp::CompletionArguments;
 using ::mcp::CompletionReference;
 using ::mcp::CompletionRequest;
 using ::mcp::CompletionResult;
+using ::mcp::compose_configuration;
 using ::mcp::ConfigurationModifier;
 using ::mcp::Content;
 using ::mcp::ContentAnnotations;
@@ -51,6 +57,8 @@ using ::mcp::InteractiveResult;
 using ::mcp::Json;
 using ::mcp::make_tool;
 using ::mcp::MultimodalResult;
+using ::mcp::Structured;
+using ::mcp::result;
 using ::mcp::decode_content;
 using ::mcp::decode_resource_contents;
 using ::mcp::multimodal_result;
@@ -103,6 +111,9 @@ using ::mcp::StdioExecutor;
 using ::mcp::StdioAuthorization;
 using ::mcp::StdioModifier;
 using ::mcp::StdioOptions;
+using ::mcp::StdioRequestObservation;
+using ::mcp::StdioRequestObserver;
+using ::mcp::StdioRequestOutcome;
 using ::mcp::SubscriptionAcknowledged;
 using ::mcp::SubscriptionCallback;
 using ::mcp::SubscriptionEnd;
@@ -113,6 +124,7 @@ using ::mcp::SubscriptionModifier;
 using ::mcp::OperationScopeModifier;
 using ::mcp::OperationModifier;
 using ::mcp::TaskExecution;
+using ::mcp::TaskCompletionStatus;
 using ::mcp::TaskHandle;
 using ::mcp::TaskInputRequest;
 using ::mcp::valid_task_input_response;
@@ -265,6 +277,7 @@ using ::mcp::tool_args::Title;
 } // namespace mcp::tool_args
 
 export namespace mcp::stdio_args {
+using ::mcp::stdio_args::ObserveRequests;
 using ::mcp::stdio_args::Authorize;
 using ::mcp::stdio_args::DiscoveryTimeout;
 using ::mcp::stdio_args::LegacyInputTimeout;

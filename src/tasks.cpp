@@ -190,6 +190,7 @@ struct TaskHandle::State final : TaskExecution {
     }
 
     bool complete(Json result) override;
+    TaskCompletionStatus complete_with_status(Json result);
     bool fail(int code, std::string message) override;
     bool request_input(std::string key, Json request) override;
     std::optional<Json> take_response(std::string_view key) override;
@@ -240,9 +241,21 @@ Json TaskHandle::snapshot() const {
 }
 
 bool TaskHandle::complete(const ToolResult &result) const {
+    return complete_with_status(result) == TaskCompletionStatus::completed;
+}
+
+TaskCompletionStatus TaskHandle::complete_with_status(const ToolResult &result) const {
+    if (!result.is_complete_result()) {
+        return TaskCompletionStatus::invalid_result;
+    }
     auto payload = result.json();
     payload.emplace("resultType", "complete");
-    return execution_->complete(std::move(payload));
+    if (auto *state = dynamic_cast<State *>(execution_.get())) {
+        return state->complete_with_status(std::move(payload));
+    }
+    return execution_->complete(std::move(payload))
+               ? TaskCompletionStatus::completed
+               : TaskCompletionStatus::provider_rejected;
 }
 
 bool TaskHandle::fail(int code, std::string message) const {
@@ -289,26 +302,30 @@ std::optional<Json> TaskHandle::take_response(std::string_view key) const {
 }
 
 bool TaskHandle::State::complete(Json result) {
+    return complete_with_status(std::move(result)) == TaskCompletionStatus::completed;
+}
+
+TaskCompletionStatus TaskHandle::State::complete_with_status(Json result) {
     std::scoped_lock lock(mutex);
     if (!active()) {
-        return false;
+        return TaskCompletionStatus::inactive;
     }
     try {
         (void)detail::protocol::bounded_json_size(
             result, budget->options.max_result_bytes);
     } catch (const detail::protocol::ResponseSizeLimit &) {
-        return false;
+        return TaskCompletionStatus::result_limit;
     } catch (const Json::type_error &) {
-        return false;
+        return TaskCompletionStatus::invalid_result;
     }
     auto next = wire;
     next.emplace("result", std::move(result));
     transition(next, "completed");
     if (!reserve(next, responses, issued_key_bytes)) {
-        return false;
+        return TaskCompletionStatus::storage_limit;
     }
     wire.swap(next);
-    return true;
+    return TaskCompletionStatus::completed;
 }
 
 bool TaskHandle::State::fail(int code, std::string message) {
@@ -358,14 +375,25 @@ bool TaskHandle::State::request_input(std::string key, Json request) {
 
 std::optional<Json> TaskHandle::State::take_response(std::string_view key) {
     std::scoped_lock lock(mutex);
-    const auto it = responses.find(key);
-    if (it == responses.end()) {
+    auto &answers = responses.get_ref<Json::object_t &>();
+    const auto it = answers.find(key);
+    if (it == answers.end()) {
         return std::nullopt;
     }
-    auto response = std::move(*it);
-    responses.erase(it);
-    (void)reserve(wire, responses, issued_key_bytes);
-    return response;
+
+    // Transfer the value without copying it and keep the node available for
+    // rollback if measuring the remaining payload fails.
+    auto consumed = answers.extract(it);
+    try {
+        if (reserve(wire, responses, issued_key_bytes)) {
+            return std::move(consumed.mapped());
+        }
+    } catch (...) {
+        answers.insert(std::move(consumed));
+        throw;
+    }
+    answers.insert(std::move(consumed));
+    return std::nullopt;
 }
 
 struct TaskStore::Impl {

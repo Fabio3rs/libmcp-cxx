@@ -30,8 +30,12 @@ int main(int argc, char **argv) {
         mcp::make_tool("convert_temperature", mcp::args("celsius"),
                        [](double celsius) {
                            const double fahrenheit = celsius * 1.8 + 32;
-                           return mcp::multimodal_result(fahrenheit).text(
-                               std::to_string(fahrenheit) + " °F");
+                           return mcp::multimodal_result(fahrenheit)
+                               .text(std::to_string(fahrenheit) + " °F")
+                               .block(mcp::ImageContent{
+                                   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA"
+                                   "C0lEQVR42mP8/x8AAwMCAO+jHuoAAAAASUVORK5CYII=",
+                                   "image/png"});
                        }),
         mcp::tool_args::Description{"Convert Celsius to Fahrenheit"},
         mcp::tool_args::ReadOnly{}, mcp::apps::ToolUi{.resource_uri = uri});

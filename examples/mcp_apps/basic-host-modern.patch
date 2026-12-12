@@ -1,0 +1,89 @@
+--- a/examples/basic-host/src/implementation.ts
++++ b/examples/basic-host/src/implementation.ts
+@@ -1,13 +1,10 @@
+ import { RESOURCE_MIME_TYPE, getToolUiResourceUri, type McpUiSandboxProxyReadyNotification, AppBridge, PostMessageTransport, type McpUiResourceCsp, type McpUiResourcePermissions, buildAllowAttribute, type McpUiUpdateModelContextRequest, type McpUiMessageRequest } from "@modelcontextprotocol/ext-apps/app-bridge";
+-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+-import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
++import { Client, StreamableHTTPClientTransport, type CallToolResult, type Tool } from "@modelcontextprotocol/client";
+ import { getTheme, onThemeChange } from "./theme";
+ import { HOST_STYLE_VARIABLES } from "./host-styles";
+ 
+ 
+-const SANDBOX_PROXY_BASE_URL = "http://127.0.0.1:8081/sandbox.html";
++const SANDBOX_PROXY_BASE_URL = `http://127.0.0.1:${import.meta.env.VITE_MCP_SANDBOX_PORT ?? "8081"}/sandbox.html`;
+ const IMPLEMENTATION = { name: "MCP Apps Host", version: "1.0.0" };
+ 
+ 
+@@ -28,7 +25,7 @@
+ 
+ export async function connectToServer(serverUrl: URL): Promise<ServerInfo> {
+   log.info("Connecting to server:", serverUrl.href);
+-  const client = await connectWithFallback(serverUrl);
++  const client = await connectModern(serverUrl);
+ 
+   const name = client.getServerVersion()?.name ?? serverUrl.href;
+ 
+@@ -39,33 +36,17 @@
+   return { name, client, tools, appHtmlCache: new Map() };
+ }
+ 
+-async function connectWithFallback(serverUrl: URL): Promise<Client> {
+-  // Try Streamable HTTP first (modern transport)
+-  try {
+-    const client = new Client(IMPLEMENTATION, { capabilities: {
+-      extensions: {"io.modelcontextprotocol/ui": {mimeTypes: [RESOURCE_MIME_TYPE]}}
+-    } });
+-    await client.connect(new StreamableHTTPClientTransport(serverUrl));
+-    log.info("Connected via Streamable HTTP transport");
+-    return client;
+-  } catch (streamableError) {
+-    log.info("Streamable HTTP failed:", streamableError);
+-  }
+-
+-  // Fall back to SSE (deprecated but needed for older servers)
+-  try {
+-    const client = new Client(IMPLEMENTATION, { capabilities: {
+-      extensions: {"io.modelcontextprotocol/ui": {mimeTypes: [RESOURCE_MIME_TYPE]}}
+-    } });
+-    await client.connect(new SSEClientTransport(serverUrl));
+-    log.info("Connected via SSE transport");
+-    return client;
+-  } catch (sseError) {
+-    throw new Error(`Could not connect with any transport. SSE error: ${sseError}`);
+-  }
++async function connectModern(serverUrl: URL): Promise<Client> {
++  const client = new Client(IMPLEMENTATION, {
++    versionNegotiation: { mode: { pin: "2026-07-28" } },
++    capabilities: {
++      extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [RESOURCE_MIME_TYPE] } },
++    },
++  });
++  await client.connect(new StreamableHTTPClientTransport(serverUrl));
++  return client;
+ }
+ 
+-
+ interface UiResourceData {
+   html: string;
+   csp?: McpUiResourceCsp;
+@@ -269,7 +250,7 @@
+   options?: AppBridgeOptions,
+ ): AppBridge {
+   const serverCapabilities = serverInfo.client.getServerCapabilities();
+-  const appBridge = new AppBridge(serverInfo.client, IMPLEMENTATION, {
++  const appBridge = new AppBridge(null, IMPLEMENTATION, {
+     openLinks: {},
+     serverTools: serverCapabilities?.tools,
+     serverResources: serverCapabilities?.resources,
+@@ -299,6 +280,9 @@
+   // sending requests immediately after the initialization handshake, so any
+   // handlers registered after connect() might miss early requests.
+ 
++  appBridge.oncalltool = (params) => serverInfo.client.callTool(params);
++  appBridge.onreadresource = (params) => serverInfo.client.readResource(params);
++
+   appBridge.onmessage = async (params, _extra) => {
+     log.info("Message from MCP App:", params);
+     callbacks?.onMessage?.(params);

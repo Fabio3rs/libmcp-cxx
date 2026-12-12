@@ -4,6 +4,7 @@
 #include <mcp/server.hpp>
 #include <mcp/types.hpp>
 
+#include "deadline_scheduler.hpp"
 #include "protocol_messages.hpp"
 #include "schema_compatibility.hpp"
 #include "trace_context.hpp"
@@ -344,6 +345,26 @@ subscription_event(std::string_view method, const Json &params,
     return std::nullopt;
 }
 
+const Json *tool_error_detail(const CallError &error) {
+    if (error.kind() != CallError::Kind::tool) {
+        return nullptr;
+    }
+    const auto meta = error.data().find("_meta");
+    if (meta == error.data().end() || !meta->is_object()) {
+        return nullptr;
+    }
+    const auto detail = meta->find(protocol::tool_error_details_key);
+    if (detail == meta->end() || !detail->is_object()) {
+        return nullptr;
+    }
+    const auto *code = protocol::read_string(*detail, "code");
+    if (!code || code->empty() ||
+        (detail->contains("path") && !protocol::read_string(*detail, "path"))) {
+        return nullptr;
+    }
+    return &*detail;
+}
+
 } // namespace
 
 // Keep the existing exported signature for compiled clients.
@@ -353,25 +374,30 @@ CallError::CallError(Kind kind, std::string message,
     : std::runtime_error(message), kind_(kind), code_(code),
       data_(std::move(data)) {}
 
+CallError::CallError(Kind kind, std::string message,
+                     std::optional<std::int64_t> code, Json data, std::string path)
+    : std::runtime_error(message), kind_(kind), code_(code),
+      data_(std::move(data)), path_(std::move(path)) {}
+
+std::optional<std::string> CallError::error_path() const {
+    if (!path_.empty()) {
+        return path_;
+    }
+    if (const auto *detail = tool_error_detail(*this)) {
+        if (const auto *path = protocol::read_string(*detail, "path")) {
+            return *path;
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<ToolErrorDetails> CallError::tool_error_details() const {
-    if (kind() != Kind::tool) {
+    const auto *detail = tool_error_detail(*this);
+    if (!detail) {
         return std::nullopt;
     }
-    const auto meta = data().find("_meta");
-    if (meta == data().end() || !meta->is_object()) {
-        return std::nullopt;
-    }
-    const auto detail = meta->find(protocol::tool_error_details_key);
-    if (detail == meta->end() || !detail->is_object()) {
-        return std::nullopt;
-    }
-    const auto *code = protocol::read_string(*detail, "code");
-    const auto *path = protocol::read_string(*detail, "path");
-    if (!code || code->empty() || (detail->contains("path") && !path)) {
-        return std::nullopt;
-    }
-    ToolErrorDetails result{.code = *code};
-    if (path) {
+    ToolErrorDetails result{.code = *protocol::read_string(*detail, "code")};
+    if (const auto *path = protocol::read_string(*detail, "path")) {
         result.path = *path;
     }
     if (const auto body = detail->find("details"); body != detail->end()) {
@@ -1708,6 +1734,7 @@ void Client::submit_async(std::function<void(std::exception_ptr)> work,
     struct Scheduled {
         std::atomic_bool claimed = false;
         std::stop_source timer_stop;
+        std::optional<std::stop_callback<detail::DeadlineScheduler::Cancellation>> timer;
         std::function<void(std::exception_ptr)> work;
         std::optional<std::stop_callback<std::function<void()>>> caller;
         std::optional<std::stop_callback<std::function<void()>>> shutdown;
@@ -1749,20 +1776,17 @@ void Client::submit_async(std::function<void(std::exception_ptr)> work,
                 scheduled->complete(expired);
                 return;
             }
-            // The timer holds no exchange or owning reference while waiting.
-            std::thread([pending = std::weak_ptr<Scheduled>(scheduled),
-                         token = scheduled->timer_stop.get_token(),
-                         when = *deadline, expired] {
-                std::mutex mutex;
-                std::unique_lock lock(mutex);
-                std::condition_variable_any timer;
-                timer.wait_until(lock, token, when, [] { return false; });
-                if (!token.stop_requested()) {
-                    if (auto operation = pending.lock()) {
-                        operation->complete(expired);
-                    }
-                }
-            }).detach();
+            if (!async_->deadlines) {
+                async_->deadlines = detail::acquire_deadline_scheduler();
+            }
+            scheduled->timer.emplace(
+                scheduled->timer_stop.get_token(),
+                async_->deadlines->schedule(
+                    *deadline, [pending = std::weak_ptr<Scheduled>(scheduled), expired] {
+                        if (auto operation = pending.lock()) {
+                            operation->complete(expired);
+                        }
+                    }));
         }
         if (executor_([scheduled, deadline, expired] {
                 scheduled->complete(

@@ -263,6 +263,15 @@ python scripts/verify.py --http --shared --build-dir build/ci-msvc --archives-di
 
 [Gerador Visual Studio 18 no CMake](https://cmake.org/cmake/help/latest/generator/Visual%20Studio%2018%202026.html).
 
+As DLLs exportam a interface C++ de cada componente. A compilação com
+MSVC pode emitir C4251 para membros de classes exportadas, como
+`std::shared_ptr` em `ToolResult` e JSON em `CallError`. Um consumidor
+compartilhado precisa usar um toolchain e uma configuração de ABI
+compatíveis, incluindo a STL, o runtime C++, o modo de debug dos
+iteradores e a versão e configuração do nlohmann/json. O layout
+das classes exportadas faz parte da ABI dessa build.
+[Diagnóstico C4251 da Microsoft](https://learn.microsoft.com/en-us/cpp/error-messages/compiler-warnings/compiler-warning-level-1-c4251?view=msvc-160).
+
 ## CPack e verificação
 
 O CI extrai os pacotes de fontes TGZ e ZIP, confere o manifesto e compila
@@ -313,6 +322,9 @@ A validação de empacotamento incluiu:
 Os resultados adicionais de build e protocolo estão em `VALIDATION.md`.
 
 ## Publicação futura
+
+Consulte as [notas da primeira distribuição experimental](RELEASE.md)
+para os perfis de consumo, evidências e verificações antes da publicação.
 
 O SDK experimental é distribuído sob a [licença MIT](../LICENSE). A
 instalação CMake inclui a licença do SDK em `share/licenses/mcp_cpp`.

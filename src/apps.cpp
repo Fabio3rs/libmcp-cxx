@@ -1,20 +1,11 @@
+#include "apps_uri.hpp"
 #include "json_string.hpp"
 #include <mcp/apps.hpp>
 
 #include <algorithm>
-#include <cstring>
 
 namespace mcp::apps {
 namespace {
-
-void validate_uri(std::string_view uri) {
-    constexpr std::string_view prefix = "ui://";
-    if (!uri.starts_with(prefix) || uri.size() == prefix.size() ||
-        uri[prefix.size()] == '/' ||
-        uri.find_first_of(" \t\r\n") != std::string_view::npos) {
-        throw std::invalid_argument("MCP Apps resources require a ui:// URI");
-    }
-}
 
 Json wire_metadata(const ResourceMetadata &metadata) {
     auto ui = Json::object();
@@ -65,7 +56,7 @@ bool supports(const Json &capabilities) {
     const auto types = extension->find("mimeTypes");
     return types != extension->end() && types->is_array() &&
            std::ranges::any_of(*types, [](const Json &type) {
-               return detail::json_string_equals(type, mime_type);
+               return mcp::detail::json_string_equals(type, mime_type);
            });
 }
 
@@ -78,7 +69,7 @@ void ToolUi::operator()(ToolDefinition &tool) const {
         throw std::invalid_argument("MCP Apps tool UI metadata must be an object");
     }
     if (resource_uri) {
-        validate_uri(*resource_uri);
+        mcp::detail::validate_app_uri(*resource_uri);
         ui["resourceUri"] = *resource_uri;
     }
     if (visibility) {
@@ -103,7 +94,7 @@ std::optional<ToolUi> read_tool_ui(const RemoteTool &tool) {
         ToolUi result;
         if (ui.contains("resourceUri")) {
             result.resource_uri = ui.at("resourceUri").get<std::string>();
-            validate_uri(*result.resource_uri);
+            mcp::detail::validate_app_uri(*result.resource_uri);
         }
         if (ui.contains("visibility")) {
             const auto values = ui.at("visibility").get<std::vector<std::string>>();
@@ -134,7 +125,7 @@ void add_resource(Server &server, ResourceLink descriptor, ResourceRenderer rend
     if (!render) {
         throw std::invalid_argument("MCP Apps requires an HTML resource renderer");
     }
-    validate_uri(descriptor.uri);
+    mcp::detail::validate_app_uri(descriptor.uri);
     descriptor.mime_type = mime_type;
     auto meta = descriptor.metadata.meta.value_or(Json::object());
     if (!meta.is_object()) {
@@ -157,52 +148,6 @@ void add_resource(Server &server, ResourceLink descriptor, ResourceRenderer rend
                 uri, render(context), std::string(mime_type), meta}};
         },
         std::move(required_scopes));
-}
-
-Resource read_resource(Client &client, std::string_view uri,
-                       const CallOptions &options, std::size_t max_html_bytes) {
-    validate_uri(uri);
-    auto reply = client.read_resource_typed(uri, options);
-    std::optional<Resource> result;
-    for (auto &item : reply.contents) {
-        std::visit([&](auto &content) {
-            if (content.uri != uri) {
-                return;
-            }
-            if (result || content.mime_type != mime_type) {
-                throw CallError(CallError::Kind::invalid_result,
-                                "Invalid MCP Apps resource content", {}, reply.response);
-            }
-            using T = std::remove_cvref_t<decltype(content)>;
-            if constexpr (std::is_same_v<T, TextResourceContents>) {
-                if (content.text.size() > max_html_bytes) {
-                    throw CallError(CallError::Kind::response_too_large,
-                                    "MCP Apps HTML exceeds the byte limit");
-                }
-                result.emplace(std::move(content.text), std::move(content.meta));
-            } else {
-                try {
-                    const auto bytes = content.decode_bytes(max_html_bytes);
-                    std::string html(bytes.size(), '\0');
-                    if (!bytes.empty()) {
-                        std::memcpy(html.data(), bytes.data(), bytes.size());
-                    }
-                    result.emplace(std::move(html), std::move(content.meta));
-                } catch (const std::length_error &) {
-                    throw CallError(CallError::Kind::response_too_large,
-                                    "MCP Apps HTML exceeds the byte limit");
-                } catch (const std::invalid_argument &) {
-                    throw CallError(CallError::Kind::invalid_result,
-                                    "Invalid MCP Apps resource blob", {}, reply.response);
-                }
-            }
-        }, item);
-    }
-    if (!result) {
-        throw CallError(CallError::Kind::invalid_result,
-                        "Missing MCP Apps resource content", {}, std::move(reply.response));
-    }
-    return std::move(*result);
 }
 
 } // namespace mcp::apps

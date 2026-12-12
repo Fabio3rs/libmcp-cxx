@@ -15,6 +15,8 @@ schemas, codecs, and validation. Clients can share typed contracts with the
 server or discover and call remote tools dynamically. The SDK supports stdio
 and Streamable HTTP, with an optional C++ module.
 
+[Consumption profiles and experimental release notes](docs/RELEASE.md).
+
 ## Quick start
 
 Build with a C++23 compiler and standard library, CMake 3.24 or later,
@@ -150,6 +152,7 @@ For format-independent codecs, see the [Reader/Writer contracts](docs/DESIGN.md)
 | [HTTP server](examples/http_server.cpp) | MCP at `/mcp` alongside a `/health` route. |
 | [Stdio client](examples/stdio_client.cpp) | Typed calls, binding, and dynamic discovery with `--dynamic`. |
 | [HTTP client](examples/http_client.cpp) | Typed Streamable HTTP calls and session shutdown. |
+| [Representative consumers](examples/representative/README.md) | Dynamic catalogs, external Task approval, typed evidence, MCP Apps, resource subscriptions and binary waveforms. |
 | [CMake module consumer](examples/consumer/module.cpp) | `import mcp;` from an installed package. |
 | [cxx_execute server](examples/cxx_execute_module_server.cpp) | An executable C++23 script using modules and pkg-config discovery. |
 
@@ -237,11 +240,20 @@ Para `prompts/get`, os argumentos são um objeto JSON com valores string.
 ### Resource Templates
 
 Registre com `Server::add_resource_template` e descubra com
-`Client::list_resource_templates(cursor)`. O registro aceita expressões
-escalares simples, como `test://objects/{id}/data`, separadas por
-delimitadores de URI. O callback recebe a URI concreta e os argumentos
-decodificados. As listagens respeitam a paginação e os scopes configurados.
-Recursos registrados com URI exata têm precedência.
+`Client::list_resource_templates(cursor)`. O SDK faz matching de URIs
+concretas para o subconjunto escalar `{var}`, `{/var}`, `{?var}` e
+`{&var}`. Por exemplo, `test://objects{/id}{?q}{&lang}` aceita
+`test://objects/a%2Fb?q=caf%C3%A9&lang=pt`. O callback recebe a URI
+original e os valores decodificados em UTF-8. [RFC 6570](https://www.rfc-editor.org/rfc/rfc6570.html#section-3.2)
+
+O cliente fornece a URI expandida com todos os parâmetros na ordem
+declarada. Valores vazios são aceitos. Ocorrências de uma mesma variável
+precisam decodificar para o mesmo valor. Expressões com múltiplas
+variáveis, compostos, modificadores de prefixo e operadores `+`, `#`,
+`.` e `;` ficam fora do subconjunto. Recursos com URI exata têm
+precedência. Se duas templates autorizadas casarem com a URI, a leitura
+retorna um erro de parâmetros inválidos. As listagens respeitam a
+paginação e os scopes configurados.
 
 ### Completion
 
@@ -391,6 +403,14 @@ campo. Quando há timeout e deadline, vale o prazo que expirar primeiro. A
 composição acontece antes de iniciar a chamada, inclusive nas chamadas
 assíncronas, e permite modificadores móveis e de cópia desabilitada.
 
+`mcp::compose_configuration<Options>(modifiers...)` cria uma configuração
+inicializada com `Options{}`. Use `mcp::apply_modifiers(options, modifiers...)`
+para aplicar os mesmos modificadores sobre uma configuração existente.
+As duas funções executam os modificadores na ordem dos argumentos e
+propagam suas exceções. Em `apply_modifiers`, alterações feitas antes de
+uma exceção permanecem em `options`. Essas funções estão disponíveis em
+`<mcp/configuration.hpp>` e por `import mcp;`.
+
 Use `mcp::call_args::MaxResponseSize{bytes}` ou
 `CallOptions::max_response_bytes` para limitar os bytes recebidos pela
 chamada, incluindo notificações e rodadas MRTR. O limite é cumulativo
@@ -446,6 +466,15 @@ o caminho opcional e os dados escolhidos pela aplicação seguem em
 sucesso. Em C++, use `CallError::tool_error_details()` para ler esses
 dados. As exceções inesperadas continuam usando a mensagem genérica.
 
+`CallError::error_path()` devolve o caminho publicado pelo peer ou
+produzido pelo codec local ao validar uma resposta tipada. O caminho
+conserva a notação de origem, como `$.arguments["value"]` para o codec
+do SDK e `/value` para um erro de domínio expresso em JSON Pointer.
+A validação de argumentos feita pelo servidor C++ publica o código
+`validation_error` e o caminho quando disponível. `kind()` identifica
+a categoria, `code()` expõe o código numérico quando presente e
+`what()` continua disponível como mensagem legível.
+
 ### Validade de catálogos e recursos
 
 No MCP `2026-07-28`, use
@@ -460,6 +489,7 @@ Resultados de leituras retomadas por MRTR usam TTL zero.
 O cliente expõe o aviso em `ToolListPage::cache_hint` e em
 `read_cache_hint(result)` para resultados JSON. A aplicação decide se
 e onde armazena os resultados. Respostas legadas não incluem esses campos.
+[Particionamento e invalidação de cache](docs/DESIGN.md#cache-de-resultados).
 [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog).
 
 ### Tracing
@@ -485,6 +515,23 @@ O callback executa na thread que despachou a requisição. Pode executar
 simultaneamente em várias threads e deve copiar os campos que guardar
 além do callback. Exceções do observador são isoladas. O host pode encaminhar
 as medições ao backend que já usa.
+
+Para o servidor stdio concorrente, configure `StdioOptions::request_observer`
+ou passe `mcp::stdio_args::ObserveRequests`. O evento do transporte mede
+bytes do frame de entrada, bytes da resposta final escrita com sucesso
+e tempo de fila quando a execução começa. As contagens excluem a quebra
+de linha, notificações e I/O de pedidos reversos. O desfecho registra
+conclusão do transporte, rejeição de admissão, cancelamento ou falha
+de escrita. Uma resposta JSON-RPC de erro também pode ser escrita com
+sucesso. O dispatcher continua informando o resultado protocolar.
+Uma rejeição de admissão conserva esse desfecho se a escrita da resposta
+falhar, com zero bytes confirmados. O cancelamento cobre trabalho
+descartado antes de executar e respostas suprimidas após cancelamento.
+
+O observador stdio roda na thread que detecta a conclusão ou descarte,
+fora dos locks de requisição e escrita. Pode ser chamado concorrentemente.
+Exceções são isoladas. O hook se aplica ao caminho concorrente de tools,
+resources, prompts e completions, incluindo suas rejeições de admissão.
 
 ### Logging em MCP
 
@@ -549,6 +596,11 @@ Com esse executor, `Client::call_async_then` e
 Passe `CallOptions` ou os modificadores da chamada, como `Timeout` e
 `StopToken`, depois do callback.
 O resultado é uma variante com o valor da operação ou um `std::exception_ptr`.
+Com uma STL que ofereça `std::expected` de C++23, use
+`mcp::call_outcome_as_expected(std::move(outcome))` no callback para
+consumir o resultado como `std::expected<T, std::exception_ptr>`.
+O adaptador transfere valores move-only e conserva a exceção original,
+incluindo a categoria e os dados de `CallError`.
 A conclusão pode ocorrer inline, na tarefa agendada ou na thread que cancela
 ou expira uma chamada em fila. Para atualizar uma interface, encaminhe o resultado ao
 event loop da aplicação. O callback não deve reentrar no mesmo cliente.
@@ -570,6 +622,10 @@ o prazo, o SDK adia o início do encerramento do transporte para a próxima
 tentativa. O timeout relativo começa quando a chamada entra em execução.
 Quando a factory de conexão roda na tarefa agendada, seu tempo também
 conta. Um `Deadline` absoluto expira enquanto a chamada aguarda o executor.
+O SDK inicializa uma única thread de temporização compartilhada na primeira
+submissão com deadline absoluto futuro. Os callbacks disparados por essa
+thread devem devolver o controle rapidamente para permitir outras expirações.
+Chamadas síncronas não inicializam esse scheduler.
 
 ### Descoberta OAuth no servidor HTTP
 
@@ -1128,8 +1184,12 @@ A aplicação publica mudanças com `notify_tools_changed()`,
 ativos, URIs por filtro e eventos pendentes por quantidade e bytes.
 Quando a fila satura, o stream moderno termina com um erro JSON-RPC cujo
 `data.reason` é `subscription_queue_overflow`. O GET legado é interrompido
-com erro de transporte. O cliente deve consultar novamente o estado e
-restabelecer a inscrição (em uma nova sessão para o GET legado). Antes de parar o listener HTTP, chame
+com erro de transporte. Trate os eventos como avisos de alteração. Após
+overflow, invalide o estado local coberto pelo filtro, restabeleça a
+inscrição (em uma nova sessão para o GET legado) e consulte novamente os
+catálogos ou recursos relevantes. Durante a consulta, registre avisos da
+nova inscrição e releia os itens sinalizados antes de usar a cópia local.
+Antes de parar o listener HTTP, chame
 `close_subscriptions()` para concluir os streams e fechar a admissão.
 Antes de cada entrega, a escuta moderna consulta novamente a política
 de autorização do host. Se ela revogar a assinatura, o stream termina.
@@ -1181,6 +1241,16 @@ Cada identificador expira após cinco minutos e é consumido antes de
 invocar o handler com todas as respostas. O servidor mantém até 128
 identificadores ativos e limita o estado serializado de cada rodada.
 Respostas parciais retornam apenas os formulários pendentes.
+
+Antes de servir, use `Server::set_input_continuation_limits` para
+ajustar capacidade, TTL e orçamentos por continuação e agregado.
+Os padrões são 1 MiB por estado e 128 MiB agregados, incluindo as
+respostas parciais retidas. Os limites medem valores serializados e
+campos de correlação. A configuração também aceita limites opcionais
+de inputs por rodada e rodadas por operação. Reenviar respostas
+parciais para o mesmo identificador conserva a rodada e o prazo originais.
+As solicitações de input mantidas por uma Task usam os limites do
+armazenamento de Tasks.
 
 Prompts e recursos podem retornar `InputRequired` como alternativa ao
 resultado final em `InteractiveResult<T>`. Use `interactive_prompt`
@@ -1256,6 +1326,21 @@ return mcp::multimodal_result(view_metadata)
     .text("Isometric view")
     .image(png_bytes, "image/png");
 ```
+
+Para compor vários blocos de uma vez, use `mcp::result` com
+`mcp::Structured` e os tipos de conteúdo existentes.
+
+```cpp
+return mcp::result(
+    mcp::Structured{view_metadata},
+    mcp::TextContent{"Isometric and detail views"},
+    mcp::ImageContent::from_bytes(png_bytes, "image/png"),
+    mcp::ImageContent::from_bytes(detail_png_bytes, "image/png"));
+```
+
+Os blocos mantêm a ordem dos argumentos. `from_bytes` aceita spans
+e contêineres contíguos de `std::byte` e produz conteúdo com ownership
+próprio. O resultado pode sobreviver aos buffers usados na construção.
 
 No cliente, `result.content_at(index)` projeta o bloco de uma chamada
 tipada. A ordem e o JSON original continuam disponíveis em `response`.
@@ -1431,7 +1516,19 @@ Os limites medem o tamanho serializado, incluindo Base64. Handles retidos
 continuam contando para o orçamento enquanto mantiverem seus payloads.
 `MaxInputRequests` admite 64 identificadores distintos por Task.
 Transições que excedem um limite são rejeitadas e a Task permanece no
-estado anterior.
+estado anterior. `take_response` devolve ao orçamento os bytes da resposta
+consumida. O identificador emitido continua registrado para preservar
+a correlação e impedir seu reaproveitamento na mesma Task.
+
+`TaskHandle::complete_with_status` e `TypedTaskHandle::complete_with_status`
+devolvem `TaskCompletionStatus`. O store em memória distingue
+`completed`, `inactive` (estado terminal, expirado ou store fechado),
+`invalid_result`, `result_limit` e `storage_limit`. Um resultado de
+tool com `isError` ainda é uma conclusão. Para solicitar novos inputs,
+use `request_input`. Cada rejeição preserva o estado anterior.
+Provedores externos com a interface booleana retornam `provider_rejected`
+quando recusam a conclusão. `complete` continua devolvendo `bool`.
+Exceções de codecs ou do provedor podem propagar ao chamador.
 
 For a synchronous MRTR phase before task creation, use
 `Server::add_interactive_task_tool` or pass an input stage as the last

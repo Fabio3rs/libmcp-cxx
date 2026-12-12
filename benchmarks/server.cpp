@@ -1,6 +1,7 @@
 #include <mcp/json_text.hpp>
 #include <mcp/stdio.hpp>
 
+#include "../src/bounded_json.hpp"
 #include "sax_reader.hpp"
 
 #ifdef MCP_BENCH_HTTP
@@ -222,6 +223,18 @@ void benchmark(std::string_view label, Input input, std::size_t iterations,
     run("serialize_result", [&](auto) {
         return mcp::ToolResult::structured(encoded).json().dump().size();
     });
+    const auto serialized = response->dump();
+    const auto response_budget = serialized.size();
+    if (mcp::detail::protocol::bounded_json(*response, response_budget) != serialized) {
+        throw std::runtime_error("bounded serialization differs from the DOM serializer");
+    }
+    run("dump_response_dom", [&](auto) { return response->dump().size(); });
+    run("dump_response_bounded", [&](auto) {
+        return mcp::detail::protocol::bounded_json(*response, response_budget).size();
+    });
+    run("measure_response_bounded", [&](auto) {
+        return mcp::detail::protocol::bounded_json_size(*response, response_budget);
+    });
     run("dispatch_list", [&](auto) {
         return server.dispatch(session, listing)
             ->at("result")
@@ -320,7 +333,8 @@ int serve(std::string_view transport) {
         httplib::Server http;
         http.set_tcp_nodelay(true);
         http.set_keep_alive_max_count(1000000);
-        mcp::HttpTransport(server).mount(http);
+        mcp::HttpTransport(server, mcp::http_args::InsecureLocalDevelopment{})
+            .mount(http);
         const auto port = http.bind_to_any_port("127.0.0.1");
         if (port <= 0) {
             throw std::runtime_error("could not bind a loopback port");

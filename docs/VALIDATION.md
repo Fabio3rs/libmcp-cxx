@@ -1,5 +1,226 @@
 # Validação executada
 
+## Distribuição compartilhada e consumidores
+
+O snapshot de código da consolidação foi verificado sem download de
+dependências, com GCC 14 no Native Lab e MSVC 19.44 na VM Windows.
+Cada build compartilhada passou os 33 testes CTest. O consumidor
+externo executou com o prefixo instalado relocado e com os binários
+TGZ e ZIP extraídos em ambos os sistemas. Ele exercitou composição
+multimodal e recuperação do caminho de erro com a ABI instalada.
+No Linux, passaram também pkg-config, projeto pai com
+`add_subdirectory`, validação independente dos schemas e consumidor
+Qt 6.4.2 contra o prefixo relocado. O launcher `cxx_execute` compilou
+e executou o consumidor stdio por pkg-config. Um consumidor externo
+compilou e executou `import mcp;` com o prefixo do módulo relocado,
+Clang 23.1.2 e libc++.
+
+Os pacotes de fontes TGZ e ZIP passaram a conferência de
+`SHA256SUMS` e os 25 testes CTest por árvore extraída, com HTTP
+habilitado e exemplos desabilitados. Conan 2.20.1 com GCC 13
+recriou os pacotes stdio, HTTP e HTTP com mTLS em cache isolado
+e executou cada `test_package`. A build compartilhada Linux
+com OpenSSL 3.0.13 passou o caso focado `http_mtls`.
+
+Na VM, a build WinLibs GCC 16.2.0 UCRT compartilhada passou os 25
+testes da configuração sem exemplos. `http_sse_lifecycle` passou
+mais cinco execuções consecutivas, com duas rodadas agregadas no
+mesmo processo por execução. O crash histórico segue sem recorrência
+e sem causa confirmada.
+
+## Composição variadic multimodal
+
+No Native Lab com GCC 14, os 33 testes passaram. A composição
+variadic e o builder fluente produziram o mesmo conteúdo e valor
+tipado nas duas revisões. Os testes também verificaram duas imagens
+com buffers de entrada já destruídos, metadata move-only e
+conclusão de uma Task tipada. A importação do módulo passou com
+Clang 23 e libc++.
+
+## Adaptador de conclusão para std::expected
+
+No Native Lab com GCC 14 e libstdc++, os 33 testes passaram.
+`client_deadlines` exercitou valor tipado, resultado move-only,
+rejeição pelo executor e cancelamento via `std::expected`.
+O mesmo caso passou com Clang 18, ASan e UBSan sem a feature
+`std::expected` da STL. A importação do adaptador passou com
+Clang 23 e libc++.
+
+## Caminhos de erros estruturados
+
+No Native Lab com GCC 14, os 33 testes passaram. A regressão de
+protocolo confirmou a projeção do caminho do codec em erros da tool
+nas duas revisões, em respostas tipadas inválidas e em erros de
+domínio. O módulo passou com Clang 23 e libc++. O runner oficial
+preservou os quatro baselines e os gates complementares.
+
+## Diagnóstico de conclusão de Tasks
+
+No Native Lab com GCC 14, o caso `tasks` passou 63 verificações e
+a suíte HTTP passou os 33 testes. O teste de Tasks passou também com
+Clang 18, ASan e UBSan. A regressão distingue os limites individual
+e agregado, detecta resultado inválido e Task inativa e mantém
+o contrato de provedores booleanos. O módulo passou com Clang 23
+e libc++. O runner 0.2.0-alpha.12 preservou os quatro baselines
+e aprovou os nove cenários do gate Tasks.
+
+## Unidades de testes de Tasks e MRTR
+
+As duas suítes passaram em unidades de compilação próprias no mesmo
+executável de protocolo. No Native Lab com GCC 14, `tasks` passou 58
+verificações e `input_continuations` passou 56, incluindo elicitação,
+roots, sampling e retomada de prompts e recursos. O agregado ainda
+executa os dois domínios. A suíte Linux HTTP passou os 33 testes.
+O agregado e os dois casos independentes passaram com Clang 18,
+ASan e UBSan.
+
+## Observadores do runtime stdio
+
+O Native Lab com GCC 14 passou os 32 testes CTest. O caso isolado
+`runtime_observers` passou 22 verificações cobrindo o dispatcher e
+o stdio concorrente. Exercitou descarte no shutdown, cancelamento,
+rejeição pelo executor, saturação por bytes e conclusão, inclusive
+isolamento de exceções do observador. O caso `stdio_write_failure`
+validou que um flush com falha não confirma bytes de resposta.
+Os dois casos passaram com Clang 18 e TSan.
+A importação do módulo passou com Clang 23 e libc++. O runner oficial
+preservou os quatro baselines e os gates complementares.
+
+## Limites de continuações MRTR
+
+O Native Lab com GCC 14 passou os 31 testes CTest. O caso isolado
+`input_continuations` passou 28 verificações, incluindo estouro de
+orçamento agregado na admissão e em respostas parciais, preservação
+das respostas pendentes, limite de inputs e rodadas, consumo único
+e recuperação da capacidade após expiração. O mesmo caso passou com
+Clang 18, ASan e UBSan. O módulo passou com Clang 23 e libc++.
+O runner oficial 0.2.0-alpha.12 manteve os quatro
+baselines e os gates complementares, com os dois avisos MRTR conhecidos.
+
+## Publicação, paginação e cache de catálogos
+
+No Native Lab com GCC 14, os casos CTest independentes
+`registry_publication`, `catalog_pagination` e `cache_hints` passaram
+40, 94 e 8 verificações, respectivamente. O agregado permanece ativo
+e a configuração Linux HTTP passou os 30 testes. Os casos independentes
+usam o mesmo executável de protocolo e a mesma unidade de compilação.
+
+## Composição pública de modificadores
+
+As regressões das funções `compose_configuration` e `apply_modifiers`
+validaram avaliação constante, ordem, retorno obrigatório `void` e
+um modificador move-only que só aceita invocação sobre rvalue.
+A suíte Linux passou nos 27 testes. A importação do módulo passou
+com Clang 23 e libc++. O teste `typing` passou na VM com WinLibs
+GCC 16.2.0 UCRT e MSVC 19.44.
+
+O consumidor externo passou a exercitar as duas funções no caminho
+stdio. O verificador MSVC compartilhado passou nos 27 testes e compilou
+e executou esse consumidor no prefixo relocado e nos pacotes TGZ e ZIP.
+O `dumpbin` confirmou `Client::connect`, `run_stdio` e
+`HttpTransport::mount` nas três DLLs. O MSVC continuou emitindo C4251
+para classes que expõem membros STL ou JSON. [Política de ABI](PACKAGING.md#msvc).
+
+A build Linux compartilhada com GCC 13.3 passou nos 34 testes e
+executou o consumidor CMake e pkg-config a partir do prefixo relocado
+e dos pacotes TGZ e ZIP. A conformidade oficial preservou os quatro
+baselines.
+
+## Resource Templates
+
+O CTest `resource_templates` passou 58 verificações nas duas revisões
+no Native Lab. Cobre os operadores escalares de segmento e query,
+percent-encoding e UTF-8, parâmetros ausentes ou fora de ordem,
+precedência de URI exata, scopes e rejeição de matches ambíguos.
+A suíte Linux passou nos 27 testes e o caso focado passou com
+ASan/UBSan. No WinLibs GCC 16.2.0 UCRT, o protocolo agregado e o caso
+focado passaram. O runner oficial manteve os quatro baselines e os
+gates complementares.
+
+## OAuth com provedor independente
+
+No Native Lab, o cliente C++ com OpenSSL 3 completou três execuções
+HTTPS com `oidc-provider` 9.16.1 e Node 24.22.2. A fixture validou
+discovery, Authorization Code com PKCE S256, Resource Indicators,
+reautorização após o desafio de escopo e rejeição do access token
+expirado. O provedor rotacionou os tokens e rejeitou o refresh token
+consumido. O cliente carregou e removeu a credencial de um arquivo
+privado controlado pela aplicação. O teste `http_mtls` também passou.
+
+A emissão de refresh foi habilitada explicitamente na configuração do
+provedor. O recurso de loopback serve discovery e usa o estado de
+tokens do provedor de teste. A validação da política do resource server
+C++ continua coberta pelos testes de sessão HTTP e mTLS.
+[Procedimento e dependências fixadas](../tests/oauth_provider/README.md).
+
+## Consumidores representativos
+
+Os quatro perfis passaram na configuração HTTP com GCC 14 no Native Lab
+e com WinLibs GCC 16.2.0 na VM Windows. O perfil Terra abriu um listener
+em loopback e exercitou associação MCP Apps, resource HTML, captura de
+imagem e notificação pela subscription legacy. Os outros três perfis
+também passaram com Clang 18 e HTTP desabilitado. A suíte Linux HTTP
+passou nos 26 testes CTest. Os pacotes de fontes TGZ e ZIP incluem os
+exemplos e o catálogo externo e passaram na verificação SHA256.
+[Perfis e comandos](../examples/representative/README.md).
+
+## Scheduler de deadlines do cliente
+
+A regressão usa um executor que armazena trabalho sem executá-lo.
+Verifica a expiração de chamadas na mesma thread, o cancelamento de um
+timer ainda distante, a expiração após a destruição do cliente e a
+ausência de conexão tardia. O teste agregado passou três vezes com
+Clang 18 e ASan/UBSan e três vezes com TSan no Native Lab. A build com
+Clang 23 e libc++ passou o teste de `import mcp;`. A conformidade oficial
+manteve os quatro baselines e os gates complementares.
+
+Uma versão intermediária com thread de lifetime estático travou no teste
+da DLL WinLibs. Com o scheduler possuído por clientes e operações
+pendentes, o teste voltou a encerrar. Repetições do protocolo ainda
+expuseram uma falha intermitente no teste de cancelamento de workers
+após falha de escrita stdio. Esse caso antecede os testes de deadlines
+no executável agregado. Na VM, tanto `client_deadlines` quanto
+`stdio_write_failure` passaram dez vezes em execução isolada.
+Ao instrumentar o agregado, uma falha confirmou status de saída 3 e
+escrita interrompida, porém o callback auxiliar do teste não sinalizou.
+O wait do worker podia retornar pelo pedido de stop e destruir o callback
+antes que ele fosse chamado. O teste agora sinaliza quando o próprio
+worker retorna do wait com o token cancelado, enquanto o leitor
+continua esperando esse sinal.
+
+Após o ajuste, o protocolo agregado passou 30 vezes na VM WinLibs
+GCC 16.2.0 x64 UCRT. Essa rodada também verificou duas Tasks concorrendo
+pelo orçamento de um único resultado, rejeição a um byte do limite
+individual e liberação do orçamento após consumir uma resposta.
+No Native Lab, os 22 testes CTest passaram. O protocolo passou três
+vezes em cada configuração Clang 18, ASan/UBSan e TSan. O runner oficial
+manteve os quatro baselines e os gates complementares.
+
+## Repetição HTTP/SSE no Windows
+
+O erro histórico `0xC0000374` ocorreu na execução
+[`48964661807`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48964661807).
+O baseline [`e12623f`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48995189797)
+passou nos 14 jobs hospedados.
+
+Na VM Windows, a build compartilhada com WinLibs GCC 16.2.0 x64
+UCRT passou dez execuções de cada um dos 12 cenários isolados e
+20 execuções agregadas com um processo novo a cada chamada. Com o
+novo argumento de repetição, `mcp_http_session_tests sse 20` passou
+mais 20 rodadas em um único processo. Cada rodada recriou os fixtures
+e exercitou abertura, uso e encerramento de listeners e conexões.
+No Linux, o Native Lab passou os 16 testes HTTP, incluindo o novo
+`http_sse_lifecycle`, que roda duas rodadas agregadas.
+
+O teste não reproduziu a corrupção e a causa original segue
+indeterminada. O provedor SSE mantém o stream vivo por ownership
+compartilhado. O worker é destruído e aguarda a conclusão antes
+dos buffers e do mutex dos quais depende. O callback de desconexão
+da versão fixada de cpp-httplib copia o socket por valor. Essas
+observações orientam a análise de um futuro dump e não atribuem
+uma causa ao crash. O workflow Windows conserva a coleta de dumps
+e binários de diagnóstico.
+
 A regressão de correlação stdio reproduziu uma resposta com ID textual
 alheio consumindo a única chamada pendente. Após a correção, o teste
 compartilhado exercitou as duas revisões em POSIX e Windows. No Native Lab,
@@ -30,6 +251,14 @@ nos papéis de cliente e servidor em loopback sob `strace`.
 
 ## Pacotes de fontes e binários
 
+A separação das unidades de cliente e servidor de stdio e MCP Apps
+passou nos 20 testes CTest com GCC 14 no Native Lab e com WinLibs
+GCC 16.2.0 na VM Windows, respectivamente em builds estática e
+compartilhada. No Native Lab, `scripts/verify.py --offline --http --shared`
+também compilou e executou os consumidores CMake e pkg-config no prefixo
+relocado e nos pacotes binários TGZ e ZIP. Os dois pacotes de fontes
+extraídos passaram na conferência de `SHA256SUMS`.
+
 No Native Lab, os pacotes de fontes TGZ e ZIP passaram na conferência de
 `SHA256SUMS` depois da extração. Cada árvore compilou com GCC 14, HTTP e
 exemplos sem buscar dependências na rede, incluindo `mcp_apps_demo`, e
@@ -54,6 +283,15 @@ stdio, HTTP e HTTP com mTLS. O `test_package` compilou e executou
 o consumidor instalado nas três configurações, com dependências já em cache.
 
 ## MCP Apps
+
+O Chromium no Native Lab também passou com MCP 2026-07-28 fixado e
+TypeScript SDK 2.5.0. O teste adaptou a conexão do `basic-host` fixado
+para o cliente moderno, mantendo o AppBridge e o sandbox upstream.
+Validou `server/discover`, a capability por requisição, a associação
+`ui://`, o MIME e os metadados CSP, a decodificação do PNG no iframe
+e a atualização de 68 °F para 212 °F. Um segundo cliente moderno,
+sem a capability, recebeu o resultado multimodal sem a associação
+com o painel. [Teste reproduzível](../examples/mcp_apps/README.md#verify-mcp-2026-07-28).
 
 No Native Lab, o Chromium abriu o exemplo de temperatura pelo host
 `basic-host` de `ext-apps`, com a capability anunciada pelo cliente.

@@ -88,27 +88,40 @@ oficial são registradas por papel e gravidade.
 [Testes HTTP](../tests/http_session_tests.cpp).
 
 A distribuição estática e compartilhada de mTLS foi validada localmente
-no Linux com consumidores externos. A execução do novo job MSVC na árvore
-atual ainda depende do runner hospedado. MCP Apps já tem publicação e
+no Linux com consumidores externos. O baseline
+[`e12623f`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48995189797)
+passou nos 14 jobs hospedados, incluindo MSVC, Qt/MinGW e WinLibs.
+O merge [`d04a7a6`](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48996536223)
+também passou nos 14 jobs com as atualizações de checkout, setup-python e
+upload-artifact. A [conformidade oficial](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/48996536186)
+passou nessa revisão.
+MCP Apps já tem publicação e
 leitura de resources `ui://`, associação de tools e descoberta pelo cliente
 C++. O exemplo foi exercitado no host de referência em loopback.
 A multiplexação stdio por descritores é opt-in. [Empacotamento](PACKAGING.md).
+
+Os [consumidores representativos](../examples/representative/README.md)
+exercitam fluxos sintéticos de edição de montagem, Leitor-DMP,
+TerraDosEncantados e LibreScope1008C pelas APIs públicas. O perfil Terra usa loopback HTTP
+para a subscription legacy. O consumidor Qt instalado cobre a entrega
+assíncrona no event loop. [Exemplo Qt](../examples/qt_consumer).
 
 ## Critérios da rodada de maturidade
 
 | Critério | Evidência na árvore atual | Limite de validação |
 | --- | --- | --- |
 | G0.1–G0.2. Baseline, matriz por revisão e gates | [Workflow de conformidade](../.github/workflows/conformance.yml), [baseline por papel e revisão](../tests/conformance/README.md), [gates de sanitizers e Conan](../.github/workflows/ci.yml) e [execuções locais](VALIDATION.md). | Os relatórios oficiais mantêm dois avisos conhecidos e dois checks ignorados em 2026-07-28. |
-| G0.3–G0.4. Lifecycle e documentação | [Testes de Tasks, pool stdio e falha de escrita](../tests/protocol_tests.cpp), matriz acima e [contratos de integração](DESIGN.md). | O cancelamento de handlers em execução é cooperativo. |
+| G0.3–G0.4. Lifecycle e documentação | [Testes de Tasks](../tests/protocol_task_tests.cpp), [pool stdio e falha de escrita](../tests/protocol_tests.cpp), matriz acima e [contratos de integração](DESIGN.md). | O cancelamento de handlers em execução é cooperativo. |
 | G1.1–G1.7. Modificadores e argumentos | [Composição](../include/mcp/configuration.hpp), [API cliente](../include/mcp/client.hpp), [parâmetros dinâmicos](../include/mcp/arguments.hpp), [testes de módulo](../tests/module_tests.cpp) e [precedência e exemplos](../README.md). | A API de cache expõe hints ao consumidor, que controla retenção e reuso de resultados. |
 | G2.1–G2.4. Implantação, identidade e mTLS | [Políticas e testes HTTP](../tests/http_session_tests.cpp), [testes TLS](../tests/http_mtls_tests.cpp), [admissão por identidade em stdio e no dispatcher](../tests/protocol_tests.cpp) e [exports e Conan](PACKAGING.md). | O host autentica a origem nos transportes próprios e configura o listener ou proxy. |
 | G3.1–G3.4. OAuth cliente e resource server | [Opções e providers](../include/mcp/http_oauth.hpp), [testes de discovery, PKCE, registro e cache](../tests/http_session_tests.cpp) e [cenários de conformidade](../tests/conformance/README.md). | O host fornece o verificador JWT/JWKS ou de introspecção e o armazenamento das credenciais. |
 | G4.1–G4.2. Execução, deadlines e shutdown | [Testes de admissão, executor, cancelamento e fechamento](../tests/protocol_tests.cpp) e [multiplexação validada no Native Lab](VALIDATION.md). | Conexões HTTP independentes executam em paralelo. A multiplexação no mesmo par de pipes usa stdio por descritores. |
-| MCP Apps, Tasks e interoperabilidade | [Exemplo com host independente](../examples/mcp_apps/README.md), [testes de Tasks](../tests/protocol_tests.cpp), [SDK Python](../tests/python_sdk.py) e [SDK TypeScript](../tests/typescript_sdk.mjs). | O exemplo de navegador foi validado com MCP 2025-11-25. A negociação e o fallback C++ foram testados nas duas revisões. |
+| MCP Apps, Tasks e interoperabilidade | [Exemplo com host independente](../examples/mcp_apps/README.md), [testes de Tasks](../tests/protocol_task_tests.cpp), [SDK Python](../tests/python_sdk.py) e [SDK TypeScript](../tests/typescript_sdk.mjs). | O exemplo de navegador foi validado com MCP 2025-11-25 e 2026-07-28. A revisão moderna usa uma adaptação da conexão do host para o SDK TypeScript 2.5.0. |
 
-MSVC hospedado e o consumidor Qt/MinGW foram adiados nesta rodada.
-As validações MinGW sob Wine da tabela de evidências usam executáveis
-de protocolo e consumidores sem Qt.
+Os jobs Windows do baseline também validaram consumidores externos.
+O job MSVC exercitou a instalação relocada, e o job Qt/MinGW compilou
+e executou o consumidor Qt. As evidências históricas MinGW sob Wine
+usam executáveis de protocolo e consumidores sem Qt.
 
 ## Auditoria anterior do objetivo static-first
 

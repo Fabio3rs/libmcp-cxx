@@ -1,5 +1,6 @@
 #include <mcp/arguments.hpp>
 #include <mcp/client.hpp>
+#include <mcp/configuration.hpp>
 #include <mcp/json_text.hpp>
 #include <mcp/server.hpp>
 
@@ -23,6 +24,31 @@
 #include <vector>
 
 namespace {
+
+struct ConsumerConfiguration {
+    int setting = 1;
+};
+
+struct MoveOnlySetting {
+    std::unique_ptr<int> value;
+    void operator()(ConsumerConfiguration &configuration) && {
+        configuration.setting = *std::move(value);
+    }
+};
+
+constexpr auto append_digit(int digit) {
+    return [digit](ConsumerConfiguration &configuration) {
+        configuration.setting = configuration.setting * 10 + digit;
+    };
+}
+
+static_assert(mcp::ConfigurationModifier<MoveOnlySetting, ConsumerConfiguration>);
+static_assert(!mcp::ConfigurationModifier<MoveOnlySetting &, ConsumerConfiguration>);
+static_assert(!mcp::ConfigurationModifier<
+              decltype([](ConsumerConfiguration &) { return 0; }), ConsumerConfiguration>);
+static_assert(mcp::compose_configuration<ConsumerConfiguration>().setting == 1);
+static_assert(mcp::compose_configuration<ConsumerConfiguration>(
+                  append_digit(2), append_digit(3)).setting == 123);
 
 template <class Client>
 concept CanBindTool = requires(Client &&client) {
@@ -933,6 +959,13 @@ int main(int argc, char **argv) {
         "directional", [](DirectionalRecord record) { return record.value; });
     (void)directional;
     try {
+        auto configured = mcp::compose_configuration<ConsumerConfiguration>(
+            MoveOnlySetting{std::make_unique<int>(4)});
+        const auto change = append_digit(5);
+        mcp::apply_modifiers(configured, change, append_digit(6));
+        check(configured.setting == 456,
+              "Public configuration preserves modifier order and value categories");
+
         test_json_text_writer();
         test_directional_io();
         using mcp::Json;

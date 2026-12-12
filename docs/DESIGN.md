@@ -601,6 +601,119 @@ No HTTP, o orçamento também cobre o enquadramento de cada evento SSE e
 há um limite de operações POST em execução por transporte. O cancelamento de
 callbacks em execução é cooperativo.
 
+Cada limite mede a unidade cobrada pelo componente. DOMs já construídos,
+cópias temporárias, metadados de containers, buffers do sistema e stacks
+dos workers também contribuem para o RSS.
+
+| Componente | Unidade e escopo do limite |
+| --- | --- |
+| Entrada e saída | Profundidade do JSON e bytes por mensagem stdio ou corpo HTTP. O limite de resposta do cliente acompanha a operação, incluindo respostas intermediárias nas rotas que fornecem contabilidade de bytes. |
+| Admissão | Stdio limita contagem e bytes de frames concorrentes. HTTP limita POSTs admitidos por transporte e reserva vagas para operações que não são subscriptions. |
+| Catálogo | O servidor limita itens e bytes do envelope por página. O cache de cursores tem contagem e orçamento próprios para o contexto armazenado. |
+| MRTR | Por padrão, até 128 estados por servidor, validade de cinco minutos, 1 MiB por estado e 128 MiB agregados. O orçamento mede valores serializados e campos de correlação. Uma nova rodada remove estados expirados. A tentativa de retomar um estado expirado também o remove. |
+| Tasks | Capacidade e TTL controlam a tabela por ID. `MaxResultBytes` limita o resultado serializado, e `MaxStoredBytes` soma resultados, erros, documentos de inputs, respostas recebidas e bytes das chaves emitidas. Handles externos podem manter essa carga após a remoção da tabela. |
+| Subscriptions | Contagem de streams ativos no servidor e fila limitada por contagem e bytes de notificação por stream. A admissão HTTP também limita streams POST concorrentes por transporte. |
+| Multimodal | A conversão para Base64 aumenta os bytes cobrados no JSON. O limite passado a `decode_bytes` refere-se à saída binária decodificada. A materialização do resultado pode ocorrer antes de o transporte verificar o envelope final. |
+| Cache de validação OAuth | O cache opt-in limita o número de identidades verificadas por transporte, com TTL limitado pela validade da credencial. O tamanho das claims normalizadas depende da política do verificador do host. |
+
+### Persistência de Tasks pelo host
+
+`TaskStorage` e `TaskExecution` permitem um backend persistente sem
+alterar o core. O registro durável precisa conservar o ID, a partição
+de identidade, os scopes exigidos, a expiração, o estado, o resultado
+e as chaves de input emitidas e consumidas. Operações por ID reaplicam
+a autorização antes de devolver ou alterar o registro. A criação, a
+atualização de respostas e as transições terminais devem ser atômicas
+no backend, inclusive quando dois workers recebem a mesma conclusão.
+
+Um `TaskHandle` mantém o objeto de execução local ao processo.
+Um backend pode reconstruir esse objeto a partir da chave durável,
+mas o stop token só sinaliza workers daquele processo. Entre processos,
+o provedor precisa propagar o cancelamento por seu próprio mecanismo
+e reconciliar tarefas em andamento com o executor de domínio após
+reiniciar. A retenção de payload pode usar expiração no backend,
+com precedência explícita sobre conclusões tardias. O exemplo de
+provedor persistente fica adiado até haver um backend de aplicação
+para exercitar essas garantias.
+
+O store em memória determina o diagnóstico de conclusão sob o mesmo
+lock que publica a transição. Assim, uma segunda conclusão concorrente
+vê o estado já publicado, e a rejeição por orçamento deixa os dados
+anteriores disponíveis. `TaskExecution::complete` continua com retorno
+booleano para que provedores existentes mantenham sua interface.
+
+### Lifecycle de continuações MRTR
+
+O servidor mantém ownership do estado enquanto aguarda respostas. A
+conclusão consome o token sob o lock de armazenamento e libera seu
+orçamento, transferindo estado e respostas ao contexto da chamada. Uma
+resposta parcial acima do orçamento é rejeitada antes de alterar o
+estado. Interrupção da conexão pode ser seguida de retomada por outra
+conexão com o mesmo contexto autenticado. Se o cliente abandonar a
+operação sem enviar mais mensagens, a continuação vence pelo TTL e é
+removida na próxima manutenção do armazenamento.
+
+Um provider externo precisaria realizar correlação, atualização parcial
+e consumo único como operações atômicas. O vínculo com método, alvo,
+argumentos, metadata, identidade e número da rodada precisa sobreviver
+à mudança de processo. O provider fica adiado até existir uma integração
+que precise de retenção entre processos ou reinícios.
+
+### Cache de resultados
+
+O ponto de integração atual fica na aplicação, que recebe
+`ToolListPage::cache_hint` ou lê `read_cache_hint(result)`. O SDK
+exige um resultado moderno completo com TTL representável e scope
+reconhecido. O consumidor usa apenas TTL positivo e combina o prazo
+anunciado com seus limites locais de retenção e validade da identidade.
+
+Uma chave de cache precisa identificar o endpoint efetivo e a revisão,
+o método, os parâmetros efetivos (incluindo o cursor, quando presente)
+e as capabilities e metadata que variam a resposta. Uma entrada privada
+também precisa de partição de identidade, incluindo tenant, issuer,
+subject, scopes e versão da política se afetarem a leitura. Use
+identificadores da aplicação para a partição, sem gravar credenciais.
+Mesmo com scope público, a aplicação pode manter a entrada privada
+quando a resposta depende de contexto que ela não consegue representar.
+
+Eventos de mudança de catálogo invalidam a descoberta e as páginas do
+catálogo correspondente. Uma atualização de recurso invalida as
+leituras daquela URI. Após perda de eventos, expiração de credencial
+ou mudança de permissões, descarte as entradas atingidas antes de
+reutilizar resultados. Se um cursor deixar de ser aceito, reinicie a
+paginação e descarte as páginas encadeadas. Um resultado em trânsito
+iniciado antes da invalidação não deve repovoar a partição invalidada.
+
+Um provider futuro pode receber a chave normalizada, o resultado e o
+prazo e oferecer busca, publicação e invalidação por partição. A
+política de elegibilidade fica separada do armazenamento. O SDK
+atualmente anuncia validade para descoberta, listagem e leitura de
+recursos. A aplicação mantém controle integral do cache. O provider
+fica adiado até haver um consumidor com política e backend concretos.
+
+### Mutação do registry em runtime
+
+O registry padrão sela a configuração antes de servir. O modo dinâmico
+permite inserções conforme as regras de publicação existentes. Os
+cursores guardam o tamanho do catálogo como geração, suficiente para
+detectar inserções que alteram esse tamanho. Substituições de cardinalidade
+igual exigiriam uma geração monotônica explícita por catálogo.
+
+Uma futura publicação atômica deve validar a nova versão antes de
+torná-la visível. Uma chamada que já selecionou sua definição mantém
+schema, política de execução e ownership do callback dessa versão até
+concluir. Novas chamadas selecionam a versão publicada e reaplicam as
+regras de autorização da definição vigente. Uma continuação vinculada
+a uma definição retirada precisa falhar de forma explícita ou continuar
+sob a definição original após nova autorização. Ela jamais deve ser
+executada por um substituto devido apenas a coincidência de nome.
+
+A publicação deve invalidar cursores afetados e emitir a notificação
+depois de tornar a nova versão visível, fora do lock de publicação.
+Bindings clientes precisam refazer a descoberta após a invalidação
+para recuperar o contrato atual. Atualização e remoção permanecem
+adiadas até que um consumidor precise dessas semânticas.
+
 No HTTP, o estado vive em memória. O TTL mede inatividade a partir da
 conclusão do último POST da sessão, inclusive quando uma chamada dura
 mais que o TTL. Não há continuidade
@@ -638,6 +751,23 @@ Na sondagem stdio, um temporizador escreve um único initialize se o processo
 permanecer silencioso. A thread da chamada continua lendo o mesmo pipe.
 Cada requisição usa um ID distinto, de modo que uma resposta tardia à descoberta
 pode ser descartada antes ou depois da resposta de inicialização.
+
+Chamadas pendentes em um executor externo usam uma fila ordenada por
+deadline absoluto. A primeira operação com deadline futuro inicia a thread
+compartilhada. O executor do host nunca precisa avançar a fila de timers.
+A entrada guarda uma referência fraca à operação e é removida quando o
+executor inicia o trabalho, o chamador cancela ou o cliente fecha. A
+expiração retira a entrada e libera o mutex antes de concluir a operação.
+Uma reivindicação atômica garante conclusão única nas corridas entre
+executor, expiração e cancelamento.
+
+Clientes e operações pendentes mantêm o scheduler vivo. Ao liberar a
+última referência, o SDK solicita a parada da thread. Se a última
+referência é liberada durante uma expiração, a própria thread mantém a
+fila viva até sair. O callback de uma
+expiração executa nessa thread e deve encaminhar trabalho demorado para
+um executor da aplicação. Um temporizador do event loop do host
+introduziria uma dependência desse loop para concluir futures em fila.
 
 No HTTP moderno, o cliente lê as anotações `x-mcp-header` do catálogo e
 exclui descritores inválidos da página. A primeira chamada dinâmica consulta
@@ -719,6 +849,58 @@ Metadados que acompanham o resultado permanecem acessíveis em `response`. A
 compatibilidade descreve os schemas anunciados no momento da descoberta e o
 subconjunto implementado da semântica de inclusão.
 [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-validation)
+
+### Composição da API assíncrona
+
+Futures e callbacks usam o mesmo exchange, decoder e mecanismo de
+conclusão única. A conversão opcional de `CallOutcome<T>` para
+`std::expected<T, std::exception_ptr>` ocorre após a conclusão e
+mantém o objeto da exceção. O caminho síncrono continua direto.
+
+Um awaitable teria de controlar a retomada inline, bem como a corrida
+entre destruição do frame da corrotina e conclusão por worker,
+cancelamento ou deadline. O loop da aplicação também precisa poder
+escolher a thread de retomada. A integração atual oferece o callback
+como ponto de adaptação ao scheduler do consumidor. Um awaitable
+gerenciado pelo SDK fica adiado até haver um contrato de ownership
+para frames suspensos.
+
+### Observabilidade de runtime
+
+O observador do dispatcher cobre os desfechos JSON-RPC e o stop token.
+O observador do stdio concorrente mede fila, bytes dos frames e entrega
+da resposta final. A aplicação configura cada callback antes de servir.
+Os eventos carregam dados de contagem e tempo, sem IDs, parâmetros ou
+credenciais. O relógio de fila só é consultado quando o observador está
+habilitado.
+
+Para HTTP, a admissão do SDK começa no handler. Espera no listener,
+trabalho do proxy e escrita efetiva do socket pertencem ao host HTTP.
+Uma medição futura de admissão deve marcar essa fronteira e distinguir
+rejeição do transporte, decisão de autorização e finalização SSE.
+Contadores de ocupação de Tasks e subscriptions fazem mais sentido
+como snapshots opcionais dos respectivos stores, já que remoção por
+TTL e conclusão externa podem ocorrer fora do dispatcher. Hits de
+cache de resultados pertencem à aplicação que mantém esse cache.
+
+### Ownership e concorrência
+
+| API | Ownership e execução |
+| --- | --- |
+| `Client` | Um coordenador configura o cliente, inicia operações e chama `close()`. Cada chamada assíncrona usa seu exchange e ocupa uma vaga enquanto está em fila ou em execução. A conclusão é única. O executor pode executar inline. Cancelamento e expiração em fila podem entregar o resultado na thread que os sinaliza. |
+| `BoundTool` | Mantém o contrato encontrado no binding e usa o `Client` original por referência a cada invocação. O cliente precisa sobreviver ao uso do handle. Chamadas seguem o mesmo contrato de coordenação do cliente. |
+| `RequestContext` | O handler recebe referências à identidade, metadata e estado da requisição, válidas durante a chamada. Copie os dados e o `stop_token` necessários a um worker. Use os reporters de progresso e logging durante a requisição que criou o contexto. |
+| `TaskHandle` e `TaskExecution` | Cópias compartilham a execução, inclusive com um callback externo. O store em memória sincroniza transições e snapshots do estado. Implementações próprias precisam coordenar chamadas concorrentes por handles e pelo dispatcher. Um estado terminal impede nova conclusão. |
+| `TaskStorage` | O servidor retém o provedor compartilhado. Operações por ID podem ocorrer em paralelo e recebem a identidade emprestada durante cada chamada. O provedor controla sua persistência, TTL e o pedido cooperativo de stop. |
+| `HttpTransport` | O host conserva o listener durante o atendimento. Handlers montados retêm o servidor RPC e o estado do transporte. Configure o listener antes de aceitar conexões. Callbacks de autorização e subscriptions podem executar em paralelo. |
+| Transporte customizado | O host mantém vivos os objetos emprestados pelo transporte. Controles de chamada carregam deadline, cancelamento e orçamento de resposta. Para suporte assíncrono, uma factory fornece um exchange independente ou com multiplexação explicitamente coordenada. |
+
+Agende a próxima chamada no mesmo cliente para depois do retorno do
+callback de conclusão. `close()` solicita cancelamento das operações e aguarda
+a liberação dos exchanges. O callback de conclusão pode ainda estar em
+execução quando `close()` retornar. Para despachar resultado a uma
+interface Qt, poste a atualização ao event loop e preserve o receptor
+até sua entrega. [Consumidor Qt](../examples/qt_consumer).
 
 ### Cliente Streamable HTTP
 

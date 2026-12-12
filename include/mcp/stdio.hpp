@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <iosfwd>
@@ -13,6 +14,17 @@ namespace mcp {
 // be run inline or scheduled once by the host.
 using StdioExecutor = std::function<bool(std::function<void()>)>;
 using StdioAuthorization = std::function<bool(const AuthContext *, const Json &)>;
+
+enum class StdioRequestOutcome { completed, rejected, cancelled, write_failed };
+
+struct StdioRequestObservation {
+    StdioRequestOutcome outcome;
+    std::size_t input_bytes;
+    std::size_t response_bytes;
+    std::optional<std::chrono::nanoseconds> queue_time{};
+};
+
+using StdioRequestObserver = std::function<void(const StdioRequestObservation &)>;
 
 struct StdioOptions {
     // Per-message limit for incoming JSON and outgoing client JSON, excluding LF.
@@ -38,12 +50,22 @@ struct StdioOptions {
     std::size_t max_in_flight_bytes = 16 * detail::default_message_bytes;
     // Opt in to concurrent client calls on one descriptor-backed connection.
     std::size_t max_parallel_client_requests = 0;
+    // Concurrent server requests only. Invoked inline and potentially concurrently.
+    StdioRequestObserver request_observer{};
 };
 
 template <class Modifier>
 concept StdioModifier = ConfigurationModifier<Modifier, StdioOptions>;
 
 namespace stdio_args {
+
+struct ObserveRequests {
+    StdioRequestObserver value;
+    void operator()(StdioOptions &options) const & { options.request_observer = value; }
+    void operator()(StdioOptions &options) && {
+        options.request_observer = std::move(value);
+    }
+};
 
 struct Executor {
     StdioExecutor value;

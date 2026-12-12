@@ -173,6 +173,16 @@ struct MaxBytesPerPage {
 
 } // namespace catalog_args
 
+struct InputContinuationLimits {
+    std::size_t capacity = 128;
+    std::chrono::milliseconds ttl = std::chrono::minutes(5);
+    std::size_t max_continuation_bytes = detail::default_message_bytes;
+    std::size_t max_stored_bytes = 128 * detail::default_message_bytes;
+    // Zero leaves the corresponding count limited only by other budgets.
+    std::size_t max_inputs_per_round = 0;
+    std::size_t max_rounds = 0;
+};
+
 enum class CacheOperation {
     discover,
     list_tools,
@@ -238,6 +248,17 @@ class MCP_CORE_API Server {
     // Modern cache hints are disabled by default. Configure before serving.
     // Shared hints apply only to anonymous requests.
     void set_cache_hint(CacheOperation operation, CacheHint hint);
+
+    // Configure modern input continuation storage before serving.
+    void set_input_continuation_limits(InputContinuationLimits limits);
+    template <ConfigurationModifier<InputContinuationLimits>... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    void set_input_continuation_limits(Modifiers &&...modifiers) {
+        set_input_continuation_limits(
+            compose_configuration<InputContinuationLimits>(
+                std::forward<Modifiers>(modifiers)...));
+    }
+
     void enable_subscriptions(SubscriptionOptions options = {});
 
     template <SubscriptionModifier... Modifiers>

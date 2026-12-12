@@ -17,6 +17,15 @@ namespace mcp {
 using TaskInputRequest =
     std::variant<FormElicitation, UrlElicitation, RootsRequest, SamplingRequest>;
 
+enum class TaskCompletionStatus {
+    completed,
+    inactive,
+    invalid_result,
+    result_limit,
+    storage_limit,
+    provider_rejected,
+};
+
 // Validate a response against the matching outstanding input request.
 // Custom methods require an object response and define their own semantics.
 [[nodiscard]] MCP_CORE_API bool valid_task_input_response(
@@ -44,6 +53,8 @@ class MCP_CORE_API TaskHandle {
     [[nodiscard]] std::stop_token stop_token() const;
     [[nodiscard]] Json snapshot() const;
     [[nodiscard]] bool complete(const ToolResult &result) const;
+    [[nodiscard]] TaskCompletionStatus
+    complete_with_status(const ToolResult &result) const;
     [[nodiscard]] bool fail(int code, std::string message) const;
     [[nodiscard]] bool request_input(TaskInputRequest request) const;
     [[nodiscard]] bool request_input(std::string key, Json request) const;
@@ -64,8 +75,7 @@ template <class Output> class TypedTaskHandle {
     template <class Value = Output>
         requires(!std::is_void_v<Output> && std::same_as<Value, Output>)
     [[nodiscard]] bool complete(const Value &value) const {
-        return handle_.complete(
-            detail::make_result(value, false, ProtocolVersion::v2026_07_28));
+        return complete_with_status(value) == TaskCompletionStatus::completed;
     }
 
     template <class Result>
@@ -73,21 +83,51 @@ template <class Output> class TypedTaskHandle {
                  std::same_as<typename expected_traits<Result>::value_type,
                               Output>)
     [[nodiscard]] bool complete(Result &&result) const {
-        return handle_.complete(detail::make_result(
-            std::forward<Result>(result), false, ProtocolVersion::v2026_07_28));
+        return complete_with_status(std::forward<Result>(result)) ==
+               TaskCompletionStatus::completed;
     }
 
     template <class Value>
         requires(!std::is_void_v<Output> && std::same_as<Value, Output>)
     [[nodiscard]] bool complete(MultimodalResult<Value> result) const {
-        return handle_.complete(detail::make_result(
-            std::move(result), false, ProtocolVersion::v2026_07_28));
+        return complete_with_status(std::move(result)) ==
+               TaskCompletionStatus::completed;
     }
 
     [[nodiscard]] bool complete() const
         requires std::is_void_v<Output>
     {
-        return handle_.complete(ToolResult::structured(Json::object()));
+        return complete_with_status() == TaskCompletionStatus::completed;
+    }
+
+    template <class Value = Output>
+        requires(!std::is_void_v<Output> && std::same_as<Value, Output>)
+    [[nodiscard]] TaskCompletionStatus complete_with_status(const Value &value) const {
+        return handle_.complete_with_status(
+            detail::make_result(value, false, ProtocolVersion::v2026_07_28));
+    }
+
+    template <class Result>
+        requires(expected_traits<Result>::value &&
+                 std::same_as<typename expected_traits<Result>::value_type,
+                              Output>)
+    [[nodiscard]] TaskCompletionStatus complete_with_status(Result &&result) const {
+        return handle_.complete_with_status(detail::make_result(
+            std::forward<Result>(result), false, ProtocolVersion::v2026_07_28));
+    }
+
+    template <class Value>
+        requires(!std::is_void_v<Output> && std::same_as<Value, Output>)
+    [[nodiscard]] TaskCompletionStatus
+    complete_with_status(MultimodalResult<Value> result) const {
+        return handle_.complete_with_status(detail::make_result(
+            std::move(result), false, ProtocolVersion::v2026_07_28));
+    }
+
+    [[nodiscard]] TaskCompletionStatus complete_with_status() const
+        requires std::is_void_v<Output>
+    {
+        return handle_.complete_with_status(ToolResult::structured(Json::object()));
     }
 
     [[nodiscard]] bool fail(int code, std::string message) const {

@@ -181,6 +181,20 @@ template <class T>
     return MultimodalResult<std::decay_t<T>>{std::forward<T>(value), {}};
 }
 
+// Select the value that defines the schema in a variadic result.
+template <class T> struct Structured {
+    T value;
+};
+
+template <class T, class... Blocks>
+    requires(std::constructible_from<Content, Blocks &&> && ...)
+[[nodiscard]] auto result(Structured<T> structured, Blocks &&...blocks) {
+    auto composed = multimodal_result(std::forward<T>(structured.value));
+    composed.content.reserve(sizeof...(Blocks));
+    (composed.content.emplace_back(std::forward<Blocks>(blocks)), ...);
+    return composed;
+}
+
 class MCP_CORE_API ToolResult {
   public:
     static ToolResult structured(Json object);
@@ -207,12 +221,14 @@ class MCP_CORE_API ToolResult {
 
   private:
     friend class Server;
+    friend class TaskHandle;
     static ToolResult deferred(Json snapshot);
     struct State;
 
     ToolResult(std::vector<Content> content, bool is_error,
                std::optional<Json> structured);
     [[nodiscard]] Json wire_content() const;
+    [[nodiscard]] bool is_complete_result() const noexcept;
     [[nodiscard]] Json to_wire() const &;
     [[nodiscard]] Json to_wire() &&;
     std::shared_ptr<State> state_;

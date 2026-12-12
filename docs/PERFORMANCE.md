@@ -43,6 +43,346 @@ The fixture verifies initialization and an echo round trip before timing. The
 measurements cover single-threaded server work. Transport and build measurements
 and per-request allocation counts use the separate procedures below.
 
+## Consolidation baseline
+
+Compared `a8f21eb` and `d04a7a6` on an AMD Ryzen 9 5900X, Linux x86-64
+6.14, GCC 14.2.0 with libstdc++, and Ninja Release (`-O3 -DNDEBUG`).
+Both builds used static libraries, HTTP without mTLS, examples and benchmarks,
+with SDK tests disabled and the same local JSON and cpp-httplib headers.
+The in-process benchmark ran ten samples pinned to logical CPU 2.
+The transport driver ran in the Native Lab on CPUs 2–3, with one session and
+250 measured calls per workload. The current HTTP benchmark explicitly
+opts into unauthenticated local development and binds to loopback.
+
+| In-process round trip | Old p50/p95 (µs) | Current p50/p95 (µs) | Allocations old/current | Allocated bytes old/current |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 3.84 / 3.96 | 4.18 / 4.86 | 87 / 87 | 5,288 / 5,376 |
+| Small | 6.77 / 7.03 | 7.46 / 7.89 | 142 / 142 | 8,008 / 8,096 |
+| Medium | 66.99 / 71.39 | 70.98 / 71.44 | 1,274 / 1,274 | 75,150 / 75,238 |
+| Large | 1,181.15 / 1,410.04 | 1,104.17 / 1,205.45 | 18,574 / 18,574 | 1,144,058 / 1,144,146 |
+
+Large dispatch p50 moved from 1,033 to 606 µs. Isolated large parse
+increased from 331 to 345 µs and result serialization from 390 to 441 µs.
+Trivial dispatch increased from 1.98 to 2.23 µs. These rows time separate
+operations and their figures cannot be added to recover the round trip.
+
+| Transport | Trivial p50 old/current (µs) | Trivial calls/s old/current | Startup old/current (ms) | Peak server RSS old/current (KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Stdio | 53.78 / 57.20 | 17,172 / 15,684 | 1.77 / 1.63 | 5,072 / 5,512 |
+| HTTP | 98.04 / 105.90 | 9,410 / 9,034 | 3.13 / 3.15 | 5,668 / 6,288 |
+
+| Unstripped artifact | Old bytes | Current bytes |
+| --- | ---: | ---: |
+| `mcp_minimal_stdio` | 425,760 | 1,827,584 |
+| `mcp_typed_stdio` | 593,744 | 1,998,136 |
+| `mcp_http_server` | 1,192,544 | 2,622,784 |
+| `libmcp_core.a` | 831,242 | 3,601,862 |
+
+The baseline minimal stdio executable contained client symbols. The
+static stdio archive placed both transports in one object, and inspecting
+the core archive's undefined symbols identified a second link dependency
+from MCP Apps' resource reader to `Client::read_resource_typed`.
+Separating the server-side entry points from client I/O in both components
+reduced the minimal executable from 1,827,584 to 1,257,072 bytes (31.2%)
+and the typed server from 1,998,136 to 1,428,120 bytes (28.5%) in the same
+Release build. The minimal executable's symbol table no longer contains
+`mcp::Client::` symbols.
+
+One transport run per configuration is insufficient to characterize small
+timing deltas. The build comparison uses separate fresh trees below.
+
+The existing concurrent registry benchmark also ran with the same
+toolchain and static configuration. Workers were pinned to CPUs 2–9
+with 20,000 calls per worker and nine samples. Median throughput at
+1, 2, 4 and 8 workers was 539k, 980k, 1.92M and 3.10M calls/s for
+`a8f21eb` and 446k, 850k, 1.68M and 2.68M calls/s for the consolidation
+worktree. The measurement covers dispatch of already parsed requests
+with a dedicated tool per worker.
+
+### Build and installed consumer
+
+Native Lab on the same Ryzen 9 5900X and kernel 6.14.0-1020-oem.
+GCC 14.2.0 with libstdc++ 20240908, CMake 4.5.1 and Ninja 1.11.1,
+Release (`-O3 -DNDEBUG`), pinned to logical CPUs 2–9. The sources were
+the `a8f21eb` archive and the consolidation worktree on `d04a7a6`
+(manifest digest at measurement start `c15d3ab6c6d5f1952`).
+Both configurations used static libraries, HTTP without mTLS, tests
+enabled, examples and benchmarks disabled, and the same local
+nlohmann/json 3.12.0 and cpp-httplib 0.65.0 trees. Each run used a new
+build directory. The order was baseline, consolidation, consolidation,
+baseline.
+
+Build the three library targets with `--parallel 2`. Remove only
+`CMakeFiles/mcp_core.dir/src/server.cpp.o` with `ninja -t clean` and
+build the same targets again to measure a single-source incremental
+rebuild. Then build `mcp_protocol_tests` with one job. This test build
+starts with all library objects already present.
+
+Install each SDK and move its prefix before configuring the external
+consumer with `CONSUMER_WITH_HTTP=ON` and `CMAKE_PREFIX_PATH` set to the
+moved prefix. Both use the same `a8f21eb` consumer source with a
+compile-time check that sets `Access::InsecureLocalDevelopment` when the
+option is available. Build it with one job and run the executable.
+The consumer configuration and compilation are measured independently.
+GNU `time` reports wall time and maximum
+RSS of a process in the command tree. The library build RSS does not
+sum concurrently running compiler processes.
+
+| Step | Baseline wall (s) | Consolidation wall (s) | Baseline max RSS (MiB) | Consolidation max RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Configure SDK | 0.27 | 0.27 | 23.6 | 24.0 |
+| Build three libraries | 21.56 | 58.71 | 776.6 | 1,063.7 |
+| Recompile `server.cpp` and archive core | 5.81 | 14.76 | 500.7 | 874.4 |
+| Build protocol test executable | 15.05 | 37.32 | 716.7 | 1,659.2 |
+| Configure installed consumer | 0.26 | 0.26 | 23.8 | 23.7 |
+| Compile and link installed consumer | 11.79 | 12.41 | 779.1 | 790.9 |
+
+The table reports medians of two runs. All four consumer executables
+ran successfully. At the time of this comparison, the protocol tests
+had independent CTest entry points in a single translation unit, which
+grew from 1,077 to 6,654 lines. Compiling that unit used about 2.3
+times the previous peak RSS. The internal build figures include the
+additional SDK functionality and test coverage. The identical external
+consumer provides a separate comparison for downstream compilation.
+
+### Separate Tasks and MRTR test builds
+
+The Tasks and MRTR cases now compile in their own translation units
+and link into the existing aggregate executable. Using the same Release
+build, CPU affinity and dependencies above, two serial rebuilds per row
+removed only the listed test objects and retained the compiled SDK
+libraries. Each time includes the final link.
+
+| Protocol test objects rebuilt | Median wall (s) | Median max RSS (MiB) |
+| --- | ---: | ---: |
+| Original single unit | 37.32 | 1,659.2 |
+| All three units | 51.54 | 1,422.0 |
+| MRTR unit | 9.55 | 690.4 |
+| Tasks unit | 9.92 | 725.2 |
+
+Local edits in either extracted domain rebuild in about one quarter of
+the original time. Rebuilding all units serially takes 38% longer and
+reduces the maximum RSS of an individual process by 14%. This measurement
+does not estimate aggregate memory for parallel builds.
+
+### Minimal server profiles
+
+The seven `mcp_profile_*` targets build separate two-tool executables.
+`raw` uses direct JSON handlers and `typed` infers contracts from
+the handlers. The HTTP variants run the same typed scalar workload
+over loopback. The authenticated variant checks a synthetic bearer
+credential locally, with no provider network calls or TLS. The
+subscription variant keeps one acknowledged SSE listener open and
+idle during the calls. The Tasks variant completes a Task in the
+starter and the client polls for the result. The multimodal variant
+creates and Base64-encodes a synthetic 64 KiB image per call.
+
+```sh
+cmake --build build/perf --target mcp_profile_raw mcp_profile_typed \
+  mcp_profile_http mcp_profile_auth mcp_profile_tasks \
+  mcp_profile_subscriptions mcp_profile_multimodal
+taskset -c 2-3 python3 benchmarks/profiles.py build/perf --trials 7
+```
+
+Native Lab, Ryzen 9 5900X, GCC 14.2/libstdc++, Ninja Release,
+static libraries, HTTP enabled without mTLS. The worktree was based
+on `d04a7a6`. Each profile used seven fresh processes with 15 warmup
+calls and 120 measured calls per process, one request at a time.
+Startup includes the `server/discover` round trip. The idle sample
+for the subscription profile is taken after acknowledgement. RSS
+comes from `/proc`, and the peak is sampled after the batch.
+Latency includes transport and response decoding in the Python client.
+The table reports the median of each per-process statistic.
+
+| Profile | Startup (ms) | Call p50 / p95 (µs) | Idle / peak RSS (KiB) | Idle threads | Unstripped bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stdio direct JSON | 1.27 | 40.28 / 62.18 | 4,240 / 4,240 | 1 | 1,213,576 |
+| Stdio typed | 1.23 | 38.74 / 52.22 | 4,292 / 4,312 | 1 | 1,250,176 |
+| HTTP loopback | 1.73 | 157.13 / 208.26 | 5,164 / 5,276 | 9 | 1,942,160 |
+| HTTP authenticated | 1.78 | 160.39 / 216.19 | 5,168 / 5,260 | 9 | 1,947,072 |
+| Stdio Tasks | 1.35 | 56.28 / 94.15 | 4,540 / 5,020 | 2 | 1,246,072 |
+| HTTP with subscription | 1.82 | 156.15 / 213.06 | 5,248 / 5,396 | 10 | 1,942,160 |
+| Stdio multimodal | 1.30 | 619.99 / 825.81 | 4,300 / 4,872 | 1 | 1,326,064 |
+
+The Task row times creation and immediate completion. Its separate
+`tasks/get` round trip took 41.83 µs p50. Completed Task results
+remain in the store until expiry, so the batch includes retained
+payloads. The expiry worker appears only when a store is configured.
+The three stdio profiles without Tasks used one thread. An idle SSE
+listener adds one worker in this workload. The
+[HTTP worker measurements](#http-workers-and-long-lived-streams)
+cover the contention that arises with concurrent callers.
+These samples bound the observed startup and memory footprint of the
+disabled paths. Small latency differences and allocator-level costs
+need dedicated measurements.
+
+### HTTP workers and long-lived streams
+
+`mcp_http_worker_bench` fixes the cpp-httplib listener pool at eight
+workers and serves one MCP 2026-07-28 tool that waits 20 ms. The driver
+compares JSON replies with SSE progress replies. In the subscription runs,
+two idle listeners stay connected after their acknowledgement for the whole
+batch. Each caller reuses one HTTP connection. The benchmark registers the
+tool for concurrent execution. Pass `--serialized` to measure the default
+per-tool serialization as a control.
+
+```sh
+cmake --build build/perf --target mcp_http_worker_bench
+taskset -c 2-9 python3 benchmarks/http_workers.py \
+  build/perf/mcp_http_worker_bench sse --workers 8 --subscriptions 2 --calls 16
+```
+
+The driver samples server thread count, RSS, high-water RSS and virtual
+memory every 5 ms. The tool samples its own reserved stack and depth at
+handler entry on Linux x86-64 and AArch64. The latter is the distance
+from the top of the stack to a local variable. It measures one handler
+position. An independent loop measures 200 create-and-join operations
+with an empty thread body.
+
+Native Lab, Linux x86-64, eight CPUs of affinity, three runs per combination
+and 16 calls per caller. The table shows medians across the three runs.
+
+| Callers | Idle subscriptions | JSON calls/s | SSE calls/s | JSON p99 (ms) | SSE p99 (ms) | Peak threads |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0 | 48.6 | 48.6 | 20.5 | 20.5 | 10 |
+| 1 | 2 | 48.6 | 48.6 | 20.5 | 20.5 | 12 |
+| 4 | 0 | 193.8 | 193.8 | 21.2 | 21.2 | 13 |
+| 4 | 2 | 193.7 | 193.8 | 21.3 | 21.4 | 15 |
+| 8 | 0 | 386.9 | 386.8 | 22.0 | 22.5 | 17 |
+| 8 | 2 | 195.5 | 195.5 | 347.2 | 346.2 | 17 |
+
+The server held nine idle threads and eleven with two subscriptions.
+Each subscription occupies one of the existing listener workers and
+adds one stream worker. At eight callers with two subscriptions, six
+listener workers are available for calls. Persistent connections can
+hold those workers across calls, so the queueing delay is concentrated
+in the tail. The single serialized control at eight callers and zero
+subscriptions reached 49.7 calls/s and 160.9 ms p95.
+
+Median sampled peak RSS across scenarios ranged from 5.2 to 5.7 MiB.
+Comparing the warmed measurements with zero and two subscriptions gave
+92–168 KiB additional process RSS. This comparison includes allocator
+and process effects. Each sampled tool thread reserved 8 MiB of virtual
+stack space. The handler depth samples were about 22 KiB for JSON and
+13 KiB for SSE. Thread creation plus join typically took about 28 µs
+at p50 and 34 µs at p95.
+
+A dispatch executor could amortize thread creation. The contention
+observed here comes from occupied listener workers, which remain
+occupied while serving a stream. The host can size the listener pool
+and use HTTP admission limits to cap concurrent work.
+
+### Large catalogs
+
+`mcp_catalog_bench` uses the public client with an in-process transport and
+MCP 2026-07-28. The flat fixture has two scalar properties. The nested
+fixture has 12 properties with three nested object levels. Each has a typed
+tool sorted last, and the scoped fixture hides every second raw tool from
+an authenticated caller. Pages are capped at 100 tools and 256 KiB of JSON.
+Registration includes schema copies and sealing in the immutable mode.
+Listing includes client decoding and an explicit serialization of each
+response to measure wire bytes. Discovery measures the handshake separately.
+
+```sh
+cmake --build build/perf --target mcp_catalog_bench mcp_multimodal_bench
+/usr/bin/time -f '%M' taskset -c 2 build/perf/mcp_catalog_bench 10000 nested dynamic scoped
+/usr/bin/time -f '%M' taskset -c 2 build/perf/mcp_multimodal_bench 2097152 deferred
+```
+
+Five fresh processes per configuration, pinned to CPU 2 under the same
+GCC 14.2.0 static Release setup above. The figures below use the consolidation
+worktree based on `d04a7a6`. RSS delta is the median of each process's
+RSS change across registration and includes allocator overhead. Peak RSS
+also includes clients, transient JSON and cursor state.
+
+| Tools | Profile | Pages | Register (ms) | List (ms) | Bind (ms) | Registration RSS delta (MiB) | Peak RSS (MiB) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | Flat, immutable, anonymous | 1 | 0.03 | 0.10 | 0.07 | 0.36 | 4.96 |
+| 100 | Flat, immutable, anonymous | 1 | 0.17 | 0.59 | 0.41 | 0.52 | 5.51 |
+| 1,000 | Flat, immutable, anonymous | 10 | 1.54 | 4.66 | 3.96 | 2.18 | 7.21 |
+| 10,000 | Flat, immutable, anonymous | 100 | 15.90 | 47.49 | 43.33 | 18.80 | 23.89 |
+| 10 | Nested, dynamic, scoped | 1 | 0.17 | 0.33 | 0.23 | 0.54 | 5.32 |
+| 100 | Nested, dynamic, scoped | 1 | 1.50 | 3.13 | 2.08 | 2.57 | 9.47 |
+| 1,000 | Nested, dynamic, scoped | 6 | 14.92 | 26.39 | 20.93 | 22.86 | 31.96 |
+| 10,000 | Nested, dynamic, scoped | 51 | 149.76 | 243.55 | 210.00 | 225.76 | 234.84 |
+
+The full factorial at 1,000 tools isolates the effects of schema shape,
+scope and registry mode. For anonymous immutable catalogs, the nested
+schema raised median listing from 4.66 to 49.92 ms. Adding the scoped
+filter to the nested immutable fixture brought listing to 26.06 ms.
+With the same anonymous nested schema, dynamic mode listed in 49.57 ms.
+At 10,000 nested tools with the scoped reader, listing included 85.10 ms
+of server dispatch and 33.67 ms of explicit serialization. Discovery
+took 43 µs and a bound call averaged 6.7 µs. Binding requested all 51
+pages again, even after an explicit listing. Any reuse policy needs to
+account for scope, request metadata and registry changes.
+
+### Multimodal payloads
+
+`mcp_multimodal_bench` uses synthetic image bytes. It times Base64
+conversion, result construction, JSON projection, dump and parse,
+then an in-memory stdio exchange. Immediate mode calls a tool that
+returns the result. Deferred mode first completes and reads a TaskStore
+entry, then serves the completed snapshot through `tasks/get`.
+Both modes verify the bytes and wire content. The fixture raises the
+stdio response budget to 8 MiB for large frames.
+
+| Binary payload | Immediate stdio (ms) | Task completion (ms) | Deferred stdio (ms) | Immediate peak RSS (MiB) | Deferred peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 KiB | 0.36 | 0.41 | 0.41 | 5.50 | 5.70 |
+| 512 KiB | 2.49 | 2.53 | 2.52 | 11.98 | 12.59 |
+| 2 MiB | 9.58 | 10.68 | 11.03 | 34.80 | 36.57 |
+| 4 MiB | 22.85 | 22.74 | 21.15 | 63.12 | 72.68 |
+
+At 2 MiB, Base64 encoding and decoding in immediate mode took 4.45 and
+2.04 ms. Moving the encoded image into the result took 6 µs, JSON
+projection took 1.16 ms and dumping the projected value took 8.20 ms.
+The instrumented 2 MiB runs allocated 72.6 MiB in immediate mode and
+73.6 MiB in deferred mode across all measured phases and fixture checks.
+These cumulative C++ allocation counts include repeated materialization
+and serialization. Peak RSS includes all live fixture buffers. Each row
+is a median of five processes. The 4 MiB timings varied across runs, so
+small differences between the two transport paths need more samples.
+
+### JSON processing on the consolidation worktree
+
+The current static Release benchmark ran on GCC 14.2/libstdc++ in
+Native Lab, pinned to CPU 2, with seven timed samples per operation
+and one allocation-instrumented sample. It used the consolidation
+worktree on `d04a7a6`. The large fixture has 512 items and a
+24,073-byte request. Timings below are median nanoseconds per
+operation converted to microseconds. The serialization rows reuse
+the same response DOM and verify that the bounded writer produces
+the same bytes as `dump()`.
+
+| Operation | p50 (µs) | C++ allocations | Allocated bytes |
+| --- | ---: | ---: | ---: |
+| DOM parse + typed decode | 536.22 | 8,741 | 398,751 |
+| SAX tape + typed decode | 414.31 | 6,185 | 915,103 |
+| Typed encode + DOM dump | 329.55 | 7,199 | 390,950 |
+| Direct JSON text writer | 143.61 | 4,109 | 181,277 |
+| Build result DOM then text | 323.89 | 7,199 | 390,950 |
+| Build result text then DOM | 482.34 | 8,239 | 423,308 |
+| Dump existing response DOM | 124.78 | 12 | 141,915 |
+| Serialize response with byte limit | 200.19 | 12 | 141,915 |
+| Count serialized response bytes with limit | 163.59 | 2 | 545 |
+| In-process parse, dispatch and dump | 1,040.93 | 18,574 | 1,144,146 |
+
+`perf` recorded 879 cycle samples with zero lost samples over the
+full benchmark. JSON serialization accounted for 9.66% of self
+samples in its most active serializer entry. These samples combine
+all operation rows. The typed readers include codec validation on
+valid payloads. Schema compatibility checks used during binding
+are part of the separate catalog comparison.
+
+The SAX tape still trades lower decode latency for more total
+allocated bytes in the large fixture. DOM-first remains the
+lower-cost projection when both DOM and text are required. The
+bounded writer charges its enforcement cost on each response,
+while the count-only mode avoids allocating the serialized text
+when checking a retained-byte budget. The default Reader and
+Writer paths remain in place.
+
 ## Dual-era development baseline
 
 Commit `a8f21eb`, GCC 14.2, Linux x86-64, Ninja Release, static libraries,

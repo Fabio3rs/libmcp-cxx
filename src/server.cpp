@@ -22,6 +22,7 @@
 #include <exception>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -399,6 +400,10 @@ bool ToolResult::is_error() const noexcept {
 
 bool ToolResult::has_structured_content() const noexcept {
     return state_ && state_->structured.has_value();
+}
+
+bool ToolResult::is_complete_result() const noexcept {
+    return state_ && !state_->task && !state_->input_requests;
 }
 
 Json ToolResult::wire_content() const {
@@ -789,17 +794,26 @@ struct Server::Impl {
         Json requests;
         Json state;
         Json answers = Json::object();
-        std::chrono::steady_clock::time_point expires;
+        std::chrono::steady_clock::time_point created{};
+        std::size_t number;
         std::size_t fixed_bytes = 0;
+        std::size_t answer_bytes = 2; // Serialized empty JSON object.
+
+        std::size_t stored_bytes() const noexcept {
+            return fixed_bytes + answer_bytes;
+        }
     };
     struct ResumedInput {
         Json pending;
         Json state;
         Json answers;
         Json missing_capabilities = Json::object();
+        std::size_t round_number = 0;
     };
+    InputContinuationLimits input_limits;
     mutable std::mutex input_mutex;
     mutable std::map<std::string, InputRound, std::less<>> input_rounds;
+    mutable std::size_t input_bytes = 0;
 
     static Principal input_principal(const AuthContext *auth) {
         if (auth) {
@@ -812,8 +826,13 @@ struct Server::Impl {
     start_input_round(protocol::Method method, std::string_view operation,
                       const Json &arguments, const Json &application_metadata,
                       const AuthContext *auth, const Json &requests,
-                      const Json &state) const {
-        const auto now = std::chrono::steady_clock::now();
+                      const Json &state, std::size_t previous_round) const {
+        if (previous_round == std::numeric_limits<std::size_t>::max() ||
+            (input_limits.max_rounds && previous_round >= input_limits.max_rounds) ||
+            (input_limits.max_inputs_per_round &&
+             requests.size() > input_limits.max_inputs_per_round)) {
+            return std::nullopt;
+        }
         InputRound round{.method = method,
                          .operation = std::string(operation),
                          .arguments = arguments.dump(),
@@ -821,27 +840,36 @@ struct Server::Impl {
                          .principal = input_principal(auth),
                          .requests = requests,
                          .state = state,
-                         .expires = now + std::chrono::minutes(5)};
+                         .number = previous_round + 1};
         const auto principal_size =
             auth ? auth->issuer.size() + auth->subject.size() : 0;
         round.fixed_bytes = round.operation.size() + round.arguments.size() +
                             round.application_metadata.size() + requests.dump().size() + state.dump().size() +
                             principal_size;
-        if (round.fixed_bytes > detail::default_message_bytes - 2) {
+        if (round.fixed_bytes > input_limits.max_continuation_bytes - round.answer_bytes) {
             return std::nullopt;
         }
         std::scoped_lock lock(input_mutex);
-        std::erase_if(input_rounds, [now](const auto &entry) {
-            return entry.second.expires <= now;
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(input_rounds, [&](const auto &entry) {
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - entry.second.created) < input_limits.ttl) {
+                return false;
+            }
+            input_bytes -= entry.second.stored_bytes();
+            return true;
         });
-        constexpr std::size_t capacity = 128;
-        if (input_rounds.size() >= capacity) {
+        const auto bytes = round.stored_bytes();
+        if (input_rounds.size() >= input_limits.capacity ||
+            bytes > input_limits.max_stored_bytes - input_bytes) {
             return std::nullopt;
         }
         auto token = detail::random_id();
+        round.created = now;
         if (!input_rounds.emplace(token, std::move(round)).second) {
             return std::nullopt;
         }
+        input_bytes += bytes;
         return token;
     }
 
@@ -859,7 +887,10 @@ struct Server::Impl {
             return std::nullopt;
         }
         auto &round = found->second;
-        if (round.expires <= std::chrono::steady_clock::now()) {
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - round.created) >=
+            input_limits.ttl) {
+            input_bytes -= round.stored_bytes();
             input_rounds.erase(found);
             return std::nullopt;
         }
@@ -884,11 +915,15 @@ struct Server::Impl {
             }
             received[key] = answer;
         }
-        if (received.dump().size() >
-            detail::default_message_bytes - round.fixed_bytes) {
+        const auto answer_bytes = received.dump().size();
+        if (answer_bytes > input_limits.max_continuation_bytes - round.fixed_bytes) {
             return std::nullopt;
         }
         if (received.size() < round.requests.size()) {
+            const auto additional_bytes = answer_bytes - round.answer_bytes;
+            if (additional_bytes > input_limits.max_stored_bytes - input_bytes) {
+                return std::nullopt;
+            }
             auto pending = Json::object();
             for (const auto &[key, request] : round.requests.items()) {
                 if (!received.contains(key)) {
@@ -896,10 +931,14 @@ struct Server::Impl {
                 }
             }
             round.answers = std::move(received);
+            round.answer_bytes = answer_bytes;
+            input_bytes += additional_bytes;
             return ResumedInput{std::move(pending), nullptr, nullptr};
         }
         ResumedInput result{Json::object(), std::move(round.state),
                             std::move(received)};
+        result.round_number = round.number;
+        input_bytes -= round.stored_bytes();
         input_rounds.erase(found);
         return result;
     }
@@ -1143,6 +1182,18 @@ void Server::set_catalog_page_size(std::size_t size) {
 void Server::set_catalog_limits(CatalogLimits limits) {
     impl_->configure_catalog(limits.max_items_per_page,
                              limits.max_bytes_per_page);
+}
+
+void Server::set_input_continuation_limits(InputContinuationLimits limits) {
+    if (!limits.capacity || limits.ttl <= std::chrono::milliseconds::zero() ||
+        limits.max_continuation_bytes < 2 || !limits.max_stored_bytes) {
+        throw std::invalid_argument("Invalid input continuation limits");
+    }
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Configure input continuations before serving");
+    }
+    impl_->input_limits = limits;
 }
 
 void Server::enable_tasks(std::shared_ptr<TaskStore> store) {
@@ -2356,6 +2407,7 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
                 return false;
             };
     }
+    std::size_t previous_input_round = 0;
     const auto resume_input =
         [&](std::string_view name, const Json &arguments,
             std::optional<Impl::ResumedInput> &resumed) -> std::optional<Json> {
@@ -2392,6 +2444,7 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
             }
             context.request_state = &resumed->state;
             context.input_responses = &resumed->answers;
+            previous_input_round = resumed->round_number;
         }
         return std::nullopt;
     };
@@ -2411,7 +2464,8 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
                         "Request cancelled");
         }
         const auto next = impl_->start_input_round(method, name, arguments,
-                                                   app_meta, auth, requests, state);
+                                                   app_meta, auth, requests, state,
+                                                   previous_input_round);
         if (!next) {
             return fail(protocol::error_code::internal_error,
                         "Could not store input continuation");
@@ -2760,7 +2814,11 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
         } catch (const TaskCapabilityRequired &) {
             return missing_tasks();
         } catch (const ValidationError &e) {
-            return success(ToolResult::error(e.what()).to_wire());
+            ToolErrorDetails details{.code = "validation_error"};
+            if (!e.path().empty()) {
+                details.path = e.path();
+            }
+            return success(ToolResult::error(e.what(), std::move(details)).to_wire());
         } catch (const ToolError &e) {
             return success(ToolResult::error(e.what()).to_wire());
         } catch (const std::exception &) {

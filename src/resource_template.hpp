@@ -27,13 +27,28 @@ class UriTemplate {
                 break;
             }
             const auto close = value.find('}', open + 1);
-            const auto name = value.substr(open + 1, close - open - 1);
-            if (close == std::string_view::npos || name.empty() ||
+            if (close == std::string_view::npos || close == open + 1) {
+                throw std::invalid_argument("Expected a resource template expression");
+            }
+            auto name = value.substr(open + 1, close - open - 1);
+            const auto prefix = name.front();
+            if (prefix == '/' || prefix == '?' || prefix == '&') {
+                name.remove_prefix(1);
+                // Inverse matching requires every variable. Lower these scalar
+                // operators to literal delimiters and the existing value parser.
+                auto &separator = literals_.back();
+                separator.push_back(prefix);
+                if (prefix != '/') {
+                    separator.append(name);
+                    separator.push_back('=');
+                }
+            }
+            if (name.empty() ||
                 name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklm"
                                        "nopqrstuvwxyz0123456789_.") !=
                     std::string_view::npos ||
                 (!variables_.empty() &&
-                 literal.find_first_of(reserved) == std::string_view::npos)) {
+                 literals_.back().find_first_of(reserved) == std::string_view::npos)) {
                 throw std::invalid_argument("Expected separated scalar "
                                             "expressions in resource template");
             }

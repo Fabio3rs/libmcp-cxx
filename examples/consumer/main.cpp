@@ -5,9 +5,13 @@
 #endif
 
 #include <iostream>
+#include <mcp/client.hpp>
+#include <mcp/configuration.hpp>
 #include <mcp/server.hpp>
 #include <mcp/stdio.hpp>
+#include <optional>
 #include <sstream>
+#include <utility>
 #ifdef MCP_CONSUMER_HTTP
 #ifdef _WIN32
 // Exercise a host that includes the Windows SDK before Winsock 2.
@@ -24,10 +28,16 @@ int main() {
     mcp::Server server{"installed-consumer", "0.1.0"};
     server.tool("failure", mcp::args(),
                 [] { throw mcp::ToolError("error from the consumer"); });
+    server.tool("preview", mcp::args("count"), [](int count) {
+        return mcp::result(mcp::Structured{count}, mcp::TextContent{"preview"});
+    });
     std::istringstream input{
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"};
     std::ostringstream output;
-    if (mcp::run_stdio(server, input, output) != 0) {
+    auto options = mcp::compose_configuration<mcp::StdioOptions>(
+        mcp::stdio_args::MaxMessageBytes{4096});
+    mcp::apply_modifiers(options, mcp::stdio_args::MaxResponseBytes{4096});
+    if (mcp::run_stdio(server, input, output, std::move(options)) != 0) {
         return 1;
     }
     const auto response = mcp::Json::parse(output.str());
@@ -50,6 +60,30 @@ int main() {
     if (!reply || reply->at("result").at("content").at(0).at("text") !=
                       "error from the consumer") {
         return 4;
+    }
+
+    mcp::Session connection;
+    std::optional<mcp::Json> pending;
+    mcp::Client client({
+        [&](const mcp::Json &message, auto) {
+            pending = server.dispatch(connection, message);
+        },
+        [&] { return std::exchange(pending, std::nullopt); },
+    });
+    (void)client.connect(mcp::ProtocolVersion::v2026_07_28, "installed-consumer", "1");
+    const auto preview = client.call_dynamic("preview", {{"count", 2}});
+    if (preview.at("structuredContent") != 2 ||
+        preview.at("content").at(0).at("text") != "preview") {
+        return 5;
+    }
+    try {
+        (void)client.call_dynamic("preview", {{"count", "invalid"}});
+        return 6;
+    } catch (const mcp::CallError &error) {
+        if (error.kind() != mcp::CallError::Kind::tool ||
+            error.error_path() != R"($.arguments["count"])") {
+            return 7;
+        }
     }
 #ifdef MCP_CONSUMER_HTTP
     auto http_server =
