@@ -130,6 +130,7 @@ if(MCP_ENABLE_HTTP)
       message(FATAL_ERROR "MCP HTTP requires MCP_HTTP_WINDOWS_TARGET >= 0x0A00 (Windows 10)")
     endif()
     target_compile_definitions(mcp_http PUBLIC
+      WIN32_LEAN_AND_MEAN NOMINMAX
       "_WIN32_WINNT=${MCP_HTTP_WINDOWS_TARGET}" "WINVER=${MCP_HTTP_WINDOWS_TARGET}")
     target_link_libraries(mcp_http PUBLIC ws2_32)
   endif()

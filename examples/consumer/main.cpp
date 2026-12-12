@@ -1,9 +1,16 @@
+#if defined(MCP_CONSUMER_HTTP) && defined(_WIN32)
+#if !defined(WIN32_LEAN_AND_MEAN) || !defined(NOMINMAX)
+#error "The Windows HTTP package must propagate WIN32_LEAN_AND_MEAN and NOMINMAX"
+#endif
+#endif
+
 #include <iostream>
 #include <mcp/server.hpp>
 #include <mcp/stdio.hpp>
 #include <sstream>
 #ifdef MCP_CONSUMER_HTTP
 #ifdef _WIN32
+// Exercise a host that includes the Windows SDK before Winsock 2.
 #include <windows.h>
 #include <winsock2.h>
 static_assert(_WIN32_WINNT >= 0x0A00 && WINVER == _WIN32_WINNT);

@@ -123,7 +123,10 @@ class McpCppConan(ConanFile):
                 if self.options.with_http_mtls:
                     http.system_libs.append("crypt32")
                 target = str(self.options.http_windows_target)
-                http.defines.extend([f"_WIN32_WINNT={target}", f"WINVER={target}"])
+                http.defines.extend([
+                    "WIN32_LEAN_AND_MEAN", "NOMINMAX",
+                    f"_WIN32_WINNT={target}", f"WINVER={target}",
+                ])
             if self.options.shared:
                 http.defines.append("MCP_HTTP_SHARED")
 

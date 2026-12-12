@@ -464,8 +464,11 @@ os consumidores, inclusive os que usam um pacote extraído.
 Os pacotes MinGW usam a runtime do toolchain; a validação no Windows
 mantém as DLLs do WinLibs no caminho do carregador.
 O componente HTTP usa o mínimo Windows 10 exigido pelo cpp-httplib 0.65.0.
-O target CMake de HTTP e o componente Conan propagam `_WIN32_WINNT`
-e `WINVER` antes do primeiro include. Ambos usam `0x0A00` por padrão.
+O componente HTTP propaga `WIN32_LEAN_AND_MEAN`, `NOMINMAX`,
+`_WIN32_WINNT` e `WINVER` via CMake, Conan e pkg-config. Isso permite
+incluir `windows.h` antes do Winsock 2. Inclua explicitamente os headers
+Windows adicionais de que o consumidor precisar. O padrão para as duas
+macros de versão é `0x0A00`.
 Para selecionar uma versão superior, configure o pacote com
 `-DMCP_HTTP_WINDOWS_TARGET=0x0A01` no CMake ou
 `-o 'mcp-cpp/*:http_windows_target=0x0A01'` no Conan. Os consumidores
