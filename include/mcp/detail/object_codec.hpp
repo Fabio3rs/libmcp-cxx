@@ -487,12 +487,13 @@ template <class T> struct reflected_codec {
 
     template <ObjectWriter Writer>
     static void encode(Writer &writer, const T &value) {
-        constexpr auto direction =
-            schema_direction_v<Writer, SchemaDirection::Output>;
-        validate_descriptors(mcp::describe<T>(), direction);
+        validate_descriptors(
+            mcp::describe<T>(), schema_direction_v<Writer, SchemaDirection::Output>);
         writer.begin_object();
         mcp::visit_fields(
             value, [&](const auto &descriptor, const auto &member) {
+                constexpr auto direction =
+                    schema_direction_v<Writer, SchemaDirection::Output>;
                 using D = std::remove_cvref_t<decltype(descriptor)>;
                 if constexpr (participates<D>(direction)) {
                     using V = D::value_type;
