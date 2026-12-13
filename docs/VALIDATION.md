@@ -1,5 +1,75 @@
 # Validação executada
 
+## Encerramento de threads HTTP no WinLibs
+
+Na [tentativa 1 do run 49034269600](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/49034269600/attempts/1),
+`http_incremental_progress` terminou com `0xc0000374`. No dump x64,
+`tls_callback` chamou `run_dtor_list` e o destrutor de
+`std::set<std::string>` (RVA `0xe0ea0` no executável desse job).
+A falha ocorreu ao liberar um nó (retorno em `0xe0ee6`). O conjunto
+tinha dez elementos e ponteiros inconsistentes. A tabela de métodos de
+`httplib::Server::builtin_methods()` corresponde ao tipo, tamanho e
+armazenamento observados. O dump não identifica a escrita que alterou
+a memória.
+
+Na VM Windows, o CTest reproduziu `0xc0000374` no executável do job
+após 286 sucessos. Com o heap de depuração do CDB x64, o mesmo binário
+parou em cinco de cinco execuções no RVA `0xe0eaf`, ainda no destrutor.
+A instrução leu por meio de `rbx`, carregado do campo raiz do conjunto
+com o padrão de memória liberada `feeefeeefeeefeee`. Isso explica por
+que a falha pode aparecer em pontos diferentes da destruição da árvore.
+
+Três breakpoints no binário original e na DLL do WinLibs 16.2.0 r3
+confirmaram a ordem para o mesmo endereço de objeto.
+
+1. `httplib::Server::builtin_methods()` registrou o destrutor via
+   `__cxa_thread_atexit` (EXE + `0x7ff75`, objeto em RDX).
+2. `emutls_destroy` chamou `free` (`libgcc_s_seh-1.dll` + `0x1d54e`,
+   objeto em RAX, base da alocação em RCX).
+3. `run_dtor_list` invocou o destrutor (EXE + `0xe0ea0`, objeto em RCX).
+   Os 48 bytes já continham o padrão de memória liberada.
+
+Para repetir a investigação, execute na pasta da build com as DLLs do
+WinLibs no PATH e o CDB do Windows SDK disponível.
+
+```powershell
+ctest -R '^http_incremental_progress$' --repeat until-fail:500 --output-on-failure
+cdb -y . -c "sxe av; sxe 0xc0000374; g; .lastevent; r rbx; kn 12; q" .\mcp_http_session_tests.exe incremental_progress
+```
+
+Na primeira versão do ajuste, com contêineres `static const`, as cinco
+execuções x64 no CDB terminaram com
+código zero. O CTest passou 100 vezes em sequência tanto em x64 quanto
+em i686 com WinLibs 16.2.0. Em x64 também passaram cinco grupos
+paralelos de 100 repetições e uma rodada de `sse` no CDB. O MSVC 2022
+x64 com `/fsanitize=address /bigobj` passou 30 repetições. O GCC do
+WinLibs instalado na VM não forneceu as bibliotecas de ASan, UBSan ou
+TSan. Em i686 foi necessário colocar as DLLs da
+toolchain ao lado do executável para evitar o erro de carregamento
+`0xc0000139` com DLLs de sistema. O consumidor HTTP x64 compilou e
+executou após a relocação da instalação.
+
+No Native Lab com Wine, o executável do job passou dez vezes sem
+reproduzir a falha. A build compartilhada com WinLibs 16.2.0 UCRT x64
+e os contêineres `static const` passou 100 execuções de `incremental_progress`
+e duas rodadas de `sse`. A inspeção com `nm` confirmou que os símbolos
+`__emutls_v` das duas tabelas desapareceram do executável e da DLL HTTP.
+No Linux com GCC 14, passaram os 123 testes e dez repetições do caso.
+Com Clang 18, ASan/UBSan e TSan passaram, em builds separadas, por
+30 repetições cada e uma rodada de `sse` por build.
+
+Na versão com arrays ordenados, as configurações MinGW com diretório
+explícito e FetchContent local geraram headers idênticos. Um teste
+dirigido com GCC 14 em C++17 sobre o header gerado verificou a recusa
+dos dez métodos reservados em `CustomRoute` e a aceitação de `get`,
+`Post` e `REPORT`. Para os 26 trailers proibidos, verificou três
+variações de caixa por nome, com e sem prefixo `x-` (156 casos).
+O mesmo teste passou com Clang 18 e ASan/UBSan. Na VM WinLibs x64,
+passaram cinco grupos paralelos de 100 execuções de `incremental_progress`,
+cinco execuções no CDB e uma rodada de `sse` no CDB. O consumidor
+HTTP executou com a instalação relocada. No Linux, os 123 testes
+passaram com o header original.
+
 ## Registro dinâmico de Tasks
 
 No Native Lab, os 123 testes da configuração HTTP com GCC 14 passaram.

@@ -5,6 +5,7 @@ set(MCP_JSON_VERSION 3.12.0)
 set(MCP_JSON_COMMIT 55f93686c01528224f448c19128836e7df245f72)
 set(MCP_HTTPLIB_VERSION 0.65.0)
 set(MCP_HTTPLIB_COMMIT 7e5d0683ac326788e52ce3c44585c1af24b04532)
+set(MCP_HTTPLIB_SHA256 17d85dcf129d3cc67eefba846608016f43882c9de7fae811a930f9736a10eeaa)
 
 # Existing targets win, including targets provided by an enclosing project.
 # The explicit source directory is useful for a Git submodule. No recursive
@@ -131,7 +132,7 @@ function(mcp_resolve_httplib)
     include(FetchContent)
     FetchContent_Declare(mcp_httplib
       URL https://raw.githubusercontent.com/yhirose/cpp-httplib/${MCP_HTTPLIB_COMMIT}/httplib.h
-      URL_HASH SHA256=17d85dcf129d3cc67eefba846608016f43882c9de7fae811a930f9736a10eeaa
+      URL_HASH SHA256=${MCP_HTTPLIB_SHA256}
       DOWNLOAD_NO_EXTRACT TRUE)
     FetchContent_MakeAvailable(mcp_httplib)
     if(MCP_INSTALL)
@@ -160,6 +161,16 @@ function(mcp_httplib_header_target directory output_header)
   endforeach()
   if(NOT _header)
     message(FATAL_ERROR "No httplib.h header found in ${directory}")
+  endif()
+  # Install the same header we build without changing the original download.
+  if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    file(SHA256 "${_header}" _sha256)
+    if(_sha256 STREQUAL MCP_HTTPLIB_SHA256)
+      include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/McpHttplibMinGW.cmake")
+      set(_patched "${CMAKE_CURRENT_BINARY_DIR}/mcp-deps/httplib/httplib.h")
+      mcp_httplib_mingw_header("${_header}" "${_patched}")
+      set(_header "${_patched}")
+    endif()
   endif()
   get_filename_component(_include_dir "${_header}" DIRECTORY)
   add_library(httplib::httplib INTERFACE IMPORTED GLOBAL)

@@ -475,6 +475,18 @@ O verificador lê o gerador e o compilador do build do SDK para configurar
 os consumidores, inclusive os que usam um pacote extraído.
 Os pacotes MinGW usam a runtime do toolchain; a validação no Windows
 mantém as DLLs do WinLibs no caminho do carregador.
+Com MinGW e GCC, o CMake gera uma cópia de `httplib.h` com as tabelas
+de métodos e de trailers proibidos em `static constexpr std::array`
+de `std::string_view`. O CMake ordena os nomes do header original
+para busca binária. A comparação distingue maiúsculas e minúsculas
+nos métodos e ignora essa diferença nos trailers. As tabelas dispensam
+alocações e destrutores por thread. O ajuste só se
+aplica ao header avulso com o SHA-256 fixado para 0.65.0, obtido por
+FetchContent ou fornecido por `MCP_HTTPLIB_SOURCE_DIR`. A instalação
+inclui a mesma cópia usada na compilação. Use esse header também no host.
+Targets externos, pacotes de sistema e dependências do Conan permanecem
+sob controle do fornecedor e podem precisar do mesmo ajuste.
+
 O componente HTTP usa o mínimo Windows 10 exigido pelo cpp-httplib 0.65.0.
 O componente HTTP propaga `WIN32_LEAN_AND_MEAN`, `NOMINMAX`,
 `_WIN32_WINNT` e `WINVER` via CMake, Conan e pkg-config. Isso permite
