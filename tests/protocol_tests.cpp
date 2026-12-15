@@ -958,7 +958,8 @@ void test_client_extension_advertisement() {
         }
         auto missing = requests.back();
         if (revision == mcp::ProtocolVersion::v2025_11_25) {
-            session.legacy_client_capabilities.erase("extensions");
+            session = {};
+            ready(server, session);
         } else {
             missing["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
                 .erase("extensions");
@@ -1790,6 +1791,263 @@ void test_binding() {
         check(rejected,
               "binding rejects incompatible contracts and absent tools");
     }
+}
+
+void test_legacy_client_info() {
+    using mcp::Json;
+    mcp::Server server{"context", "1"};
+    std::optional<mcp::ClientInfo> saved;
+    Json raw;
+    const auto identify = [&](const mcp::RequestContext &ctx) {
+        const auto client = ctx.client();
+        check(client && client.raw() == ctx.client_info && client.name() &&
+                  ctx.client_name() == client.name() &&
+                  ctx.client_version() == "0.172.0" &&
+                  client.display_name() == "Codex" &&
+                  ctx.capabilities().supports_roots(),
+              "handlers borrow legacy presentation data and capabilities");
+        const auto &name =
+            client.raw()->at("name").get_ref<const std::string &>();
+        check(client.name()->data() == name.data(),
+              "name borrows JSON storage");
+        saved = client.snapshot();
+        raw = client.copy_json();
+        return std::string{client.name().value_or("unknown")};
+    };
+    server.add_tool("client_info", "", mcp::arguments(), identify);
+    server.add_raw_prompt(
+        {.name = "client"}, [&](const mcp::RequestContext &ctx, const Json &) {
+            return mcp::PromptResult{
+                .messages = {mcp::user_message(identify(ctx))}};
+        });
+    server.add_resource(
+        {.uri = "test://client", .name = "client"},
+        [&](const mcp::RequestContext &ctx) {
+            return std::vector<mcp::ResourceContents>{
+                mcp::TextResourceContents{"test://client", identify(ctx)}};
+        });
+
+    const Json info{{"name", "codex-mcp-client"},
+                    {"version", "0.172.0"},
+                    {"title", "Codex"},
+                    {"description", "Editor"},
+                    {"websiteUrl", "https://example.test"},
+                    {"extra", {{"id", 42}}}};
+    mcp::Session session;
+    auto init = request("initialize",
+                        {{"protocolVersion", "2025-11-25"},
+                         {"capabilities", {{"roots", Json::object()}}},
+                         {"clientInfo", {{"name", "bad"}, {"version", 1}}}});
+    check(server.dispatch(session, init)->at("error").at("code") == -32602 &&
+              !session.legacy_client &&
+              session.phase == mcp::Session::Phase::fresh,
+          "invalid clientInfo does not publish session data");
+    init["params"]["clientInfo"] = info;
+    init["params"]["_meta"] = 42;
+    check(server.dispatch(session, init)->at("error").at("code") == -32602 &&
+              !session.legacy_client &&
+              session.phase == mcp::Session::Phase::fresh,
+          "malformed initialize metadata cannot publish a session");
+    init["params"]["_meta"] = {{"example.test/extra", 42}};
+    init["params"]["clientInfo"]["title"] = 42;
+    check(server.dispatch(session, init)->at("error").at("code") == -32602 &&
+              !session.legacy_client &&
+              session.phase == mcp::Session::Phase::fresh,
+          "invalid presentation fields cannot publish a session");
+    init["params"]["clientInfo"] = info;
+    check(server.dispatch(session, init)->contains("result"),
+          "legacy initialize");
+    auto copy = session;
+    init["params"]["clientInfo"]["name"] = "replacement";
+    check(server.dispatch(session, init)->at("error").at("code") == -32600 &&
+              session.legacy_client == copy.legacy_client,
+          "duplicate initialization preserves shared state");
+    session = {};
+    (void)server.dispatch(
+        copy, {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+    const auto call =
+        server.dispatch(copy, request("tools/call", {{"name", "client_info"}}));
+    check(call->at("result").at("structuredContent").at("value") ==
+              "codex-mcp-client",
+          "legacy tool sees clientInfo from initialize");
+    const auto prompt =
+        server.dispatch(copy, request("prompts/get", {{"name", "client"}}));
+    const auto resource = server.dispatch(
+        copy, request("resources/read", {{"uri", "test://client"}}));
+    check(prompt->at("result").at("messages").at(0).at("content").at("text") ==
+                  "codex-mcp-client" &&
+              resource->at("result").at("contents").at(0).at("text") ==
+                  "codex-mcp-client",
+          "prompts and resources receive the same client");
+    copy = {};
+    check(saved && saved->name == "codex-mcp-client" &&
+              saved->version == "0.172.0" && saved->title == "Codex" &&
+              saved->description == "Editor" &&
+              saved->website_url == "https://example.test" && raw == info,
+          "typed and lossless copies outlive the session");
+}
+
+void test_client_views() {
+    using mcp::Json;
+    mcp::RequestContext empty_request;
+    mcp::SessionContext empty_session;
+    check(empty_request.version == mcp::default_protocol_version &&
+              empty_session.version == mcp::default_protocol_version &&
+              !empty_request.capabilities().supports_tasks() &&
+              !empty_session.capabilities().supports_elicitation(),
+          "default contexts have a defined revision and no capabilities");
+    mcp::Server server{"views", "1"};
+    mcp::Session session;
+    const Json *expected = nullptr;
+    server.add_tool(
+        "client", "", mcp::arguments(), [&](const mcp::RequestContext &ctx) {
+            const auto client = ctx.client();
+            check(client.raw() == expected && ctx.client_info == expected,
+                  "modern clientInfo borrows only this request");
+            if (!expected) {
+                check(!client && !client.name() && !client.version() &&
+                          !client.snapshot() && client.copy_json().is_null(),
+                      "absent modern clientInfo has no fallback identity");
+            }
+            return std::string{client.display_name().value_or("unknown")};
+        });
+    auto call = request(
+        "tools/call",
+        {{"name", "client"},
+         {"_meta",
+          {{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+           {"io.modelcontextprotocol/clientCapabilities", Json::object()},
+           {"io.modelcontextprotocol/clientInfo",
+            {{"name", "editor"}, {"version", "2"}}}}}});
+    auto &meta = call["params"]["_meta"];
+    check(
+        server.dispatch(session, request("server/discover", {{"_meta", false}}))
+                ->at("error")
+                .at("code") == -32602,
+        "modern discovery rejects non-object metadata");
+    auto &info_field = meta.at("io.modelcontextprotocol/clientInfo");
+    expected = &info_field;
+    for (const auto &invalid :
+         std::vector<Json>{{{"title", 42}},
+                           {{"description", nullptr}},
+                           {{"websiteUrl", false}},
+                           {{"icons", Json::object()}},
+                           {{"icons", Json::array({{{"src", 1}}})}}}) {
+        auto bad = call;
+        bad["params"]["_meta"]["io.modelcontextprotocol/clientInfo"].update(
+            invalid);
+        check(server.dispatch(session, bad)->at("error").at("code") == -32602,
+              "malformed modern clientInfo is rejected before dispatch");
+    }
+    info_field["icons"] =
+        Json::array({{{"src", "https://example.test/icon.png"},
+                      {"sizes", {"16x16"}},
+                      {"theme", "dark"}}});
+    info_field["extra"] = 42;
+    const auto run = [&] {
+        return server.dispatch(session, call)
+            ->at("result")
+            .at("structuredContent")
+            .get<std::string>();
+    };
+    check(run() == "editor", "missing title falls back to name");
+    expected = nullptr;
+    meta.erase("io.modelcontextprotocol/clientInfo");
+    check(run() == "unknown" && !session.legacy_client,
+          "a modern request cannot inherit the previous client");
+
+    Json info{
+        {"name", ""}, {"title", ""}, {"version", 1}, {"websiteUrl", false}};
+    const mcp::ClientInfoView client{&info};
+    check(
+        client.name() == "" && client.title() == "" && !client.display_name() &&
+            !client.version() && !client.snapshot() && !client.website_url(),
+        "empty strings remain distinguishable from missing or invalid fields");
+    info["name"] = "fallback";
+    check(client.display_name() == "fallback",
+          "empty title falls back to name");
+
+    Json caps{{"elicitation", Json::object()},
+              {"sampling", Json::object()},
+              {"roots", Json::object()},
+              {"extensions", mcp::apps::client_extensions()}};
+    caps["extensions"]["io.modelcontextprotocol/tasks"] = Json::object();
+    caps["extensions"]["example.test/view"] = {{"theme", "dark"}};
+    mcp::RequestContext ctx{.id = 1,
+                            .version = mcp::ProtocolVersion::v2025_11_25,
+                            .client_capabilities = &caps};
+    const auto legacy = ctx.capabilities();
+    check(legacy.raw() == &caps && legacy.supports_sampling() &&
+              legacy.supports_roots() && legacy.supports_elicitation() &&
+              legacy.supports_form_elicitation() &&
+              !legacy.supports_url_elicitation() && !legacy.supports_tasks() &&
+              legacy.supports_apps() &&
+              legacy.supports_extension("example.test/view") &&
+              legacy.extension("example.test/view") ==
+                  &caps["extensions"]["example.test/view"],
+          "legacy empty elicitation means form and Tasks require modern MCP");
+    caps["elicitation"] = {{"url", Json::object()}};
+    check(!legacy.supports_url_elicitation() &&
+              !legacy.supports_elicitation() &&
+              legacy.raw()->at("elicitation").contains("url"),
+          "the legacy exchange cannot use a URL-only announcement");
+    caps["elicitation"]["form"] = Json::object();
+    check(legacy.supports_form_elicitation() && legacy.supports_elicitation() &&
+              !legacy.supports_url_elicitation(),
+          "legacy peers advertising both modes can still receive forms");
+    caps["elicitation"].erase("form");
+    ctx.version = mcp::ProtocolVersion::v2026_07_28;
+    caps["extensions"]["io.modelcontextprotocol/ui"] = Json::object();
+    const auto modern = ctx.capabilities();
+    check(modern.supports_tasks() && !modern.supports_apps() &&
+              modern.supports_elicitation() &&
+              modern.supports_url_elicitation() &&
+              !modern.supports_form_elicitation(),
+          "Apps need the supported MIME type and URL does not imply form");
+    caps = {{"sampling", false},
+            {"roots", 0},
+            {"elicitation", {{"form", 1}}},
+            {"extensions", {{"example.test/view", false}}}};
+    check(!modern.supports_sampling() && !modern.supports_roots() &&
+              !modern.supports_elicitation() &&
+              !modern.supports_extension("example.test/view"),
+          "invalid capability values are unavailable");
+    ctx.client_capabilities = nullptr;
+    check(!ctx.capabilities().supports_tasks() &&
+              !ctx.capabilities().supports_apps() &&
+              !ctx.capabilities().supports_elicitation() &&
+              !ctx.capabilities().extension("missing"),
+          "absent capabilities are safe");
+}
+
+void test_context_notifications() {
+    std::stop_source stop;
+    mcp::RequestContext ctx{.id = 1,
+                            .version = mcp::default_protocol_version,
+                            .stop_token = stop.get_token()};
+    check(!ctx.stop_requested() && !ctx.can_log() &&
+              !ctx.can_report_progress() && !ctx.report_progress(1, {}) &&
+              !ctx.report_percent(20),
+          "reporters are optional and the existing empty total remains "
+          "unambiguous");
+    ctx.log_reporter = [](auto, const auto &, auto) { return true; };
+    unsigned calls = 0;
+    ctx.progress_reporter = [&](double value, std::optional<double> total,
+                                std::string_view message) {
+        ++calls;
+        return (value == 1 && !total && message == "waiting") ||
+               (value == 75 && total == 100 && message == "processing");
+    };
+    check(ctx.can_log() && ctx.can_report_progress() &&
+              ctx.report_progress(1, "waiting") &&
+              ctx.report_percent(75, "processing") && !ctx.report_percent(-1) &&
+              !ctx.report_percent(101) &&
+              !ctx.report_percent(std::numeric_limits<double>::quiet_NaN()) &&
+              calls == 2,
+          "progress overloads preserve optional total and reject invalid "
+          "percentages");
+    stop.request_stop();
+    check(ctx.stop_requested(), "stop_requested observes the supplied token");
 }
 
 void test_request_context() {
@@ -2862,6 +3120,150 @@ void test_cache_hints() {
           "Malformed and incomplete results cannot enable caching");
 }
 
+void test_initialized_observer() {
+    using mcp::Json;
+    mcp::Server server{"observer", "1", mcp::ToolRegistration::while_serving};
+    mcp::Session session;
+    const mcp::AuthContext owner{.subject = "owner", .issuer = "host"};
+    const Json note{{"jsonrpc", "2.0"},
+                    {"method", "notifications/initialized"}};
+    const auto init = request(
+        "initialize", {{"protocolVersion", "2025-11-25"},
+                       {"clientInfo", {{"name", "editor"}, {"version", "1"}}},
+                       {"capabilities", {{"roots", Json::object()}}}});
+    unsigned calls = 0;
+    bool observed_ready = false;
+    std::optional<mcp::ClientInfo> saved;
+    server.on_initialized([&](const auto &) { ++calls; })
+        .on_initialized([&](const mcp::SessionContext &event) {
+            ++calls;
+            observed_ready =
+                session.phase == mcp::Session::Phase::ready &&
+                event.version == mcp::ProtocolVersion::v2025_11_25 &&
+                event.capabilities().supports_roots() &&
+                event.client().raw() == &session.legacy_client->info;
+            saved = event.client().snapshot();
+            // The registry lock must be free, even for a dynamic server.
+            server.tool("late", mcp::args(), [] { return 42; });
+            throw std::runtime_error("ignored observer error");
+        });
+
+    const Json meta{
+        {"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+        {"io.modelcontextprotocol/clientCapabilities", Json::object()}};
+    check(
+        server.dispatch(session, request("server/discover", {{"_meta", meta}}))
+                ->contains("result") &&
+            !server.dispatch(session, note) && calls == 0,
+        "discovery and premature notifications do not establish a session");
+    check(server.dispatch(session, request("initialize"))->contains("error") &&
+              server.dispatch(session, init, {}, &owner)->contains("result") &&
+              server.dispatch(session, init, {}, &owner)->contains("error") &&
+              calls == 0,
+          "initialize alone never reports readiness");
+    auto invalid = note;
+    invalid["params"] = 2;
+    auto expired = owner;
+    expired.expires_at =
+        std::chrono::system_clock::now() - std::chrono::seconds(1);
+    check(!server.dispatch(session, invalid, {}, &owner) &&
+              !server.dispatch(session, note) &&
+              !server.dispatch(session, note, {}, &expired) &&
+              session.phase == mcp::Session::Phase::initialized && calls == 0,
+          "invalid or unauthorized notifications cannot publish readiness");
+    for (const auto &bad :
+         std::vector<Json>{nullptr, 42, false, "bad", Json::array(), meta}) {
+        invalid["params"] = {{"_meta", bad}};
+        check(!server.dispatch(session, invalid, {}, &owner) &&
+                  session.phase == mcp::Session::Phase::initialized &&
+                  calls == 0,
+              "invalid metadata or a modern envelope cannot complete a legacy "
+              "session");
+    }
+    auto valid = note;
+    valid["params"] = {{"_meta", {{"example.test/extra", 42}}}};
+    check(!server.dispatch(session, valid, {}, &owner) &&
+              !server.dispatch(session, note, {}, &owner) && observed_ready &&
+              calls == 1 && server.tool_input_schema("late"),
+          "ready observer runs once, can use the registry and cannot disrupt "
+          "dispatch");
+    session = {};
+    check(saved && saved->name == "editor",
+          "snapshot outlives the observed session");
+    try {
+        server.on_initialized({});
+        check(false, "observer changed after serving began");
+    } catch (const std::logic_error &) {
+    }
+
+    mcp::Server cleared{"cleared", "1"};
+    cleared.on_initialized([&](const auto &) { ++calls; }).on_initialized({});
+    ready(cleared, session);
+    check(calls == 1, "empty callback clears the observer");
+}
+
+void test_output_schema_builder() {
+    using mcp::Json;
+    const Json schema{{"type", "integer"}, {"x-example", true}};
+    auto handler = [](const Json &) {
+        return mcp::ToolResult::structured(42,
+                                           mcp::ProtocolVersion::v2026_07_28);
+    };
+    auto tool =
+        mcp::ToolDefinition("number", mcp::arguments().schema(), handler);
+    try {
+        tool.output_schema(nullptr);
+        check(false, "non-object output schema accepted");
+    } catch (const std::invalid_argument &) {
+    }
+    auto external = schema;
+    check(&tool.output_schema(external) == &tool,
+          "builder preserves lvalue identity");
+    external.clear();
+    const auto rejects_replacement = [](mcp::ToolDefinition &definition) {
+        try {
+            definition.output_schema(Json{{"type", "string"}});
+            return false;
+        } catch (const std::logic_error &) {
+            return true;
+        }
+    };
+    auto inferred =
+        mcp::make_tool("inferred", mcp::arguments(), [] { return 42; });
+    auto explicit_schema = mcp::ToolDefinition(
+        "explicit", mcp::arguments().schema(), handler, schema);
+    check(rejects_replacement(tool) && rejects_replacement(inferred) &&
+              rejects_replacement(explicit_schema),
+          "a builder cannot overwrite a supplied or inferred contract");
+    mcp::Server server{"schema", "1"};
+    server.add_tool(std::move(tool));
+    server.add_tool(
+        mcp::ToolDefinition(
+            "text", mcp::arguments().schema(),
+            [](const Json &) { return mcp::ToolResult::text("missing"); })
+            .output_schema(Json::object())
+            .description("Needs structure"));
+    const auto modern = mcp::ProtocolVersion::v2026_07_28;
+    check(server.list_tools(modern).at("tools").at(0).at("outputSchema") ==
+                  schema &&
+              server.list_tools()
+                      .at("tools")
+                      .at(0)
+                      .at("outputSchema")
+                      .at("properties")
+                      .at("value") == schema,
+          "dynamic schema is owned and receives the legacy value envelope");
+    mcp::Session session;
+    ready(server, session);
+    const auto result =
+        server.dispatch(session, request("tools/call", {{"name", "number"}}));
+    const auto missing =
+        server.dispatch(session, request("tools/call", {{"name", "text"}}));
+    check(result->at("result").at("structuredContent").at("value") == 42 &&
+              missing->at("result").at("isError") == true,
+          "builder uses the same output projection and presence checks");
+}
+
 void test_request_observer() {
     mcp::Server server{"observed", "1"};
     server.enable_tasks(std::make_shared<mcp::TaskStore>());
@@ -3087,7 +3489,7 @@ void test_stdio_progress() {
         server.add_tool(
             "measure", "", mcp::arguments(),
             [&](const mcp::RequestContext &context) {
-                if (context.progress_reporter) {
+                if (context.can_report_progress()) {
                     saved = context.progress_reporter;
                 }
                 delivered.push_back(context.report_progress(0, 2, "start"));
@@ -4638,6 +5040,75 @@ void test_stdio_write_failure_stops_workers() {
           "A worker receives stop after output fails while input is still blocked");
 }
 
+void test_stdio_client_context() {
+    using namespace std::chrono_literals;
+    mcp::Server server{"stdio", "1"};
+    std::optional<mcp::ClientInfo> initialized;
+    server.on_initialized([&](const mcp::SessionContext &event) {
+        initialized = event.client().snapshot();
+    });
+    std::mutex mutex;
+    std::condition_variable entered;
+    unsigned arrivals = 0;
+    const mcp::Json *first_info = nullptr;
+    auto read = [&](const mcp::RequestContext &ctx) {
+        std::unique_lock lock(mutex);
+        if (++arrivals == 1) {
+            first_info = ctx.client().raw();
+        }
+        entered.notify_all();
+        return entered.wait_for(lock, 2s, [&] { return arrivals == 2; }) &&
+               first_info == ctx.client().raw() &&
+               ctx.client().name() == "editor" &&
+               ctx.capabilities().supports_sampling() &&
+               !ctx.capabilities().supports_url_elicitation();
+    };
+    server.add_tool(mcp::make_tool("read", mcp::arguments(), read)
+                        .execution(mcp::ToolExecution::Concurrent));
+    std::istringstream input(
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"sampling":{},"elicitation":{"url":{}}},"clientInfo":{"name":"editor","version":"1"}}})"
+        "\n"
+        R"({"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":42}})"
+        "\n"
+        R"({"jsonrpc":"2.0","id":4,"method":"tools/list"})"
+        "\n"
+        R"({"jsonrpc":"2.0","method":"notifications/initialized"})"
+        "\n"
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read"}})"
+        "\n"
+        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read"}})"
+        "\n");
+    std::ostringstream output;
+    std::jthread first;
+    mcp::StdioOptions options{.max_concurrent_requests = 2};
+    options.executor = [&](std::function<void()> work) {
+        if (!first.joinable()) {
+            first = std::jthread(std::move(work));
+        } else {
+            work();
+            first.join();
+        }
+        return true;
+    };
+    check(mcp::run_stdio(server, input, output, options) == 0,
+          "concurrent stdio calls");
+    check(initialized && initialized->name == "editor",
+          "stdio reports the initialized client");
+    std::istringstream replies(output.str());
+    std::string line;
+    std::getline(replies, line);
+    check(static_cast<bool>(std::getline(replies, line)) &&
+              mcp::parse_message(line).at("error").at("code") == -32002,
+          "stdio ignores invalid readiness without enabling tools");
+    for (int i = 0; i < 2; ++i) {
+        check(static_cast<bool>(std::getline(replies, line)),
+              "missing stdio reply");
+        const auto reply = mcp::parse_message(line);
+        check(reply.at("result").at("structuredContent").at("value") == true,
+              "overlapping stdio handlers share the initialized client");
+    }
+}
+
 void test_stdio_legacy_server_input() {
     using namespace std::chrono_literals;
     mcp::Server server{"legacy-stdio", "1"};
@@ -5380,6 +5851,7 @@ int main(int argc, char **argv) {
             } else if (argc == 2 && group == "tasks") {
                 test_typed_task_input_stage();
                 test_tasks();
+                test_task_lifecycle();
                 test_task_store_budget();
                 test_dynamic_task_definition();
                 test_custom_task_storage();

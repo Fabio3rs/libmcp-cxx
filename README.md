@@ -152,6 +152,7 @@ For format-independent codecs, see the [Reader/Writer contracts](docs/DESIGN.md)
 | [HTTP server](examples/http_server.cpp) | MCP at `/mcp` alongside a `/health` route. |
 | [Stdio client](examples/stdio_client.cpp) | Typed calls, binding, and dynamic discovery with `--dynamic`. |
 | [HTTP client](examples/http_client.cpp) | Typed Streamable HTTP calls and session shutdown. |
+| [External approval](examples/external_approval/README.md) | Dynamic Task tool, bounded queue, application decisions, cancellation, expiry and shutdown. |
 | [Synthetic consumer examples](examples/representative/README.md) | Dynamic catalogs, external Task approval, typed evidence, MCP Apps, resource subscriptions and binary waveforms. |
 | [CMake module consumer](examples/consumer/module.cpp) | `import mcp;` from an installed package. |
 | [cxx_execute server](examples/cxx_execute_module_server.cpp) | An executable C++23 script using modules and pkg-config discovery. |
@@ -502,6 +503,36 @@ inválidos, e aceita `tracestate` apenas junto com um
 escolher quais dados de `baggage` podem cruzar o transporte.
 Para baggage, o SDK aceita até 64 membros e 8192 bytes.
 [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic#_meta).
+
+### Inicialização de uma sessão legada
+
+Configure `Server::on_initialized` antes de servir. O exemplo abaixo copia
+os dados de apresentação para uso posterior.
+
+```cpp
+std::mutex mutex;
+std::optional<mcp::ClientInfo> last_client;
+
+server.on_initialized([&](const mcp::SessionContext& session) {
+    auto client = session.client().snapshot();
+    std::scoped_lock lock(mutex);
+    last_client = std::move(client);
+});
+```
+
+O servidor chama o observer quando aceita `notifications/initialized` e a
+sessão passa a `ready`. Uma repetição não dispara outro evento. Se
+`params` ou `params._meta` estiver presente, deve ser um objeto. Uma
+notificação inválida deixa a sessão aguardando a próxima notificação válida.
+`session.capabilities()` consulta o anúncio do handshake. Para MCP
+2026-07-28, use `ctx.client()` e `ctx.capabilities()` no handler de cada chamada.
+
+O callback executa na thread do despacho. Mantenha os objetos capturados
+vivos até o fim do atendimento. Sessões independentes podem
+chamá-lo simultaneamente. As views valem durante o callback. Para atualizar
+uma interface gráfica, encaminhe um snapshot para a thread da aplicação.
+Exceções do observer são isoladas. Antes de servir, uma nova chamada substitui
+o callback e `server.on_initialized({})` o remove.
 
 ### Métricas do dispatcher
 
@@ -1102,7 +1133,56 @@ scalar or composite output schema and return its semantic value with
 `ToolResult::structured(value, ProtocolVersion::v2026_07_28)`. The registry
 projects that schema and value into the legacy envelope when needed.
 
+### Informações do cliente no servidor
+
+Em stdio e Streamable HTTP, o mesmo handler lê os dados do `initialize`
+em 2025-11-25 e os da requisição atual em 2026-07-28. A identificação
+moderna é opcional.
+
+```cpp
+server.add_tool("whoami", "Return the client name", mcp::arguments(),
+                [](const mcp::RequestContext &ctx) {
+                    return std::string{ctx.client().name().value_or("MCP client")};
+                });
+```
+
+`ctx.client()` retorna uma `ClientInfoView`. Os métodos `name()`, `version()`,
+`title()`, `description()` e `website_url()` devolvem
+`std::optional<std::string_view>`. Uma string vazia continua presente.
+`display_name()` escolhe o primeiro texto não vazio entre título e nome.
+`ctx.client_name()` e `ctx.client_version()` são atalhos. Use `ctx.auth`
+para a identidade autenticada. O próprio cliente declara os dados de apresentação.
+
+As views, os ponteiros e as strings emprestadas valem durante o callback,
+mesmo que se copie o contexto. Para enfileirar trabalho, capture
+`ctx.client().snapshot()` por valor. O resultado é um
+`std::optional<mcp::ClientInfo>` com strings próprias. Para reter também
+campos desconhecidos, use `copy_json()`, que devolve JSON null se o cliente
+omitiu `clientInfo`. `raw()` permite consultar o JSON sem copiá-lo.
+
+`ctx.capabilities()` consulta o anúncio do cliente. Use `supports_sampling()`,
+`supports_roots()`, `supports_elicitation()`, `supports_form_elicitation()`
+e `supports_url_elicitation()` para selecionar pedidos de entrada.
+O SDK aceita formulários nas duas revisões e pedidos por URL somente em
+2026-07-28. Em 2025-11-25, um anúncio exclusivo de URL permanece acessível
+em `raw()`, mas `supports_elicitation()` devolve `false`.
+`supports_tasks()` exige a extensão na revisão moderna e `supports_apps()`
+verifica o MIME do MCP Apps nas duas revisões. Para outras extensões,
+`supports_extension(id)` verifica a presença de um objeto de configuração
+e `extension(id)` devolve seu ponteiro emprestado ou `nullptr`.
+O servidor ainda precisa habilitar o recurso e o transporte correspondente.
+
+Ao atualizar para a alpha.3, veja a [migração de Session](docs/PACKAGING.md#migração-de-session-na-alpha3).
+
 ### Progresso por requisição
+
+`ctx.can_report_progress()` e `ctx.can_log()` indicam se há callbacks
+instalados. Consulte o retorno de cada envio para saber se ele teve sucesso.
+Use `ctx.report_progress(25, "Aguardando aprovação")` quando o total for
+desconhecido e `ctx.report_percent(75, "Processando")` para um total de 100.
+O segundo método recusa valores fora de 0 a 100 e valores não finitos.
+`ctx.stop_requested()` consulta `ctx.stop_token`. Uma notificação de progresso
+não garante que o cliente vá estender o prazo da chamada.
 
 Em um handler, `RequestContext::report_progress(progress, total, message)`
 emite `notifications/progress` quando a requisição traz
@@ -1445,6 +1525,14 @@ both paths must satisfy it. The SDK checks for the presence of
 The built-in store checks explicit tool TTLs at registration and again at
 creation. Custom storage providers apply their own TTL policy. See the
 [support matrix and transport limits](docs/STATUS.md).
+
+For a dynamic definition without an output schema, call
+`tool.output_schema(schema)` before registration. The builder accepts an
+object, owns its value and supports chaining on named or temporary tools.
+An existing schema supplied by the constructor, inferred from a return type
+or assigned by the builder cannot be replaced. The
+[external approval example](examples/external_approval/README.md) applies
+the same contract to a Task tool and its immediate fallback.
 
 Para armazenamento externo, implemente `TaskStorage` e registre a
 instância com `Server::enable_task_storage(storage)`. A criação devolve

@@ -154,6 +154,10 @@ if(MCP_BUILD_EXAMPLES)
   target_link_libraries(mcp_typed_stdio PRIVATE mcp::stdio)
   add_executable(mcp_schema_demo examples/schema_demo.cpp)
   target_link_libraries(mcp_schema_demo PRIVATE mcp::core)
+  add_executable(mcp_external_approval
+    examples/external_approval/main.cpp
+    examples/external_approval/approval_queue.cpp)
+  target_link_libraries(mcp_external_approval PRIVATE mcp::core)
   add_executable(mcp_representative_consumers examples/representative/main.cpp)
   target_link_libraries(mcp_representative_consumers PRIVATE mcp::core)
   if(MCP_ENABLE_HTTP)
@@ -277,6 +281,10 @@ if(MCP_BUILD_TESTS)
     add_test(NAME ${group} COMMAND mcp_protocol_tests ${group})
     set_tests_properties(${group} PROPERTIES TIMEOUT 15)
   endforeach()
+  if(TARGET mcp_external_approval)
+    add_test(NAME example_external_approval COMMAND mcp_external_approval)
+    set_tests_properties(example_external_approval PROPERTIES TIMEOUT 15)
+  endif()
   if(TARGET mcp_representative_consumers)
     add_test(NAME example_assembly COMMAND mcp_representative_consumers assembly
       "${CMAKE_CURRENT_SOURCE_DIR}/examples/representative/assembly_catalog.json")
@@ -296,7 +304,8 @@ if(MCP_BUILD_TESTS)
     add_test(NAME http_session_idle_timeout COMMAND mcp_http_session_tests)
     set_tests_properties(http_session_idle_timeout PROPERTIES TIMEOUT 15)
     foreach(scenario IN ITEMS
-        finite_event_stream incremental_progress server_response_budget
+        finite_event_stream client_context initialized_observer
+        incremental_progress server_response_budget
         post_admission subscriptions legacy_resource_subscriptions
         cpp_subscription_client catalog_routing_cache catalog_request_context
         legacy_reverse_input legacy_reverse_input_stream legacy_reconnect_limit

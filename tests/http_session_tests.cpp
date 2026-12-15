@@ -830,7 +830,9 @@ void test_finite_event_stream() {
 void test_server_response_budget() {
     using namespace std::chrono_literals;
     constexpr std::size_t limit = 384;
+    std::atomic_uint initialized_count = 0;
     auto server = std::make_shared<mcp::Server>("response-budget", "1");
+    server->on_initialized([&](const mcp::SessionContext &) { ++initialized_count; });
     server->add_tool("large", "", mcp::arguments(),
                      [](const mcp::RequestContext &context) {
                          (void)context.report_progress(1, 2, "Working");
@@ -878,7 +880,7 @@ void test_server_response_budget() {
     }
     const auto tiny = client.Post("/tiny", legacy, init, "application/json");
     if (!tiny || tiny->status != 500 || !tiny->body.empty() ||
-        tiny->has_header("Mcp-Session-Id")) {
+        tiny->has_header("Mcp-Session-Id") || initialized_count != 0) {
         throw std::runtime_error("Oversized initialize created a legacy session");
     }
     const auto initialized = client.Post("/mcp", legacy, init, "application/json");
@@ -890,7 +892,7 @@ void test_server_response_budget() {
     const auto ready = client.Post(
         "/mcp", legacy, R"({"jsonrpc":"2.0","method":"notifications/initialized"})",
         "application/json");
-    if (!ready || ready->status != 202) {
+    if (!ready || ready->status != 202 || initialized_count != 1) {
         throw std::runtime_error("Legacy response budget session is not ready");
     }
 
@@ -1033,6 +1035,140 @@ void test_http_post_admission() {
             cpp_probe.list_tools({}, mcp::call_args::Timeout{3s}).tools.size() != 1) {
             throw std::runtime_error("A completed POST kept its admission slot");
         }
+    }
+}
+
+void test_http_initialized_observer() {
+    using namespace std::chrono_literals;
+    std::binary_semaphore entered{0}, release{0};
+    std::atomic_uint calls = 0;
+    std::atomic_bool overlapped = false;
+    auto server = std::make_shared<mcp::Server>("ready", "1");
+    server->on_initialized([&](const mcp::SessionContext &event) {
+        if (++calls == 1) {
+            entered.release();
+            overlapped = release.try_acquire_for(4s) &&
+                         event.client().name() == "editor" &&
+                         event.capabilities().supports_roots() &&
+                         !event.capabilities().supports_elicitation();
+        }
+        throw std::runtime_error("ignored observer failure");
+    });
+    server->tool("test", mcp::args(), [] { return 42; });
+    httplib::Server http;
+    mcp::HttpTransport(server, mcp::http_args::InsecureLocalDevelopment{})
+        .mount(http);
+    const auto port = http.bind_to_any_port("127.0.0.1");
+    if (port <= 0) {
+        throw std::runtime_error("Could not bind initialized observer fixture");
+    }
+    std::jthread listener([&](std::stop_token stop) {
+        std::stop_callback stop_listener(stop, [&] { http.stop(); });
+        http.listen_after_bind();
+    });
+    httplib::Client first("127.0.0.1", port), other("127.0.0.1", port);
+    first.set_read_timeout(6s);
+    other.set_read_timeout(2s);
+    httplib::Headers headers{{"Accept", "application/json, text/event-stream"}};
+    const auto bad_init = first.Post(
+        "/mcp", headers,
+        R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"editor","version":"1"},"_meta":[]}})",
+        "application/json");
+    if (!bad_init || bad_init->has_header("Mcp-Session-Id") ||
+        mcp::parse_message(bad_init->body).at("error").at("code") != -32602) {
+        throw std::runtime_error(
+            "Malformed initialize metadata created an HTTP session");
+    }
+    const auto init = first.Post(
+        "/mcp", headers,
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{},"elicitation":{"url":{}}},"clientInfo":{"name":"editor","version":"1"}}})",
+        "application/json");
+    if (!init || init->status != 200 || calls != 0) {
+        throw std::runtime_error("initialize fired the observer prematurely");
+    }
+    headers.emplace("Mcp-Session-Id", init->get_header_value("Mcp-Session-Id"));
+    const auto malformed = first.Post(
+        "/mcp", headers,
+        R"({"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":null}})",
+        "application/json");
+    if (!malformed || malformed->status != 202 || calls != 0) {
+        throw std::runtime_error(
+            "Malformed HTTP notification published readiness");
+    }
+    const std::string note =
+        R"({"jsonrpc":"2.0","method":"notifications/initialized"})";
+    auto pending = std::async(std::launch::async, [&] {
+        return first.Post("/mcp", headers, note, "application/json");
+    });
+    if (!entered.try_acquire_for(3s)) {
+        throw std::runtime_error("HTTP did not observe the ready transition");
+    }
+    // A second request must see the published state while the observer runs.
+    const auto call = other.Post(
+        "/mcp", headers,
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"test"}})",
+        "application/json");
+    release.release();
+    const auto ready = pending.get();
+    const auto duplicate =
+        other.Post("/mcp", headers, note, "application/json");
+    if (!call || call->status != 200 ||
+        !mcp::parse_message(call->body).contains("result") || !ready ||
+        ready->status != 202 || !duplicate || duplicate->status != 202 ||
+        !overlapped || calls != 1) {
+        throw std::runtime_error(
+            "HTTP held the session lock or repeated the ready event");
+    }
+}
+
+void test_http_client_context() {
+    using namespace std::chrono_literals;
+    std::atomic_uint first_count = 0, second_count = 0, other_count = 0;
+    auto server = std::make_shared<mcp::Server>("context", "1");
+    server->on_initialized([&](const mcp::SessionContext &event) {
+        const auto name = event.client().name();
+        if (name == "first") {
+            ++first_count;
+        } else if (name == "second") {
+            ++second_count;
+        } else {
+            ++other_count;
+        }
+    });
+    server->add_tool(
+        "whoami", "", mcp::arguments(), [](const mcp::RequestContext &ctx) {
+            return std::string{ctx.client().name().value_or("unknown")};
+        });
+    httplib::Server http;
+    mcp::HttpTransport(server, mcp::http_args::InsecureLocalDevelopment{})
+        .mount(http);
+    const auto port = http.bind_to_any_port("127.0.0.1");
+    if (port <= 0) {
+        throw std::runtime_error("Could not bind client context fixture");
+    }
+    std::jthread listener([&](std::stop_token stop) {
+        std::stop_callback stop_listener(stop, [&] { http.stop(); });
+        http.listen_after_bind();
+    });
+    httplib::Client connection("127.0.0.1", port);
+    connection.set_read_timeout(5s);
+    mcp::HttpClientTransport one(connection), two(connection),
+        modern(connection);
+    mcp::Client a(one.transport()), b(two.transport()), c(modern.transport());
+    (void)a.initialize("first", "1");
+    (void)b.initialize("second", "2");
+    (void)c.connect(mcp::ProtocolVersion::v2026_07_28, "modern", "3");
+    const auto legacy_name = [](mcp::Client &client) {
+        return client.call_dynamic("whoami")
+            .at("structuredContent")
+            .at("value");
+    };
+    if (first_count != 1 || second_count != 1 || other_count != 0 ||
+        legacy_name(a) != "first" || legacy_name(b) != "second" ||
+        c.call_dynamic("whoami").at("structuredContent") != "modern" ||
+        legacy_name(a) != "first") {
+        throw std::runtime_error(
+            "HTTP clientInfo leaked across sessions or revisions");
     }
 }
 
@@ -2166,6 +2302,8 @@ int main(int argc, char **argv) {
         if (argc > 1) {
             constexpr std::pair<std::string_view, void (*)()> scenarios[] = {
                 {"finite_event_stream", test_finite_event_stream},
+                {"client_context", test_http_client_context},
+                {"initialized_observer", test_http_initialized_observer},
                 {"incremental_progress", test_incremental_progress},
                 {"server_response_budget", test_server_response_budget},
                 {"post_admission", test_http_post_admission},

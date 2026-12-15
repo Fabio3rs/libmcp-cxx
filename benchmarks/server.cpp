@@ -10,15 +10,20 @@
 
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <numeric>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef MCP_BENCH_ALLOCATIONS
@@ -61,6 +66,15 @@ namespace {
 using Clock = std::chrono::steady_clock;
 volatile std::uint64_t sink = 0;
 
+#ifndef MCP_BENCH_ALLOCATIONS
+void context_timings(std::vector<double> &times, double throughput) {
+    std::ranges::sort(times);
+    const auto n = times.size();
+    std::cout << times[(n - 1) / 2] << ',' << times[n - n / 20 - 1] << ','
+              << times[n - n / 100 - 1] << ',' << throughput << '\n';
+}
+#endif
+
 template <class Run>
 void measure(std::string_view workload, std::string_view operation,
              std::size_t bytes, std::size_t iterations, std::size_t samples,
@@ -98,6 +112,14 @@ void measure(std::string_view workload, std::string_view operation,
                 .count() /
             static_cast<double>(iterations));
     }
+    if (workload == "context") {
+        std::cout << workload << ',' << operation << ',' << bytes << ','
+                  << warmup << ',' << iterations << ',' << samples << ',';
+        context_timings(
+            elapsed, 1e9 * samples /
+                         std::accumulate(elapsed.begin(), elapsed.end(), 0.0));
+        return;
+    }
     std::ranges::sort(elapsed);
     const auto p95 = samples - samples / 20 - 1;
     std::cout << workload << ',' << operation << ',' << bytes << ',' << warmup
@@ -111,6 +133,195 @@ mcp::Json request(std::string_view method, mcp::Json params) {
             {"method", method},
             {"id", 1},
             {"params", std::move(params)}};
+}
+
+// Four callers share one initialized client. Allocate sample storage and
+// warm up before the barrier so startup is outside the measured interval.
+void concurrent_context(const mcp::Server &server, const mcp::Session &session,
+                        const mcp::Json &call, std::size_t bytes,
+                        std::size_t samples) {
+    constexpr std::size_t workers = 4, iterations = 500, warmup = 100;
+    const auto count = iterations * samples;
+    const auto run = [&] {
+        auto copy = session;
+        auto reply = server.dispatch(copy, call);
+        return reply && reply->contains("result");
+    };
+    std::array<std::size_t, workers> successes{};
+#ifdef MCP_BENCH_ALLOCATIONS
+    std::array<std::size_t, workers> calls{}, allocated{};
+#else
+    std::vector<double> times(workers * count);
+#endif
+    Clock::time_point start, end;
+    std::barrier ready(workers, [&]() noexcept { start = Clock::now(); });
+    std::barrier finished(workers, [&]() noexcept { end = Clock::now(); });
+    std::vector<std::jthread> threads;
+    for (std::size_t worker = 0; worker < workers; ++worker) {
+        threads.emplace_back([&, worker] {
+            for (std::size_t i = 0; i < warmup; ++i) {
+                run();
+            }
+            ready.arrive_and_wait();
+#ifdef MCP_BENCH_ALLOCATIONS
+            benchmark_allocations::begin();
+#endif
+            std::size_t completed = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+#ifndef MCP_BENCH_ALLOCATIONS
+                const auto before = Clock::now();
+#endif
+                completed += run();
+#ifndef MCP_BENCH_ALLOCATIONS
+                times[worker * count + i] =
+                    std::chrono::duration<double, std::nano>(Clock::now() -
+                                                             before)
+                        .count();
+#endif
+            }
+#ifdef MCP_BENCH_ALLOCATIONS
+            benchmark_allocations::end(calls[worker], allocated[worker]);
+#endif
+            finished.arrive_and_wait();
+            successes[worker] = completed;
+        });
+    }
+    threads.clear();
+    if (std::accumulate(successes.begin(), successes.end(), std::size_t{}) !=
+        workers * count) {
+        throw std::runtime_error("concurrent context dispatch failed");
+    }
+    std::cout << "context,concurrent_client_context," << bytes << ',' << warmup
+              << ',' << iterations << ',' << samples << ',';
+    const double operations = workers * count;
+#ifdef MCP_BENCH_ALLOCATIONS
+    std::cout << std::accumulate(calls.begin(), calls.end(), 0.0) / operations
+              << ','
+              << std::accumulate(allocated.begin(), allocated.end(), 0.0) /
+                     operations
+              << '\n';
+#else
+    context_timings(
+        times, operations / std::chrono::duration<double>(end - start).count());
+#endif
+}
+
+void benchmark_context(std::size_t samples) {
+    using mcp::Json;
+    mcp::Server server{"context", "1"};
+    server.add_tool(
+        mcp::make_tool("client", mcp::arguments(),
+                       [](const mcp::RequestContext &ctx) {
+                           return ctx.client().name().value_or("").size();
+                       })
+            .execution(mcp::ToolExecution::Concurrent));
+    const auto call = request("tools/call", {{"name", "client"}});
+    const Json minimal{{"name", "codex-mcp-client"}, {"version", "0.172.0"}};
+    for (const std::size_t bytes : {0, 128, 1024, 16384, 65536}) {
+        Json info = minimal;
+        Json caps{{"roots", Json::object()}};
+        if (bytes) {
+            info["extra"] = std::string(bytes, 'x');
+            caps["extensions"]["example.test/view"]["data"] =
+                std::string(bytes, 'y');
+        }
+        const auto init =
+            request("initialize", {{"protocolVersion", mcp::protocol_version},
+                                   {"capabilities", caps},
+                                   {"clientInfo", info}});
+        auto modern = call;
+        auto &meta = modern["params"]["_meta"];
+        meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28";
+        meta["io.modelcontextprotocol/clientCapabilities"] = caps;
+        meta["io.modelcontextprotocol/clientInfo"] = info;
+        mcp::Session session, fresh;
+        if (!server.dispatch(session, init)->contains("result")) {
+            throw std::runtime_error("context initialize failed");
+        }
+        (void)server.dispatch(
+            session,
+            {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+        const auto length =
+            minimal.at("name").get_ref<const std::string &>().size();
+        if (server.dispatch(session, call)
+                    ->at("result")
+                    .at("structuredContent")
+                    .at("value") != length ||
+            server.dispatch(fresh, modern)
+                    ->at("result")
+                    .at("structuredContent") != length) {
+            throw std::runtime_error("clientInfo was not visible");
+        }
+        const auto run = [&](std::string_view name, auto operation,
+                             std::size_t n = 1000) {
+            measure("context", name, bytes, n, samples, operation);
+        };
+        concurrent_context(server, session, call, bytes, samples);
+        run("initialize_legacy", [&](auto) {
+            mcp::Session copy;
+            return server.dispatch(copy, init)->size();
+        });
+        // Model the two alternatives with an otherwise identical session.
+        auto base = session;
+        base.legacy_client.reset();
+        const auto shared_info = std::make_shared<const Json>(info);
+        run("legacy_copy_direct", [&](auto) {
+            auto copy = base;
+            Json copied_info = info;
+            Json copied_caps = caps;
+            return copied_info.size() + copied_caps.size() + copy.can_listen;
+        });
+        run("legacy_copy_shared_info", [&](auto) {
+            auto copy = base;
+            auto copied_info = shared_info;
+            Json copied_caps = caps;
+            return copied_info->size() + copied_caps.size() + copy.can_listen;
+        });
+        run(
+            "legacy_session_copy",
+            [&](auto) {
+                auto copy = session;
+                return copy.legacy_client->info.size();
+            },
+            10000);
+        run(bytes ? "legacy_client_info_large" : "legacy_client_info_small",
+            [&](auto) { return server.dispatch(session, call)->size(); });
+        run("modern_client_info",
+            [&](auto) { return server.dispatch(fresh, modern)->size(); });
+        meta.erase("io.modelcontextprotocol/clientInfo");
+        run("modern_without_info",
+            [&](auto) { return server.dispatch(fresh, modern)->size(); });
+        std::stop_source stop;
+        const mcp::RequestContext ctx{
+            .id = 1,
+            .version = session.version,
+            .stop_token = stop.get_token(),
+            .client_capabilities = &session.legacy_client->capabilities,
+            .client_info = &session.legacy_client->info};
+        run(
+            "client_info_name",
+            [&](auto) { return ctx.client().name()->size(); }, 10000);
+        run(
+            "client_info_version",
+            [&](auto) { return ctx.client().version()->size(); }, 10000);
+        run("client_info_snapshot",
+            [&](auto) { return ctx.client().snapshot()->name.size(); });
+        run(
+            "capabilities_lookup",
+            [&](auto) {
+                return ctx.capabilities().supports_extension(
+                    "example.test/view");
+            },
+            10000);
+        run(
+            "context_views",
+            [&](auto) {
+                return (ctx.client().raw() != nullptr) +
+                       (ctx.capabilities().raw() != nullptr) +
+                       ctx.stop_requested();
+            },
+            10000);
+    }
 }
 
 void ready(const mcp::Server &server, mcp::Session &session) {
@@ -354,9 +565,24 @@ int main(int argc, char **argv) {
                           std::string_view(argv[1]) == "--http")) {
             return serve(argv[1]);
         }
+        if ((argc == 2 || argc == 3) &&
+            std::string_view(argv[1]) == "--context") {
+            const auto samples = argc == 3 ? sample_count(argv[2]) : 25;
+            std::cout << "workload,operation,padding_per_object,warmup,"
+                         "iterations,samples,"
+#ifdef MCP_BENCH_ALLOCATIONS
+                      << "cpp_allocations_per_op,cpp_allocated_bytes_per_op\n"
+#else
+                      << "p50_ns_per_op,p95_ns_per_op,p99_ns_per_op,ops_per_"
+                         "second\n"
+#endif
+                      << std::fixed << std::setprecision(2);
+            benchmark_context(samples);
+            return EXIT_SUCCESS;
+        }
         if (argc > 2) {
             throw std::invalid_argument(
-                "usage: mcp_server_bench [samples | --stdio | --http]");
+                "usage: mcp_server_bench [samples | --context [samples] | --stdio | --http]");
         }
         const auto samples = argc == 2 ? sample_count(argv[1]) : 25;
         verify_sax_reader();

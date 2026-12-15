@@ -14,6 +14,20 @@
 | Saída de ferramenta | `structuredContent` é um objeto. O envelope `value` representa resultados escalares, arrays e null. | `structuredContent` pode conter qualquer valor JSON conforme o schema. A ausência do campo e o valor null têm representações distintas. |
 | Trabalhos | O host pode executar callbacks em workers e observar o token de cancelamento. | O host também pode habilitar Tasks. O cliente negocia a extensão por requisição e pode consultar, atualizar e cancelar o trabalho. |
 
+Em ambos os transportes, tools, prompts e resources leem os dados do
+cliente por `RequestContext::client()` e `capabilities()`. A sessão de
+2025-11-25 preserva o anúncio original. Em 2026-07-28, inclusive no início
+de uma Task, cada chamada usa seu próprio anúncio. O snapshot tipado e a
+cópia JSON permitem reter dados após o retorno do handler.
+O SDK aceita elicitation por formulário nas duas revisões. A consulta de
+suporte a URL acompanha o fluxo de entrada de 2026-07-28.
+
+O observer `Server::on_initialized` recebe a sessão legada pronta em stdio e
+HTTP. A revisão moderna mantém o contexto por requisição. Tools dinâmicas
+com ou sem Tasks aceitam `output_schema()` quando o contrato de saída ainda
+está ausente. O [exemplo de aprovação](../examples/external_approval/README.md)
+demonstra a fila e a decisão externa sob controle da aplicação.
+
 A API de registro dinâmico é opt-in. Os contratos tipados usam o mesmo callback
 nas duas revisões. Os testes com o SDK Python exercitam tools em ambos os
 transportes. Os testes C++ cobrem o ciclo de Tasks com entrada externa no

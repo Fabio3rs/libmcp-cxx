@@ -53,6 +53,74 @@ inicialização da revisão 2025-11-25. A revisão
 requisições autocontidas e negociação de capabilities por requisição, que
 requerem um fluxo próprio além de mapear outra string de versão.
 
+### Dados do cliente durante o dispatch
+
+Nas duas revisões, o servidor rejeita requisições com `params._meta`
+presente e de tipo diferente de objeto. Quando recebe `clientInfo`, exige
+`name` e `version` textuais. Também verifica os tipos de `title`,
+`description`, `websiteUrl` e a estrutura de `icons` quando presentes.
+Campos adicionais continuam disponíveis no JSON original.
+
+Um `initialize` válido copia os objetos JSON completos de `clientInfo` e
+`capabilities` para um único `LegacyClientState` imutável. A sessão publica
+esse estado com a revisão e a identidade antes de mudar para `initialized`.
+`notifications/initialized` libera as operações em `ready`. Uma rejeição ou
+tentativa duplicada preserva o estado anterior. A cópia de `Session` usada
+para rollback ou trabalho concorrente compartilha esses dois objetos por
+`shared_ptr<const ...>`. Outros membros, como callbacks do host e strings
+de identidade, ainda podem ter custo de cópia. Cada conexão mantém sua sessão.
+
+No fluxo moderno os ponteiros vêm diretamente dos campos reservados de
+`params._meta`, inclusive quando o handler retoma uma operação. A ausência
+de `clientInfo` deixa o ponteiro nulo. Nenhum valor é herdado da descoberta
+ou da requisição anterior. O contexto mantém os ponteiros públicos originais
+nas duas revisões. Uma view copiada continua emprestada pelo prazo do callback.
+O snapshot tipado retém apenas os cinco campos de apresentação e exige nome e
+versão textuais. `copy_json()` inclui as extensões. Nenhuma dessas cópias
+retém callbacks, credenciais ou o token de cancelamento do contexto.
+
+`ClientCapabilitiesView` aplica as mesmas regras usadas no despacho para
+Tasks, Apps e pedidos de entrada. Um objeto de elicitation vazio admite
+formulário. O SDK implementa elicitation por URL apenas em 2026-07-28.
+No legado, uma rodada que exige URL é recusada antes do primeiro pedido
+reverso, mesmo quando inclui formulários. A consulta genérica de extensão
+lê o anúncio bruto, inclusive para IDs desconhecidos. As consultas específicas
+consideram a revisão e o formato suportado. O host autoriza a operação.
+
+### Observação da inicialização
+
+`Server::on_initialized` observa a transição de `initialized` para `ready`
+em MCP 2025-11-25. A validação da notificação, da identidade da sessão e
+da expiração precede a mudança de fase. A notificação pode omitir `params`
+e `_meta`. Quando presentes, ambos devem ser objetos. Um marcador de revisão
+moderna em `_meta` impede a transição legada. A descoberta moderna não cria
+uma sessão. O `RequestObserver` continua recebendo somente requisições.
+
+A configuração aceita um observer por servidor até `seal()` ou o início
+do atendimento, inclusive no modo de registro dinâmico. A entrega é
+síncrona e as exceções ficam isoladas. O HTTP publica a fase sob o mutex
+da conexão e o libera antes de invocar a aplicação. A sessão pode receber
+outra chamada antes do retorno do observer. Por isso, autenticação e
+configuração obrigatória de recursos devem ocorrer antes da admissão.
+O observer não segura o lock do registry. Os callbacks podem consultar
+o servidor e devem respeitar a política de publicação do catálogo.
+O host que chama `dispatch` diretamente permanece responsável por coordenar
+sua sessão e por evitar reentrada sob locks próprios.
+
+`SessionContext` expõe a revisão e views emprestadas dos objetos imutáveis
+do handshake. Para dados persistentes, use `client().snapshot()` ou
+`client().copy_json()`. A entrega não retém a sessão no host.
+
+### Contrato de saída de tools dinâmicas
+
+`ToolDefinition::output_schema(Json)` preenche uma saída ausente. Um valor
+que não seja objeto gera `std::invalid_argument`. Uma tentativa de substituir
+um schema já definido gera `std::logic_error` e preserva o original, inclusive
+quando o SDK inferiu o envelope legado. O registro continua responsável
+pela projeção por revisão e pela presença de dados estruturados no sucesso.
+O mesmo contrato alcança o fallback e a conclusão de uma Task. O consumidor
+faz a validação completa do valor contra o schema externo.
+
 ## Relação com os projetos existentes
 
 Do GambiarraORM, os padrões úteis são listas de tipos, identificação de
@@ -630,6 +698,13 @@ no backend, inclusive quando dois workers recebem a mesma conclusão.
 O servidor só cria Tasks para chamadas de 2026-07-28 que anunciam a
 extensão na própria requisição. Em 2025-11-25, o registro usa o fallback
 mesmo que o cliente tenha incluído a extensão no `initialize`.
+
+O servidor verifica o cancelamento antes de preparar e criar a Task e
+novamente após obter o snapshot inicial. Se a requisição foi cancelada
+durante a criação, pede ao provedor que cancele o registro ainda ativo.
+Uma Task já parada ou fora de `working` também impede o início do trabalho.
+Depois que o starter recebe o handle, o host deve observar o token da
+Task e coordenar os efeitos de domínio com o cancelamento cooperativo.
 
 Um `TaskHandle` mantém o objeto de execução local ao processo.
 O handle entregue ao starter e suas cópias guardam a exigência de

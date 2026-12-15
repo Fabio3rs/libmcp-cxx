@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -13,6 +14,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -83,8 +85,6 @@ struct CompletionResult {
 
 using RequestId = std::variant<std::int64_t, std::uint64_t, std::string_view>;
 
-// The ID's string and metadata borrow from the request. Copy their contents
-// if they are needed after the callback returns.
 struct AuthContext {
     std::string subject;
     std::string issuer;
@@ -159,9 +159,74 @@ struct TraceContext {
     std::optional<std::string> baggage{};
 };
 
+// Client-supplied presentation data. Only AuthContext represents identity.
+struct ClientInfo {
+    std::string name;
+    std::string version;
+    std::optional<std::string> title{};
+    std::optional<std::string> description{};
+    std::optional<std::string> website_url{};
+};
+
+// All views and pointers borrow the underlying JSON, even when the view is
+// copied.
+class MCP_CORE_API ClientInfoView {
+  public:
+    explicit ClientInfoView(const Json *info MCP_LIFETIME_BOUND) noexcept
+        : info_(info) {}
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return info_ != nullptr;
+    }
+    [[nodiscard]] const Json *raw() const noexcept { return info_; }
+    [[nodiscard]] std::optional<std::string_view> name() const;
+    [[nodiscard]] std::optional<std::string_view> version() const;
+    [[nodiscard]] std::optional<std::string_view> title() const;
+    [[nodiscard]] std::optional<std::string_view> description() const;
+    [[nodiscard]] std::optional<std::string_view> website_url() const;
+    // First nonempty title or name. The application chooses the fallback.
+    [[nodiscard]] std::optional<std::string_view> display_name() const;
+
+    // Missing or malformed required fields yield nullopt. copy_json preserves
+    // unknown fields and returns JSON null when there was no clientInfo.
+    [[nodiscard]] std::optional<ClientInfo> snapshot() const;
+    [[nodiscard]] Json copy_json() const;
+
+  private:
+    [[nodiscard]] std::optional<std::string_view>
+    string_field(std::string_view key) const;
+    const Json *info_;
+};
+
+// Specific queries filter the peer's announcement by SDK support for this
+// revision. Host policy and transport availability are separate checks.
+class MCP_CORE_API ClientCapabilitiesView {
+  public:
+    ClientCapabilitiesView(const Json *capabilities MCP_LIFETIME_BOUND,
+                           ProtocolVersion version) noexcept
+        : capabilities_(capabilities), version_(version) {}
+
+    [[nodiscard]] const Json *raw() const noexcept { return capabilities_; }
+    [[nodiscard]] bool supports_sampling() const;
+    [[nodiscard]] bool supports_roots() const;
+    [[nodiscard]] bool supports_elicitation() const;
+    [[nodiscard]] bool supports_form_elicitation() const;
+    [[nodiscard]] bool supports_url_elicitation() const;
+    [[nodiscard]] bool supports_tasks() const;
+    [[nodiscard]] bool supports_apps() const;
+    [[nodiscard]] bool supports_extension(std::string_view id) const;
+    [[nodiscard]] const Json *extension(std::string_view id) const;
+
+  private:
+    const Json *capabilities_;
+    ProtocolVersion version_;
+};
+
+// The string ID, pointers and views borrow data for the callback only.
+// Copying the context does not extend their lifetime.
 struct RequestContext {
     RequestId id;
-    ProtocolVersion version;
+    ProtocolVersion version = default_protocol_version;
     const Json *metadata = nullptr;
     std::stop_token stop_token{};
     const Json *client_capabilities = nullptr;
@@ -176,9 +241,53 @@ struct RequestContext {
     // Validated tracing metadata supplied by the caller.
     std::optional<TraceContext> trace{};
 
+    [[nodiscard]] ClientInfoView client() const noexcept MCP_LIFETIME_BOUND {
+        return ClientInfoView{client_info};
+    }
+
+    [[nodiscard]] std::optional<std::string_view>
+    client_name() const MCP_LIFETIME_BOUND {
+        return client().name();
+    }
+
+    [[nodiscard]] std::optional<std::string_view>
+    client_version() const MCP_LIFETIME_BOUND {
+        return client().version();
+    }
+
+    [[nodiscard]] ClientCapabilitiesView
+    capabilities() const noexcept MCP_LIFETIME_BOUND {
+        return {client_capabilities, version};
+    }
+
+    [[nodiscard]] bool can_report_progress() const noexcept {
+        return static_cast<bool>(progress_reporter);
+    }
+
+    [[nodiscard]] bool can_log() const noexcept {
+        return static_cast<bool>(log_reporter);
+    }
+
+    [[nodiscard]] bool stop_requested() const noexcept {
+        return stop_token.stop_requested();
+    }
+
     bool report_progress(double progress, std::optional<double> total = {},
                          std::string_view message = {}) const {
         return progress_reporter && progress_reporter(progress, total, message);
+    }
+
+    // Deduction keeps report_progress(value, {}) on the original overload.
+    template <std::convertible_to<std::string_view> Message>
+        requires(!std::convertible_to<Message, std::optional<double>>)
+    bool report_progress(double progress, Message &&message) const {
+        return report_progress(progress, std::nullopt,
+                               std::forward<Message>(message));
+    }
+
+    bool report_percent(double percent, std::string_view message = {}) const {
+        return percent >= 0 && percent <= 100 &&
+               report_progress(percent, 100, message);
     }
 
     bool log(LogLevel level, const Json &data, std::string_view logger = {}) const {

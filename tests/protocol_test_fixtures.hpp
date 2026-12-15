@@ -108,6 +108,7 @@ void test_prompt_and_resource_elicitation();
 void test_typed_task_input_stage();
 void test_task_store_budget();
 void test_tasks();
+void test_task_lifecycle();
 void test_dynamic_task_definition();
 void test_custom_task_storage();
 

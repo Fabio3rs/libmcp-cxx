@@ -268,6 +268,21 @@ class ToolDefinition {
         return tool;
     }
 
+    // Supply a missing dynamic contract once. Inferred schemas and explicit
+    // constructor arguments cannot be replaced by a subsequent modifier.
+    ToolDefinition &output_schema(Json schema) & {
+        if (output_ || legacy_value_envelope_) {
+            throw std::logic_error("Tool output schema already defined");
+        }
+        validate_output_schema(schema);
+        output_ = std::move(schema);
+        return *this;
+    }
+    ToolDefinition output_schema(Json schema) && {
+        output_schema(std::move(schema));
+        return std::move(*this);
+    }
+
     ToolDefinition &description(std::string value) & {
         description_ = std::move(value);
         return *this;
@@ -374,6 +389,12 @@ class ToolDefinition {
                    ContextHandler handler)
         : name_(std::move(name)), input_(std::move(input)),
           output_(std::move(output)), handler_(std::move(handler)) {}
+
+    static void validate_output_schema(const Json &schema) {
+        if (!schema.is_object()) {
+            throw std::invalid_argument("outputSchema must be a schema object");
+        }
+    }
 
     static ContextHandler adapt(Handler handler) {
         if (!handler) {

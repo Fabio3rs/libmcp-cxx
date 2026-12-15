@@ -1177,7 +1177,9 @@ struct HttpTransport::State : std::enable_shared_from_this<State> {
             call && detail::protocol::supports_input_required(call->operation.method)) {
             std::scoped_lock lock(connection->mutex);
             log_stream = connection->rpc.log_level.has_value();
-            const auto &caps = connection->rpc.legacy_client_capabilities;
+            const auto &client = connection->rpc.legacy_client;
+            const auto &caps = client ? client->capabilities
+                                      : detail::protocol::empty_object();
             reverse_stream = options.legacy_input_timeout.count() > 0 &&
                 call->operation.method == detail::protocol::Method::call_tool &&
                 (caps.contains("elicitation") || caps.contains("sampling") ||
@@ -1229,10 +1231,23 @@ struct HttpTransport::State : std::enable_shared_from_this<State> {
                 });
             return;
         }
-        std::scoped_lock lock(connection->mutex);
+        std::unique_lock lock(connection->mutex);
         if (connection->closed) {
             fail(response, httplib::StatusCode::NotFound_404,
                  "MCP session has ended");
+            return;
+        }
+        if (const auto *note =
+                std::get_if<detail::protocol::Notification>(&envelope);
+            note && note->operation.method == detail::protocol::Method::initialized) {
+            const bool ready = server->accept_initialized(connection->rpc, *note, &*identity);
+            connection->last_used = Clock::now();
+            lock.unlock();
+            // The connection pins the immutable negotiated client and version.
+            if (ready) {
+                server->observe_initialized(connection->rpc);
+            }
+            response.status = httplib::StatusCode::Accepted_202;
             return;
         }
         // Missing version header can be inferred from this negotiated session.

@@ -19,6 +19,14 @@ namespace mcp {
 
 namespace detail {
 struct SubscriptionStream;
+namespace protocol {
+struct Notification;
+}
+
+struct LegacyClientState {
+    Json info;
+    Json capabilities;
+};
 }
 
 struct Session {
@@ -31,7 +39,8 @@ struct Session {
     std::function<bool(std::string_view)> authorize_subscription_resource{};
     std::optional<LogLevel> log_level{};
     std::shared_ptr<detail::SubscriptionStream> legacy_subscriptions{};
-    Json legacy_client_capabilities = Json::object();
+    // Published together by initialize and shared by in-flight session copies.
+    std::shared_ptr<const detail::LegacyClientState> legacy_client{};
     std::function<std::optional<Json>(std::string_view, const Json &,
                                      std::stop_token)> legacy_input_exchange{};
     // Optional host policy refreshed before each subscription event.
@@ -214,6 +223,24 @@ struct RequestObservation {
 
 using RequestObserver = std::function<void(const RequestObservation &)>;
 
+// Borrowed for the initialized callback. Retain client().snapshot() for later.
+struct SessionContext {
+    ProtocolVersion version = default_protocol_version;
+    const Json *client_info = nullptr;
+    const Json *client_capabilities = nullptr;
+
+    [[nodiscard]] ClientInfoView client() const noexcept MCP_LIFETIME_BOUND {
+        return ClientInfoView{client_info};
+    }
+
+    [[nodiscard]] ClientCapabilitiesView
+    capabilities() const noexcept MCP_LIFETIME_BOUND {
+        return {client_capabilities, version};
+    }
+};
+
+using InitializedObserver = std::function<void(const SessionContext &)>;
+
 class MCP_CORE_API Server {
   public:
     using Handler = ToolDefinition::Handler;
@@ -273,6 +300,9 @@ class MCP_CORE_API Server {
     // Configure before serving. Invoked inline, potentially concurrently.
     // Exceptions from the observer do not affect the request.
     void set_request_observer(RequestObserver observer);
+    // Replace or clear before serving. Runs inline once per legacy transition
+    // to ready, possibly concurrently across sessions. Exceptions are isolated.
+    Server &on_initialized(InitializedObserver observer);
     // Transport hooks for a legacy session with an independent event stream.
     void prepare_legacy_subscriptions(Session &session) const;
     void close_legacy_subscriptions(const Session &session) const;
@@ -721,6 +751,14 @@ class MCP_CORE_API Server {
                                  NotificationSink notify) const;
 
   private:
+    // HTTP must publish the transition under its session lock and deliver the
+    // event after unlocking. Both transports use the same acceptance rules.
+    friend class HttpTransport;
+    [[nodiscard]] bool accept_initialized(
+        Session &session, const detail::protocol::Notification &notification,
+        const AuthContext *auth) const;
+    void observe_initialized(const Session &session) const noexcept;
+
     std::optional<Json> dispatch_message(Session &session, const Json &request,
                                          std::stop_token stop_token,
                                          const AuthContext *auth,

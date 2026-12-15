@@ -13,6 +13,22 @@ Essa escolha mantém a configuração atual de Conan, pkg-config e CMake. A ABI
 experimental mudou com as opções stdio e o contexto de requisição. Recompile
 os consumidores e os módulos junto com esta revisão.
 
+## Migração de Session na alpha.3
+
+O layout de `mcp::Session` mudou. Recompile o core, os transportes,
+os módulos e todos os consumidores juntos. O número de versão base dos
+pacotes continua `0.1.0`.
+
+O campo mutável `session.legacy_client_capabilities` foi substituído por
+`session.legacy_client`, que pode estar vazio antes do handshake. Para
+acesso direto, verifique o ponteiro antes de consultar
+`session.legacy_client->capabilities` ou `session.legacy_client->info`.
+Ambos são somente leitura. Para mudar o anúncio, inicie uma nova sessão.
+Nos handlers, prefira `ctx.capabilities()` e `ctx.client()`. Os ponteiros
+`ctx.client_capabilities` e `ctx.client_info` continuam disponíveis.
+`ClientInfo`, `ClientInfoView` e `ClientCapabilitiesView` estão em
+`<mcp/protocol.hpp>` e em `import mcp;` e usam `mcp::core`.
+
 ## Compilar com CMake
 
 O CMake procura nlohmann/json 3.12.0 e cpp-httplib 0.65.0 no ambiente.

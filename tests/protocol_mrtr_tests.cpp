@@ -387,13 +387,37 @@ void test_url_elicitation() {
                     context.input_responses->size(), context.version);
             }
             return mcp::ToolResult::input_required(mcp::InputRequired{
-                .forms = {{"details",
+                .forms = {{"approval_details",
                            "Review details",
                            {{"type", "object"},
                             {"properties", mcp::Json::object()}}}},
                 .urls = {{"authorization", "Review the request",
                           std::string(destination)}}});
         });
+
+    // The form sorts before the URL. Reject the whole round before asking
+    // the legacy peer for any input, even if it advertised both modes.
+    mcp::Session legacy;
+    unsigned exchanges = 0;
+    legacy.legacy_input_exchange = [&](auto, const auto &, auto) {
+        ++exchanges;
+        return std::optional<mcp::Json>{};
+    };
+    const auto init = request(
+        "initialize",
+        {{"protocolVersion", "2025-11-25"},
+         {"clientInfo", {{"name", "editor"}, {"version", "1"}}},
+         {"capabilities",
+          {{"elicitation",
+            {{"form", mcp::Json::object()}, {"url", mcp::Json::object()}}}}}});
+    check(server.dispatch(legacy, init)->contains("result"),
+          "legacy peer can advertise both modes");
+    (void)server.dispatch(
+        legacy, {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
+    const auto mixed = server.dispatch(
+        legacy, request("tools/call", {{"name", "mixed_approval"}}));
+    check(mixed->at("result").at("isError") == true && exchanges == 0,
+          "legacy exchange never starts a round containing URL elicitation");
 
     for (auto invalid :
          {"javascript:alert(1)", "https://user@example.test/",

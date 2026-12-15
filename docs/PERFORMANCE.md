@@ -43,6 +43,65 @@ The fixture verifies initialization and an echo round trip before timing. The
 measurements cover single-threaded server work. Transport and build measurements
 and per-request allocation counts use the separate procedures below.
 
+## RequestContext and legacy session copies
+
+Use the static Release build above on Linux. The optional `--context` mode
+keeps the regular benchmark CSV unchanged.
+
+```sh
+cmake --build build/perf --target mcp_server_bench mcp_server_alloc_bench
+taskset -c 2-5 build/perf/mcp_server_bench --context 25 > build/perf/context.csv
+taskset -c 2-5 build/perf/mcp_server_alloc_bench --context 25 > build/perf/context-alloc.csv
+```
+
+The alpha.3 changes were measured against base `a68b163` on a Ryzen 9 5900X,
+Linux x86-64 6.14, GCC 14.2 and libstdc++, Ninja Release
+(`-O3 -DNDEBUG`, static, HTTP off, nlohmann/json 3.12.0) in Native Lab.
+The hypothesis was that sharing only clientInfo would leave session copy
+cost proportional to the size of client capabilities. Before the change,
+a ready session with a 64 KiB extension payload required 12 allocations
+and 66,131 requested bytes per copy, without retaining clientInfo.
+
+The fixture adds the indicated string length to **each** of clientInfo
+and a capability extension. Zero uses just name, version and an empty
+roots capability. Two control rows copy a session with the client pointer
+cleared plus either both JSON objects or a shared info pointer and a JSON
+capability object. The last column measures the actual initialized session
+with shared immutable data. Each cell gives median ns/op and allocated
+bytes/op. Times for sequential operations are percentiles of 25 batch
+means after 100 warmups. Throughput uses the total measured batch time.
+
+| Padding per object | Both JSON values | Only info shared | Both shared |
+|---|---:|---:|---:|
+| 0 | 185.21 / 513 | 75.10 / 192 | 12.34 / 0 |
+| 128 B | 377.84 / 1,301 | 217.66 / 723 | 12.33 / 0 |
+| 1 KiB | 380.56 / 3,093 | 219.35 / 1,619 | 12.25 / 0 |
+| 16 KiB | 1,004.00 / 33,813 | 393.89 / 16,979 | 12.23 / 0 |
+| 64 KiB | 2,323.45 / 132,117 | 1,680.36 / 66,131 | 11.99 / 0 |
+
+The 64 KiB controls requested 22 and 12 allocations per copy. Large-copy
+timings were sensitive to allocator state across runs. The selected design
+pays for ownership at initialization and reference counting on copies.
+Initialization rose from 1.98 µs and 2,865 allocated bytes at zero padding
+to 4.65 µs and 134,469 bytes at 64 KiB. The fixture has no host callbacks
+or long identity strings. Such session members can still allocate on copy.
+
+The combined views and stop check, name, version and extension lookup
+all allocated zero bytes at every size. Inline view construction can be
+optimized away. The typed snapshot copied the 16-character name with one
+allocation of 17 bytes and ignored the extra field. Dispatch of an already
+parsed modern call with and without clientInfo used 73 allocations and
+4,150 bytes in both cases. Legacy dispatch used 58 and 3,291 bytes.
+These counts cover C++ allocation requests, excluding parsing, transport,
+allocator overhead and retained memory.
+
+`concurrent_client_context` uses four workers with a shared ready session
+and a concurrent tool. Each worker warms up 100 times then measures
+500 × 25 individual calls, including a session copy and dispatch. Allocation
+counters run separately in each worker. With 64 KiB padding the combined
+throughput was 1.58 million calls/s and per-call p50/p95/p99 were
+2.33/2.87/4.26 µs. Scheduling affects these local figures.
+
 ## Consolidation baseline
 
 Compared `a8f21eb` and `d04a7a6` on an AMD Ryzen 9 5900X, Linux x86-64

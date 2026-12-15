@@ -24,6 +24,22 @@ static_assert([] {
     return configuration.size == 10;
 }());
 
+static_assert(requires(mcp::Server &server, const mcp::SessionContext &ctx,
+                       mcp::ToolDefinition &tool,
+                       mcp::InitializedObserver observer) {
+    { server.on_initialized(observer) } -> std::same_as<mcp::Server &>;
+    { ctx.client() } -> std::same_as<mcp::ClientInfoView>;
+    { ctx.capabilities() } -> std::same_as<mcp::ClientCapabilitiesView>;
+    {
+        tool.output_schema(mcp::Json::object())
+    } -> std::same_as<mcp::ToolDefinition &>;
+});
+static_assert(requires(const mcp::RequestContext &ctx) {
+    { ctx.client() } -> std::same_as<mcp::ClientInfoView>;
+    { ctx.client().snapshot() } -> std::same_as<std::optional<mcp::ClientInfo>>;
+    { ctx.capabilities() } -> std::same_as<mcp::ClientCapabilitiesView>;
+    { ctx.report_progress(1, "waiting") } -> std::same_as<bool>;
+});
 static_assert(mcp::CallModifier<mcp::call_args::Timeout>);
 static_assert(mcp::CallModifier<mcp::call_args::Deadline>);
 static_assert(mcp::CallModifier<mcp::call_args::StopToken>);

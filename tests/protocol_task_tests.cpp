@@ -146,6 +146,84 @@ void test_task_store_budget() {
     }
 }
 
+void test_task_lifecycle() {
+    using namespace std::chrono_literals;
+    using mcp::Json;
+    class PausedStore final : public mcp::TaskStore {
+      public:
+        mcp::TaskHandle
+        create(const mcp::AuthContext *auth, std::vector<std::string> scopes,
+               std::optional<std::chrono::milliseconds> ttl) override {
+            auto task = TaskStore::create(auth, std::move(scopes), ttl);
+            id = task.snapshot().at("taskId").get<std::string>();
+            created.release();
+            if (!resume.try_acquire_for(5s)) {
+                throw std::runtime_error("Timed out waiting for cancellation");
+            }
+            return task;
+        }
+        std::string id;
+        std::binary_semaphore created{0}, resume{0};
+    };
+    auto store = std::make_shared<PausedStore>();
+    mcp::Server server{"lifecycle", "1"};
+    server.enable_tasks(store);
+    unsigned starts = 0;
+    server.add_task_tool("job", "", mcp::arguments().schema(),
+                         [&](mcp::TaskHandle, const mcp::RequestContext &,
+                             const Json &) { ++starts; });
+    const Json meta{{"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+                    {"io.modelcontextprotocol/clientCapabilities",
+                     {{"extensions",
+                       {{"io.modelcontextprotocol/tasks", Json::object()}}}}}};
+    const auto call = request("tools/call", {{"name", "job"}, {"_meta", meta}});
+    for (bool cancel_request : {true, false}) {
+        std::stop_source stop;
+        auto response = std::async(std::launch::async, [&] {
+            mcp::Session session;
+            return server.dispatch(session, call, stop.get_token());
+        });
+        check(store->created.try_acquire_for(3s),
+              "Task creation reached the provider");
+        if (cancel_request) {
+            stop.request_stop();
+        } else {
+            check(store->cancel(store->id),
+                  "Cancel the task before the starter runs");
+        }
+        store->resume.release();
+        const auto reply = response.get();
+        const auto stored = store->get(store->id);
+        check(reply && reply->at("result").at("isError") == true &&
+                  starts == 0 && stored && stored->at("status") == "cancelled",
+              "Cancellation during creation must prevent domain work and "
+              "retire the task");
+    }
+
+    mcp::TaskStore tasks;
+    const auto handle = tasks.create();
+    const auto id = handle.snapshot().at("taskId").get<std::string>();
+    std::binary_semaphore ready{0}, go{0};
+    auto finish = std::async(std::launch::async, [&, copy = handle] {
+        ready.release();
+        return go.try_acquire_for(5s) &&
+               copy.complete(mcp::ToolResult::text("done"));
+    });
+    check(ready.try_acquire_for(3s), "Completion worker started");
+    go.release();
+    check(tasks.cancel(id), "Cancellation is idempotent for a terminal task");
+    const bool completed = finish.get();
+    const auto final = handle.snapshot();
+    check(final.at("status") == (completed ? "completed" : "cancelled") &&
+              final.contains("result") == completed &&
+              handle.stop_token().stop_requested() == !completed &&
+              !handle.fail(-32603, "late") &&
+              !handle.complete(mcp::ToolResult::text("late")) &&
+              tasks.get(id) == final,
+          "Concurrent completion and cancellation publish one stable terminal "
+          "state");
+}
+
 void test_tasks() {
     {
         using namespace mcp::task_store_args;
@@ -508,13 +586,16 @@ void test_dynamic_task_definition() {
             const mcp::RequestContext &, const mcp::Json &) {
             ++submissions;
             return mcp::ToolResult::structured({{"state", *state}});
-        },
-        output);
-    tool.title("Submit proposal").description("Request approval")
+        });
+    tool.output_schema(output).title("Submit proposal").description("Request approval")
         .read_only(false).metadata(metadata).require_scope("tasks:write");
     tool.icons({mcp::Icon{.src = "https://example.com/approval.png"}});
-    const auto start = [&](mcp::TaskHandle task, const mcp::RequestContext &,
+    std::optional<mcp::ClientInfo> starter_client;
+    const auto start = [&](mcp::TaskHandle task, const mcp::RequestContext &ctx,
                            const mcp::Json &) {
+        if (ctx.capabilities().supports_tasks() && !ctx.can_report_progress()) {
+            starter_client = ctx.client().snapshot();
+        }
         ++submissions;
         handle = std::move(task);
     };
@@ -581,6 +662,8 @@ void test_dynamic_task_definition() {
           "Legacy initialization cannot negotiate modern Tasks");
     const auto created = invoke("tools/call", {{"name", "defer"}}, alice).at("result");
     const auto id = created.at("taskId").get<std::string>();
+    check(starter_client && starter_client->name == "test" && starter_client->version == "1",
+          "task starter can retain modern client information after dispatch");
     check(created.at("resultType") == "task" && created.at("ttlMs") == 22000 &&
               handle && submissions == 3,
           "Negotiation starts exactly one task with the configured TTL");

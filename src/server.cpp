@@ -299,6 +299,96 @@ CacheHint adjust_cache_hint(CacheHint hint, const AuthContext *auth,
 
 } // namespace
 
+std::optional<std::string_view>
+ClientInfoView::string_field(std::string_view key) const {
+    if (const auto *value =
+            info_ ? protocol::read_string(*info_, key) : nullptr) {
+        return *value;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string_view> ClientInfoView::name() const {
+    return string_field("name");
+}
+
+std::optional<std::string_view> ClientInfoView::version() const {
+    return string_field("version");
+}
+
+std::optional<std::string_view> ClientInfoView::title() const {
+    return string_field("title");
+}
+
+std::optional<std::string_view> ClientInfoView::description() const {
+    return string_field("description");
+}
+
+std::optional<std::string_view> ClientInfoView::website_url() const {
+    return string_field("websiteUrl");
+}
+
+std::optional<std::string_view> ClientInfoView::display_name() const {
+    if (auto text = title(); text && !text->empty()) {
+        return text;
+    }
+    auto text = name();
+    return text && !text->empty() ? text : std::nullopt;
+}
+
+std::optional<ClientInfo> ClientInfoView::snapshot() const {
+    const auto client_name = name();
+    const auto client_version = version();
+    if (!client_name || !client_version) {
+        return std::nullopt;
+    }
+    return ClientInfo{std::string{*client_name}, std::string{*client_version},
+                      std::optional<std::string>{title()},
+                      std::optional<std::string>{description()},
+                      std::optional<std::string>{website_url()}};
+}
+
+Json ClientInfoView::copy_json() const {
+    return info_ ? *info_ : Json(nullptr);
+}
+
+bool ClientCapabilitiesView::supports_sampling() const {
+    return protocol::object_member(capabilities_, "sampling") != nullptr;
+}
+
+bool ClientCapabilitiesView::supports_roots() const {
+    return protocol::object_member(capabilities_, "roots") != nullptr;
+}
+
+bool ClientCapabilitiesView::supports_elicitation() const {
+    return supports_form_elicitation() || supports_url_elicitation();
+}
+
+bool ClientCapabilitiesView::supports_form_elicitation() const {
+    return protocol::supports_elicitation(capabilities_, version_, "form");
+}
+
+bool ClientCapabilitiesView::supports_url_elicitation() const {
+    return protocol::supports_elicitation(capabilities_, version_, "url");
+}
+
+bool ClientCapabilitiesView::supports_tasks() const {
+    return version_ == ProtocolVersion::v2026_07_28 && capabilities_ &&
+           protocol::supports_tasks(*capabilities_);
+}
+
+bool ClientCapabilitiesView::supports_apps() const {
+    return capabilities_ && apps::supports(*capabilities_);
+}
+
+bool ClientCapabilitiesView::supports_extension(std::string_view id) const {
+    return extension(id) != nullptr;
+}
+
+const Json *ClientCapabilitiesView::extension(std::string_view id) const {
+    return protocol::extension(capabilities_, id);
+}
+
 struct ToolResult::State {
     State(std::vector<Content> items, bool error, std::optional<Json> object)
         : content(std::move(items)), is_error(error),
@@ -617,6 +707,7 @@ struct Server::Impl {
     bool has_completions = false;
     bool logging = false;
     RequestObserver request_observer;
+    InitializedObserver initialized_observer;
     std::map<CacheOperation, CacheHint> cache_hints;
     struct Prompt {
         Completers completions;
@@ -899,8 +990,8 @@ struct Server::Impl {
             round.application_metadata != encoded_metadata || round.principal != principal) {
             return std::nullopt;
         }
-        auto missing =
-            protocol::missing_input_capabilities(round.requests, capabilities);
+        auto missing = protocol::missing_input_capabilities(
+            round.requests, capabilities, ProtocolVersion::v2026_07_28);
         if (!missing.empty()) {
             return ResumedInput{nullptr, nullptr, nullptr, std::move(missing)};
         }
@@ -1268,6 +1359,51 @@ void Server::set_request_observer(RequestObserver observer) {
     lock.unlock();
 }
 
+Server &Server::on_initialized(InitializedObserver observer) {
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Configure the initialized observer before serving");
+    }
+    impl_->initialized_observer.swap(observer);
+    return *this;
+}
+
+bool Server::accept_initialized(Session &session,
+                                const protocol::Notification &notification,
+                                const AuthContext *auth) const {
+    const auto &params = notification.operation.params;
+    if (notification.operation.method != protocol::Method::initialized ||
+        session.phase != Session::Phase::initialized ||
+        session.version != ProtocolVersion::v2025_11_25 ||
+        !params.is_object() || detail::identity_expired(auth) ||
+        !matches_legacy_identity(session, auth)) {
+        return false;
+    }
+    if (const auto meta = params.find("_meta");
+        meta != params.end() &&
+        (!meta->is_object() || meta->contains(protocol::version_key))) {
+        return false;
+    }
+    session.phase = Session::Phase::ready;
+    return true;
+}
+
+void Server::observe_initialized(const Session &session) const noexcept {
+    if (!impl_->initialized_observer) {
+        return;
+    }
+    const auto client = session.legacy_client;
+    try {
+        impl_->initialized_observer({
+            .version = session.version,
+            .client_info = client ? &client->info : nullptr,
+            .client_capabilities = client ? &client->capabilities : nullptr,
+        });
+    } catch (...) {
+        // Observers cannot roll back a completed handshake.
+    }
+}
+
 void Server::notify_tools_changed() const {
     impl_->publish_subscription("notifications/tools/list_changed",
                                 "toolsListChanged");
@@ -1435,19 +1571,20 @@ Server::register_task_tool(ToolDefinition tool, PrepareTask prepare,
          requires_structured_result = tool.output_.has_value(),
          fallback = std::move(tool.handler_)](const RequestContext &context,
                                               const Json &arguments) mutable {
-            if (context.version != ProtocolVersion::v2026_07_28 ||
-                !context.client_capabilities ||
-                !protocol::supports_tasks(*context.client_capabilities)) {
+            if (!context.capabilities().supports_tasks()) {
                 if (fallback) {
                     return fallback(context, arguments);
                 }
                 throw TaskCapabilityRequired{};
             }
+            if (context.stop_requested()) {
+                throw std::runtime_error("Task start cancelled");
+            }
             auto preparation = prepare(context, arguments);
             if (auto *request = std::get_if<InputRequired>(&preparation)) {
                 return ToolResult::input_required(std::move(*request));
             }
-            if (context.stop_token.stop_requested()) {
+            if (context.stop_requested()) {
                 throw std::runtime_error("Task start cancelled");
             }
             auto task = store->create(context.auth, scopes, ttl);
@@ -1455,6 +1592,18 @@ Server::register_task_tool(ToolDefinition tool, PrepareTask prepare,
             auto seed = task.snapshot();
             if (!protocol::valid_task(seed, false)) {
                 throw std::runtime_error("Task provider returned an invalid snapshot");
+            }
+            // A provider may block in create() or snapshot(). Recheck both
+            // lifetimes before handing domain work to the application.
+            if (seed.at("status") != "working" ||
+                task.stop_token().stop_requested()) {
+                throw std::runtime_error("Task is no longer available");
+            }
+            if (context.stop_requested()) {
+                (void)store->cancel(
+                    seed.at("taskId").get_ref<const std::string &>(),
+                    context.auth);
+                throw std::runtime_error("Task start cancelled");
             }
             try {
                 auto task_context = context;
@@ -1698,8 +1847,8 @@ Server &Server::register_tools(std::span<ToolDefinition> tools) {
         if (!named_object_schema(tool.input_)) {
             throw std::invalid_argument("inputSchema must describe an object");
         }
-        if (tool.output_ && !tool.output_->is_object()) {
-            throw std::invalid_argument("outputSchema must be a schema object");
+        if (tool.output_) {
+            ToolDefinition::validate_output_schema(*tool.output_);
         }
         if (tool.legacy_value_envelope_ &&
             (!tool.output_ || !named_object_schema(*tool.output_) ||
@@ -1901,12 +2050,8 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
     }
     if (const auto *notification =
             std::get_if<protocol::Notification>(&message)) {
-        if (!detail::identity_expired(auth) &&
-            matches_legacy_identity(session, auth) &&
-            notification->operation.method == protocol::Method::initialized &&
-            notification->operation.params.is_object() &&
-            session.phase == Session::Phase::initialized) {
-            session.phase = Session::Phase::ready;
+        if (accept_initialized(session, *notification, auth)) {
+            observe_initialized(session);
         }
         return std::nullopt;
     }
@@ -1931,6 +2076,10 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
                     "params must be an object");
     }
     const auto meta = params.find("_meta");
+    if (meta != params.end() && !meta->is_object()) {
+        return fail(protocol::error_code::invalid_params,
+                    "_meta must be an object");
+    }
     const bool modern =
         method == protocol::Method::discover ||
         (meta != params.end() && meta->contains(protocol::version_key));
@@ -1942,7 +2091,7 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
             return fail(detail::protocol::error_code::invalid_request,
                         "Modern request on an initialized legacy session");
         }
-        if (meta == params.end() || !meta->is_object()) {
+        if (meta == params.end()) {
             return fail(detail::protocol::error_code::invalid_params,
                         "Modern requests require _meta");
         }
@@ -1979,7 +2128,7 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
         }
         if (const auto info = meta->find(protocol::client_info_key);
             info != meta->end()) {
-            if (!protocol::read_implementation(*info)) {
+            if (!protocol::read_client_info(*info)) {
                 return fail(detail::protocol::error_code::invalid_params,
                             "Invalid clientInfo");
             }
@@ -2181,9 +2330,11 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
             result["capabilities"]["extensions"] = impl_->extensions;
         }
         auto reply = protocol::write_success(id, std::move(result));
-        session.legacy_client_capabilities = initialize->capabilities.advertised;
+        auto client = std::make_shared<const detail::LegacyClientState>(
+            params.at("clientInfo"), initialize->capabilities.advertised);
         session.legacy_identity = Session::LegacyIdentity{
             auth != nullptr, auth ? auth->issuer : "", auth ? auth->subject : ""};
+        session.legacy_client = std::move(client);
         session.version = version;
         session.phase = Session::Phase::initialized;
         return reply;
@@ -2193,7 +2344,13 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
                     "Complete initialize and notifications/initialized first");
     }
     if (!modern) {
-        capabilities = &session.legacy_client_capabilities;
+        if (session.legacy_client) {
+            capabilities = &session.legacy_client->capabilities;
+            client_info = &session.legacy_client->info;
+        } else {
+            // Hosts may construct an already-ready Session without a handshake.
+            capabilities = &protocol::empty_object();
+        }
     }
     if (!modern && session.legacy_subscriptions &&
         (method_name == "resources/subscribe" ||
@@ -2473,8 +2630,8 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
             return fail(protocol::error_code::invalid_params,
                         "Operation requires modern elicitation");
         }
-        auto missing =
-            protocol::missing_input_capabilities(requests, capabilities);
+        auto missing = protocol::missing_input_capabilities(
+            requests, capabilities, context.version);
         if (!missing.empty()) {
             return missing_input_capability(std::move(missing));
         }
@@ -2730,18 +2887,12 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
             !entry->required_client_extensions.empty()) {
             auto missing = Json::object();
             for (const auto &required : entry->required_client_capabilities) {
-                const auto value = capabilities->find(required);
-                if (value == capabilities->end() || !value->is_object()) {
+                if (!protocol::object_member(capabilities, required)) {
                     missing.emplace(required, Json::object());
                 }
             }
-            const auto extensions = capabilities->find("extensions");
-            const auto &settings =
-                extensions != capabilities->end() && extensions->is_object()
-                    ? *extensions : protocol::empty_object();
             for (const auto &id : entry->required_client_extensions) {
-                const auto value = settings.find(id);
-                if (value == settings.end() || !value->is_object()) {
+                if (!context.capabilities().supports_extension(id)) {
                     missing["extensions"][id] = Json::object();
                 }
             }
@@ -2768,18 +2919,17 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
                  result.state_->input_requests; ++round) {
                 const auto &requests = *result.state_->input_requests;
                 if (round >= 10 || context.stop_token.stop_requested() ||
-                    !protocol::missing_input_capabilities(requests, capabilities).empty()) {
-                    return success(ToolResult::error(
-                        "Legacy client input is unavailable").to_wire());
+                    !protocol::missing_input_capabilities(
+                         requests, capabilities, ProtocolVersion::v2025_11_25)
+                         .empty()) {
+                    return success(
+                        ToolResult::error("Legacy client input is unavailable")
+                            .to_wire());
                 }
                 auto answers = Json::object();
                 for (const auto &[key, request] : requests.items()) {
                     const auto &method = request.at("method").get_ref<const std::string &>();
                     const auto params = request.find("params");
-                    if (method == "elicitation/create" && params->at("mode") == "url") {
-                        return success(ToolResult::error(
-                            "URL elicitation requires the modern protocol").to_wire());
-                    }
                     auto answer = session.legacy_input_exchange(
                         method, params == request.end() ? protocol::empty_object()
                                                         : *params,

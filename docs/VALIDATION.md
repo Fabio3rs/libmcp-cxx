@@ -1,5 +1,100 @@
 # Validação executada
 
+## Aprovação externa, inicialização e schemas da alpha.4
+
+O MCP Native Lab executou o CTest em Linux x86-64 com dependências
+locais e `MCP_FETCH_DEPENDENCIES=OFF`. O GCC 14.2 Debug passou 111/111
+testes em stdio e 140/140 com HTTP, incluindo sete de interoperabilidade
+Python. O Clang 23.1.2 Release passou 112/112 com módulos e bibliotecas
+compartilhadas. `scripts/verify.py --offline --shared` também verificou
+schemas, instalação relocada, CMake, módulos e pkg-config. Um consumidor
+externo compilado contra o core relocado registrou `on_initialized` e uma
+tool com `output_schema()`, fez o handshake e consultou o resultado.
+
+O [exemplo de aprovação externa](../examples/external_approval/README.md)
+testou o fallback nas duas revisões, aprovação, recusa, fila cheia,
+cancelamento, expiração, conclusão duplicada e encerramento.
+`protocol.output_schema_builder` verificou as duas projeções e a proteção
+de contratos já definidos. `protocol.dynamic_task_definition` usou o
+builder e verificou a exigência de estrutura na conclusão da Task.
+
+Os testes de inicialização cobriram a mudança para `ready`, rejeições de
+identidade, notificação duplicada, isolamento entre sessões, exceções,
+acesso ao registry e ausência de evento moderno. Em HTTP, uma segunda
+requisição na mesma sessão terminou durante o callback. Em stdio e HTTP,
+uma notificação com `_meta` inválido deixou a sessão aguardando uma válida.
+As duas revisões rejeitaram dados de apresentação malformados. O teste
+`protocol.url_elicitation` confirmou a recusa integral de uma rodada mista
+no legado e o uso de ambos os modos no fluxo moderno.
+
+`protocol.task_lifecycle` pausou a criação no provedor e cancelou
+separadamente a requisição e a Task. Nos dois casos, o starter não executou
+e o registro terminou cancelado. O teste também disputou cancelamento e
+conclusão por uma cópia do handle e verificou o estado terminal. Esse
+cenário, `protocol.stdio_client_context` e `http_initialized_observer`
+passaram 30 vezes consecutivas com TSan.
+
+O filtro abaixo passou três vezes nos 20 cenários com ASan e UBSan e em
+uma build separada com TSan. As duas builds habilitaram exemplos e HTTP.
+
+```sh
+ctest --test-dir build/context-asan --repeat until-fail:3 --output-on-failure \
+  -R 'protocol\.(tasks|task_lifecycle|task_store_budget|typed_task_input_stage|custom_task_storage|client_views|legacy_client_info|url_elicitation|stdio_legacy_server_input|legacy_input_callbacks|context_notifications)|client_context|initialized_observer|output_schema_builder|dynamic_task_definition|external_approval|http_server_response_budget|protocol.request_observer'
+```
+
+O CTest com `-L fuzz` passou nos três alvos de libFuzzer com ASan e UBSan,
+com 2.000 execuções por alvo. O benchmark de alocação `--context 5` em
+Release confirmou zero alocações nas cópias de sessão da fixture e nas
+consultas de nome, versão e capabilities, inclusive com 64 KiB por objeto.
+
+O runner 0.2.0-alpha.12 confirmou os quatro baselines, as verificações
+adicionais de schema e roteamento e os nove cenários de Tasks. Permanecem
+os dois avisos e os dois checks ignorados do baseline de 2026-07-28. A
+interoperabilidade com TypeScript 1.32.2 passou nos dois papéis.
+
+## RequestContext da alpha.3
+
+No Linux x86-64, a regressão `protocol.legacy_client_info` falhou sobre
+`a68b163` ao consultar o ponteiro público após o handshake. Com a correção,
+o handler recebe `codex-mcp-client` e `0.172.0`. Os testes cobrem rejeição,
+duplicação, dados extras, prompts, resources, a ausência de dados em chamadas
+modernas consecutivas, o snapshot no início de uma Task e a validade das
+cópias após destruir a sessão. `protocol.stdio_client_context` sobrepõe
+duas chamadas com executor do host. `http_client_context` intercala dois
+clientes legados e um moderno na mesma conexão de cliente HTTP.
+
+O MCP Native Lab executou a matriz com headers locais fixados e
+`MCP_FETCH_DEPENDENCIES=OFF`. Os resultados do CTest foram os seguintes.
+
+| Configuração | Resultado |
+| --- | --- |
+| GCC 14.2 Debug, preset stdio | 107/107 |
+| GCC 14.2 Debug, preset http com `MCP_TEST_PYTHON_SDK=ON` | 135/135, incluindo sete testes de interoperabilidade Python |
+| Clang 23.1.2 Release, stdio compartilhado com módulos | 108/108 |
+| Clang 23.1.2 Debug, HTTP com ASan e UBSan | 8/8 em três repetições |
+| Clang 23.1.2 Debug, HTTP com TSan em build separada | 8/8 em três repetições |
+
+O recorte dos sanitizers usou `-fno-omit-frame-pointer`,
+`-fno-sanitize-recover=all` e `-fsanitize=address,undefined` ou
+`-fsanitize=thread`. Para repetir nas respectivas árvores de build, use
+o mesmo filtro do CTest.
+
+```sh
+ctest --test-dir build/context-asan --repeat until-fail:3 --output-on-failure \
+  -R 'client_context|client_views|legacy_client_info|dynamic_task_definition|context_notifications|stdio_progress|http_incremental_progress'
+```
+
+Com `MCP_ENABLE_MODULES=ON`, `scripts/verify.py --offline --shared`
+validou contratos de schema, instalação relocada, CMake, módulos e
+pkg-config. Um consumidor adicional via pkg-config usou uma
+`ToolDefinition::contextual` para ler o nome e reter o snapshot nas duas
+revisões. O [runner fixado](../tests/conformance/README.md) 0.2.0-alpha.12
+confirmou os quatro baselines, os gates de schema e roteamento e os nove
+cenários de Tasks. O baseline moderno conserva dois avisos de MRTR no
+servidor e dois checks de cabeçalhos ignorados no cliente. O SDK TypeScript
+1.32.2 passou nos dois papéis. As [medições de cópia](PERFORMANCE.md#requestcontext-and-legacy-session-copies)
+incluem tempo, throughput e alocações.
+
 ## Encerramento de threads HTTP no WinLibs
 
 Na [tentativa 1 do run 49034269600](https://github.com/Fabio3rs/libmcp-cxx/actions/runs/49034269600/attempts/1),

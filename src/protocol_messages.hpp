@@ -340,6 +340,42 @@ inline std::optional<Implementation> read_implementation(const Json &object) {
     return Implementation{.name = *name, .version = *version};
 }
 
+inline bool valid_client_icon(const Json &icon) {
+    if (!read_string(icon, "src") ||
+        (icon.contains("mimeType") && !read_string(icon, "mimeType"))) {
+        return false;
+    }
+    if (const auto theme = icon.find("theme");
+        theme != icon.end() && *theme != "light" && *theme != "dark") {
+        return false;
+    }
+    const auto sizes = icon.find("sizes");
+    return sizes == icon.end() ||
+           (sizes->is_array() &&
+            std::ranges::all_of(
+                *sizes, [](const Json &size) { return size.is_string(); }));
+}
+
+inline std::optional<Implementation> read_client_info(const Json &object) {
+    const auto client = read_implementation(object);
+    if (!client) {
+        return std::nullopt;
+    }
+    for (const auto key : {"title", "description", "websiteUrl"}) {
+        if (const auto field = object.find(key);
+            field != object.end() && !field->is_string()) {
+            return std::nullopt;
+        }
+    }
+    if (const auto icons = object.find("icons");
+        icons != object.end() &&
+        (!icons->is_array() ||
+         !std::ranges::all_of(*icons, valid_client_icon))) {
+        return std::nullopt;
+    }
+    return client;
+}
+
 inline Json write_implementation(const Implementation &implementation) {
     return {{"name", implementation.name}, {"version", implementation.version}};
 }
@@ -353,7 +389,7 @@ inline std::optional<InitializeRequest> read_initialize(const Json &params) {
         !client->is_object()) {
         return std::nullopt;
     }
-    const auto implementation = read_implementation(*client);
+    const auto implementation = read_client_info(*client);
     if (!implementation) {
         return std::nullopt;
     }
@@ -384,11 +420,20 @@ inline constexpr std::string_view server_info_key =
 inline constexpr std::string_view tasks_extension =
     "io.modelcontextprotocol/tasks";
 
+inline const Json *object_member(const Json *object, std::string_view key) {
+    if (!object) {
+        return nullptr;
+    }
+    const auto it = object->find(key);
+    return it != object->end() && it->is_object() ? &*it : nullptr;
+}
+
+inline const Json *extension(const Json *capabilities, std::string_view id) {
+    return object_member(object_member(capabilities, "extensions"), id);
+}
+
 inline bool supports_tasks(const Json &capabilities) {
-    const auto extensions = capabilities.find("extensions");
-    return extensions != capabilities.end() && extensions->is_object() &&
-           extensions->contains(tasks_extension) &&
-           extensions->at(tasks_extension).is_object();
+    return extension(&capabilities, tasks_extension) != nullptr;
 }
 
 inline constexpr std::string_view tool_error_details_key =
@@ -661,51 +706,46 @@ inline Json write_input_requests(InputRequired &input) {
 }
 
 inline bool supports_elicitation(const Json *capabilities,
+                                 ProtocolVersion version,
                                  std::string_view mode) {
-    if (!capabilities) {
+    // The legacy reverse exchange only implements form elicitation.
+    if (mode == "url" && version != ProtocolVersion::v2026_07_28) {
         return false;
     }
-    const auto elicitation = capabilities->find("elicitation");
-    if (elicitation == capabilities->end() || !elicitation->is_object()) {
-        return false;
-    }
-    const auto entry = elicitation->find(mode);
-    return (elicitation->empty() && mode == "form") ||
-           (entry != elicitation->end() && entry->is_object());
+    const auto *elicitation = object_member(capabilities, "elicitation");
+    return elicitation && ((elicitation->empty() && mode == "form") ||
+                           object_member(elicitation, mode));
 }
 
 inline Json missing_input_capabilities(const Json &requests,
-                                       const Json *capabilities) {
+                                       const Json *capabilities,
+                                       ProtocolVersion version) {
     auto missing = Json::object();
     for (const auto &request : requests) {
         if (request.at("method") == "sampling/createMessage") {
             const auto &params = request.at("params");
-            const auto &caps = capabilities ? *capabilities : empty_object();
-            const auto sampling = caps.find("sampling");
-            const bool declared = sampling != caps.end() && sampling->is_object();
-            if (!declared) {
+            const auto *sampling = object_member(capabilities, "sampling");
+            if (!sampling) {
                 missing["sampling"] = Json::object();
             }
             for (const auto &[name, needed] :
                  {std::pair{"tools", sampling_needs_tools(params)},
                   std::pair{"context", sampling_needs_context(params)}}) {
-                if (needed && (!declared || !sampling->contains(name) ||
-                               !sampling->at(name).is_object())) {
+                if (needed && !object_member(sampling, name)) {
                     missing["sampling"][name] = Json::object();
                 }
             }
             continue;
         }
         if (request.at("method") == "roots/list") {
-            if (!capabilities || !capabilities->contains("roots") ||
-                !capabilities->at("roots").is_object()) {
+            if (!object_member(capabilities, "roots")) {
                 missing["roots"] = Json::object();
             }
             continue;
         }
         const auto &mode =
             request.at("params").at("mode").get_ref<const std::string &>();
-        if (!supports_elicitation(capabilities, mode)) {
+        if (!supports_elicitation(capabilities, version, mode)) {
             missing["elicitation"][mode] = Json::object();
         }
     }

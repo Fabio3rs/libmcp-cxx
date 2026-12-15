@@ -99,7 +99,7 @@ class StdioRequests : public std::enable_shared_from_this<StdioRequests> {
             session, message, {}, [this](const Json &note) { return notify(note); });
     }
 
-    bool handle(Session session, Json &message, std::size_t bytes) {
+    bool handle(const Session &session, Json &message, std::size_t bytes) {
         namespace protocol = detail::protocol;
         if (limit_ == 0U) {
             return false;
@@ -264,7 +264,7 @@ class StdioRequests : public std::enable_shared_from_this<StdioRequests> {
     }
 
     struct Request {
-        Request(Json request_id, Session connection, Json message, std::size_t size)
+        Request(Json request_id, const Session &connection, Json message, std::size_t size)
             : id(std::move(request_id)), session(connection),
               input(std::move(message)), bytes(size) {}
         Json id;
