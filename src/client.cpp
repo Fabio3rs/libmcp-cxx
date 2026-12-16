@@ -543,6 +543,40 @@ void Client::set_legacy_input_handlers(LegacyInputHandlers handlers) {
     legacy_input_options_.sampling_context = handlers.sampling_context;
 }
 
+ClientMetadata Client::metadata() const { return metadata_; }
+
+Client &Client::set_metadata(ClientMetadata metadata) {
+    if (version_) {
+        throw std::logic_error("Configure client metadata before connecting");
+    }
+    if ((metadata.website_url && metadata.website_url->empty()) ||
+        (metadata.icons &&
+         std::ranges::any_of(*metadata.icons, [](const Icon &icon) {
+             return icon.src.empty();
+         }))) {
+        throw std::invalid_argument(
+            "Client websiteUrl and icon sources cannot be empty");
+    }
+    metadata_ = std::move(metadata);
+    return *this;
+}
+
+namespace {
+// Borrows name, version and the metadata until the message is serialized.
+protocol::Implementation client_implementation(std::string_view name,
+                                               std::string_view version,
+                                               const ClientMetadata &metadata) {
+    return {
+        .name = name,
+        .version = version,
+        .title = metadata.title,
+        .description = metadata.description,
+        .website_url = metadata.website_url,
+        .icons = metadata.icons ? &*metadata.icons : nullptr,
+    };
+}
+} // namespace
+
 void Client::set_client_extensions(Json extensions) {
     if (version_) {
         throw std::logic_error("Configure client extensions before connecting");
@@ -818,10 +852,29 @@ Json Client::accept_initialize(Json result) {
     completions_ = negotiated->capabilities.completions;
     logging_ = negotiated->capabilities.logging;
     version_ = negotiated->version;
+    // Copy the borrowed fields before the acknowledgement can fail.
+    auto server_info = result.at("serverInfo");
+    std::optional<std::string> instructions;
+    if (negotiated->instructions) {
+        instructions.emplace(*negotiated->instructions);
+    }
     send(protocol::write_notification("notifications/initialized"));
     tools_ = negotiated->capabilities.tools ? ToolsState::available
                                             : ToolsState::unavailable;
+    server_info_ = std::move(server_info);
+    instructions_ = std::move(instructions);
     return result;
+}
+
+ServerInfoView Client::server_info() const noexcept {
+    return ServerInfoView{server_info_.is_null() ? nullptr : &server_info_};
+}
+
+std::optional<std::string_view> Client::instructions() const noexcept {
+    if (instructions_) {
+        return *instructions_;
+    }
+    return std::nullopt;
 }
 
 // Keep the existing exported signature for compiled clients.
@@ -831,12 +884,13 @@ Json Client::initialize(std::string name, std::string version) {
         throw std::logic_error("MCP client already initialized");
     }
     const auto capabilities = legacy_input_capabilities();
-    return accept_initialize(exchange(
-        "initialize", protocol::write_params(protocol::InitializeRequest{
-                          .requested_version = protocol_version,
-                          .capabilities = {capabilities},
-                          .client = {.name = name, .version = version},
-                      })));
+    return accept_initialize(
+        exchange("initialize",
+                 protocol::write_params(protocol::InitializeRequest{
+                     .requested_version = protocol_version,
+                     .capabilities = {capabilities},
+                     .client = client_implementation(name, version, metadata_),
+                 })));
 }
 
 void Client::prepare_discovery(std::string_view name,
@@ -858,30 +912,24 @@ void Client::prepare_discovery(std::string_view name,
     if (!name.empty() || !version.empty()) {
         request_metadata_.emplace(
             protocol::client_info_key,
-            protocol::write_implementation({.name = name, .version = version}));
+            protocol::write_implementation(
+                client_implementation(name, version, metadata_)));
     }
     version_ = ProtocolVersion::v2026_07_28;
 }
 
 Json Client::accept_discovery(Json result) {
-    const auto versions = result.find("supportedVersions");
-    const auto caps = result.find("capabilities");
-    if (!result.contains("resultType") ||
-        result.at("resultType") != "complete" || versions == result.end() ||
-        !versions->is_array() ||
-        std::none_of(versions->begin(), versions->end(),
-                     [](const Json &item) {
-                         return detail::json_string_equals(
-                             item, protocol_version_name(ProtocolVersion::v2026_07_28));
-                     }) ||
-        caps == result.end() || !caps->is_object() ||
-        !protocol::optional_object_member(*caps, "tools") ||
-        !protocol::optional_object_member(*caps, "resources") ||
-        !protocol::optional_object_member(*caps, "prompts") ||
-        !protocol::optional_object_member(*caps, "logging") ||
-        !protocol::optional_object_member(*caps, "completions")) {
+    const auto discovered = protocol::read_discover_result(result);
+    if (!discovered) {
         throw CallError(CallError::Kind::invalid_result,
                         "Invalid server/discover result", {}, result);
+    }
+    const auto *caps = discovered->capabilities;
+    auto server_info =
+        discovered->server_info ? *discovered->server_info : Json(nullptr);
+    std::optional<std::string> instructions;
+    if (discovered->instructions) {
+        instructions.emplace(*discovered->instructions);
     }
     resources_ = caps->contains("resources");
     prompts_ = caps->contains("prompts");
@@ -890,6 +938,8 @@ Json Client::accept_discovery(Json result) {
     tasks_ = protocol::supports_tasks(*caps);
     tools_ = caps->contains("tools") ? ToolsState::available
                                      : ToolsState::unavailable;
+    server_info_ = std::move(server_info);
+    instructions_ = std::move(instructions);
     return result;
 }
 
@@ -933,7 +983,7 @@ Json Client::probe_stream(std::string_view name, std::string_view version) {
             protocol::write_params(protocol::InitializeRequest{
                 .requested_version = protocol_version,
                 .capabilities = {capabilities},
-                .client = {.name = name, .version = version},
+                .client = client_implementation(name, version, metadata_),
             }));
         send(protocol::write_request(probe_id, "server/discover",
                                      {{"_meta", request_metadata_}}));

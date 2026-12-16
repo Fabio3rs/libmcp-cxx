@@ -159,6 +159,68 @@ struct TraceContext {
     std::optional<std::string> baggage{};
 };
 
+enum class IconTheme { light, dark };
+
+struct Icon {
+    std::string src;
+    std::optional<std::string> mime_type{};
+    std::optional<std::vector<std::string>> sizes{};
+    std::optional<IconTheme> theme{};
+};
+
+namespace detail {
+// Text modifier for any metadata struct with the member that Field selects.
+// The value is copied once at construction; the rvalue overload moves it.
+template <class Field> struct PresentationText {
+    std::string value;
+
+    template <class Text>
+        requires std::constructible_from<std::string, Text>
+    explicit PresentationText(Text &&text) : value(std::forward<Text>(text)) {}
+
+    template <class Metadata>
+        requires requires(Metadata &metadata, std::string text) {
+            Field::get(metadata) = std::move(text);
+        }
+    void operator()(Metadata &metadata) const & {
+        Field::get(metadata) = value;
+    }
+
+    template <class Metadata>
+        requires requires(Metadata &metadata, std::string text) {
+            Field::get(metadata) = std::move(text);
+        }
+    void operator()(Metadata &metadata) && {
+        Field::get(metadata) = std::move(value);
+    }
+};
+
+struct TitleField {
+    template <class Metadata>
+    static auto get(Metadata &metadata) -> decltype((metadata.title)) {
+        return metadata.title;
+    }
+};
+struct DescriptionField {
+    template <class Metadata>
+    static auto get(Metadata &metadata) -> decltype((metadata.description)) {
+        return metadata.description;
+    }
+};
+struct WebsiteUrlField {
+    template <class Metadata>
+    static auto get(Metadata &metadata) -> decltype((metadata.website_url)) {
+        return metadata.website_url;
+    }
+};
+struct InstructionsField {
+    template <class Metadata>
+    static auto get(Metadata &metadata) -> decltype((metadata.instructions)) {
+        return metadata.instructions;
+    }
+};
+} // namespace detail
+
 // Client-supplied presentation data. Only AuthContext represents identity.
 struct ClientInfo {
     std::string name;
@@ -166,6 +228,18 @@ struct ClientInfo {
     std::optional<std::string> title{};
     std::optional<std::string> description{};
     std::optional<std::string> website_url{};
+    std::optional<std::vector<Icon>> icons{};
+};
+
+// Server-reported presentation data. It is self-reported by the peer and is
+// intended for display, logging and debugging, not for authorization.
+struct ServerInfo {
+    std::string name;
+    std::string version;
+    std::optional<std::string> title{};
+    std::optional<std::string> description{};
+    std::optional<std::string> website_url{};
+    std::optional<std::vector<Icon>> icons{};
 };
 
 // All views and pointers borrow the underlying JSON, even when the view is
@@ -186,6 +260,8 @@ class MCP_CORE_API ClientInfoView {
     [[nodiscard]] std::optional<std::string_view> website_url() const;
     // First nonempty title or name. The application chooses the fallback.
     [[nodiscard]] std::optional<std::string_view> display_name() const;
+    // Owning copy of a well-formed icon array. Missing or malformed: nullopt.
+    [[nodiscard]] std::optional<std::vector<Icon>> icons() const;
 
     // Missing or malformed required fields yield nullopt. copy_json preserves
     // unknown fields and returns JSON null when there was no clientInfo.
@@ -195,6 +271,32 @@ class MCP_CORE_API ClientInfoView {
   private:
     [[nodiscard]] std::optional<std::string_view>
     string_field(std::string_view key) const;
+    const Json *info_;
+};
+
+// Same accessors as ClientInfoView for serverInfo. In MCP 2025-11-25 it
+// borrows InitializeResult.serverInfo; in MCP 2026-07-28 it borrows
+// _meta["io.modelcontextprotocol/serverInfo"] of the discovery result.
+class MCP_CORE_API ServerInfoView {
+  public:
+    explicit ServerInfoView(const Json *info MCP_LIFETIME_BOUND) noexcept
+        : info_(info) {}
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return info_ != nullptr;
+    }
+    [[nodiscard]] const Json *raw() const noexcept { return info_; }
+    [[nodiscard]] std::optional<std::string_view> name() const;
+    [[nodiscard]] std::optional<std::string_view> version() const;
+    [[nodiscard]] std::optional<std::string_view> title() const;
+    [[nodiscard]] std::optional<std::string_view> description() const;
+    [[nodiscard]] std::optional<std::string_view> website_url() const;
+    [[nodiscard]] std::optional<std::string_view> display_name() const;
+    [[nodiscard]] std::optional<std::vector<Icon>> icons() const;
+    [[nodiscard]] std::optional<ServerInfo> snapshot() const;
+    [[nodiscard]] Json copy_json() const;
+
+  private:
     const Json *info_;
 };
 

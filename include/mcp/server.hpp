@@ -75,6 +75,83 @@ struct ResourceTemplate {
 
 enum class ToolRegistration : unsigned char { before_serving, while_serving };
 
+enum class ServerInfoPublication : unsigned char {
+    every_result,
+    // Only the server/discover result carries serverInfo; useful when large
+    // icons would otherwise be repeated in every response.
+    discovery_only,
+};
+
+// Optional presentation data published with the required name and version.
+// Absent fields are omitted from the wire; empty strings and an empty icon
+// array are sent as explicit values. The server owns copies of every value.
+struct ServerMetadata {
+    std::optional<std::string> title{};
+    std::optional<std::string> description{};
+    // Must be nonempty when present. URI syntax is the host's responsibility.
+    std::optional<std::string> website_url{};
+    // Each icon src must be nonempty. Icons are repeated in the serverInfo
+    // metadata of every MCP 2026-07-28 response unless serverInfo is
+    // published at discovery only; prefer URLs to large data URIs.
+    std::optional<std::vector<Icon>> icons{};
+    // Sent only in InitializeResult (2025-11-25) and DiscoverResult
+    // (2026-07-28). Clients decide whether to show them to a model.
+    std::optional<std::string> instructions{};
+    // Application _meta of InitializeResult and DiscoverResult. Must be an
+    // object without keys reserved by MCP (io.modelcontextprotocol/...,
+    // progressToken and the trace context keys).
+    std::optional<Json> meta{};
+    // MCP 2026-07-28 servers SHOULD send serverInfo in the _meta of every
+    // result unless configured otherwise. Legacy initialize always has it.
+    ServerInfoPublication server_info_publication =
+        ServerInfoPublication::every_result;
+};
+
+template <class Modifier>
+concept ServerMetadataModifier =
+    ConfigurationModifier<Modifier, ServerMetadata>;
+
+// Modifiers apply in argument order; repeating one keeps the last value.
+// Applications may pass their own callables taking ServerMetadata &.
+namespace server_args {
+
+struct Title : detail::PresentationText<detail::TitleField> {
+    using PresentationText::PresentationText;
+};
+
+struct Description : detail::PresentationText<detail::DescriptionField> {
+    using PresentationText::PresentationText;
+};
+
+struct WebsiteUrl : detail::PresentationText<detail::WebsiteUrlField> {
+    using PresentationText::PresentationText;
+};
+
+struct Instructions : detail::PresentationText<detail::InstructionsField> {
+    using PresentationText::PresentationText;
+};
+
+// Same modifier as tool_args::Icons. Icons{} publishes an empty array.
+using Icons = tool_args::Icons;
+
+// Application _meta for InitializeResult and DiscoverResult.
+struct Metadata {
+    Json value;
+    void operator()(ServerMetadata &metadata) const & { metadata.meta = value; }
+    void operator()(ServerMetadata &metadata) && {
+        metadata.meta = std::move(value);
+    }
+};
+
+struct PublishServerInfo {
+    ServerInfoPublication value;
+    void operator()(ServerMetadata &metadata) const noexcept {
+        metadata.server_info_publication = value;
+    }
+};
+
+} // namespace server_args
+
 namespace detail {
 template <class Object, class Member, std::size_t N>
 concept BindableMember =
@@ -248,11 +325,53 @@ class MCP_CORE_API Server {
     Server(std::string name, std::string version);
     Server(std::string name, std::string version,
            ToolRegistration registration);
+
+    // Server{"name", "1.0", server_args::Title{"Name"}, ...}. The modifiers
+    // compose a fresh ServerMetadata; an exception from a modifier or from
+    // validation aborts the construction.
+    template <ServerMetadataModifier... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server(std::string name, std::string version, Modifiers &&...modifiers)
+        : Server(std::move(name), std::move(version),
+                 ToolRegistration::before_serving,
+                 std::forward<Modifiers>(modifiers)...) {}
+
+    template <ServerMetadataModifier... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server(std::string name, std::string version, ToolRegistration registration,
+           Modifiers &&...modifiers)
+        : Server(std::move(name), std::move(version), registration) {
+        set_metadata(detail::compose_configuration<ServerMetadata>(
+            std::forward<Modifiers>(modifiers)...));
+    }
+
     ~Server();
     Server(Server &&) noexcept;
     Server &operator=(Server &&) noexcept;
     Server(const Server &) = delete;
     Server &operator=(const Server &) = delete;
+
+    // Server metadata is configured before serving, like the registry. Each
+    // call throws std::logic_error after seal() or the first dispatch, and
+    // std::invalid_argument for an invalid final configuration; on either
+    // error the previous metadata is preserved.
+    [[nodiscard]] ServerMetadata metadata() const;
+    Server &set_metadata(ServerMetadata metadata);
+    // Copies the text. Raw string literals such as R"md(...)md" keep Markdown
+    // readable without escapes.
+    Server &set_instructions(std::string_view text);
+
+    // Applies the modifiers to a copy of the current metadata and publishes
+    // the result. A throwing modifier leaves the server unchanged. Configure
+    // from one thread: concurrent configure calls may overwrite each other.
+    template <ServerMetadataModifier... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Server &configure(Modifiers &&...modifiers) {
+        auto configured = metadata();
+        detail::apply_modifiers(configured,
+                                std::forward<Modifiers>(modifiers)...);
+        return set_metadata(std::move(configured));
+    }
 
     // The raw handler owns validation of its custom schema and return value.
     Server &add_raw_tool(std::string name, std::string description,

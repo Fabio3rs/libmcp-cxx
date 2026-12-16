@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -39,6 +40,30 @@ static_assert(requires(const mcp::RequestContext &ctx) {
     { ctx.client().snapshot() } -> std::same_as<std::optional<mcp::ClientInfo>>;
     { ctx.capabilities() } -> std::same_as<mcp::ClientCapabilitiesView>;
     { ctx.report_progress(1, "waiting") } -> std::same_as<bool>;
+});
+static_assert(mcp::ServerMetadataModifier<mcp::server_args::Instructions>);
+static_assert(mcp::ServerMetadataModifier<mcp::server_args::Icons>);
+static_assert(mcp::ServerMetadataModifier<mcp::server_args::Metadata>);
+static_assert(mcp::ServerMetadataModifier<mcp::server_args::PublishServerInfo>);
+static_assert(mcp::ClientMetadataModifier<mcp::client_args::Title>);
+static_assert(mcp::ClientMetadataModifier<mcp::client_args::Icons>);
+static_assert(requires(mcp::Client &client) {
+    {
+        client.configure(mcp::client_args::Description{"d"})
+    } -> std::same_as<mcp::Client &>;
+    { client.metadata() } -> std::same_as<mcp::ClientMetadata>;
+});
+static_assert(requires(mcp::Server &server, const mcp::Client &client) {
+    { server.set_instructions("text") } -> std::same_as<mcp::Server &>;
+    {
+        server.configure(mcp::server_args::Title{"t"})
+    } -> std::same_as<mcp::Server &>;
+    { server.metadata() } -> std::same_as<mcp::ServerMetadata>;
+    { client.server_info() } -> std::same_as<mcp::ServerInfoView>;
+    {
+        client.server_info().snapshot()
+    } -> std::same_as<std::optional<mcp::ServerInfo>>;
+    { client.instructions() } -> std::same_as<std::optional<std::string_view>>;
 });
 static_assert(mcp::CallModifier<mcp::call_args::Timeout>);
 static_assert(mcp::CallModifier<mcp::call_args::Deadline>);
@@ -306,6 +331,40 @@ int main() {
     std::istringstream empty;
     mcp::Client client(mcp::stdio_client_transport(
         empty, replies, mcp::stdio_args::MaxMessageBytes{4096}));
+    {
+        using namespace mcp::server_args;
+        mcp::Server cad{
+            "example-cad",
+            "1.0.0",
+            Title{"Example CAD"},
+            Description{"Parametric CAD editor"},
+            Instructions{R"md(
+# Example CAD
+
+- Resolve positioning through constraints.
+)md"},
+            PublishServerInfo{mcp::ServerInfoPublication::discovery_only}};
+        cad.add_tool("version", "Returns the application version",
+                     mcp::arguments(), [] { return std::string{"1.0.0"}; });
+        std::optional<mcp::Json> reply;
+        mcp::Session session;
+        mcp::Client cad_client(
+            {[&](const mcp::Json &message,
+                 std::optional<mcp::ProtocolVersion>) {
+                 if (auto response = cad.dispatch(session, message)) {
+                     reply = std::move(*response);
+                 }
+             },
+             [&] { return std::exchange(reply, std::nullopt); }});
+        cad_client.configure(mcp::client_args::Title{"Module client"});
+        (void)cad_client.connect(mcp::ProtocolVersion::v2026_07_28, "module",
+                                 "1");
+        if (cad_client.server_info().display_name() != "Example CAD" ||
+            !cad_client.instructions() ||
+            !cad_client.instructions()->contains("constraints")) {
+            return 1;
+        }
+    }
     mcp::Server server{"module-test", "1"};
     server.prompt(
         "review", "Review source", mcp::args("code"),

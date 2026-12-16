@@ -51,6 +51,7 @@ jobs:
         env:
           VERIFY_FLAGS: ${{ matrix.verify-flags }}
           MCP_PYTHON_TEST_PROFILE: ${{ inputs.python_profile || 'quick' }}
+          MCP_REQUIRE_JSONSCHEMA: "1"
         run: |
           read -r -a flags <<< "$VERIFY_FLAGS"
           python scripts/verify.py --python-sdk --build-dir build/ci --archives-dir build/packages "${flags[@]}"

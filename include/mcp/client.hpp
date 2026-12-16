@@ -520,6 +520,43 @@ template <class Input, class Output> class BoundTool {
     ToolCompatibility compatibility_;
 };
 
+// Optional clientInfo fields announced with the name and version passed to
+// connect: in initialize (2025-11-25) and in the clientInfo metadata of
+// every MCP 2026-07-28 request. Absent fields are omitted; empty strings and
+// an empty icon array are sent as explicit values.
+struct ClientMetadata {
+    std::optional<std::string> title{};
+    std::optional<std::string> description{};
+    // Must be nonempty when present.
+    std::optional<std::string> website_url{};
+    // Each icon src must be nonempty. Modern requests repeat them; prefer
+    // URLs to large data URIs.
+    std::optional<std::vector<Icon>> icons{};
+};
+
+template <class Modifier>
+concept ClientMetadataModifier =
+    ConfigurationModifier<Modifier, ClientMetadata>;
+
+// Modifiers apply in argument order; repeating one keeps the last value.
+namespace client_args {
+
+struct Title : detail::PresentationText<detail::TitleField> {
+    using PresentationText::PresentationText;
+};
+
+struct Description : detail::PresentationText<detail::DescriptionField> {
+    using PresentationText::PresentationText;
+};
+
+struct WebsiteUrl : detail::PresentationText<detail::WebsiteUrlField> {
+    using PresentationText::PresentationText;
+};
+
+using Icons = tool_args::Icons;
+
+} // namespace client_args
+
 class MCP_CORE_API Client {
   public:
     explicit Client(ClientTransport transport);
@@ -543,6 +580,32 @@ class MCP_CORE_API Client {
                                std::string client_version);
     [[nodiscard]] Json connect_auto(std::string name,
                                     std::string client_version);
+    // Server identity and instructions recorded by the last successful
+    // connection: serverInfo of initialize (2025-11-25) or the serverInfo
+    // metadata and instructions of server/discover (2026-07-28). Empty before
+    // connecting and after a failed attempt. The client owns the data; views
+    // stay valid until the Client is destroyed. Do not call concurrently
+    // with a connection method. serverInfo is self-reported: use it for
+    // display and diagnostics, not for authorization.
+    [[nodiscard]] ServerInfoView
+    server_info() const noexcept MCP_LIFETIME_BOUND;
+    [[nodiscard]] std::optional<std::string_view>
+    instructions() const noexcept MCP_LIFETIME_BOUND;
+    // Configure before connecting; std::logic_error afterwards. An invalid
+    // configuration throws std::invalid_argument and a throwing modifier
+    // leaves the previous metadata in place.
+    [[nodiscard]] ClientMetadata metadata() const;
+    Client &set_metadata(ClientMetadata metadata);
+
+    template <ClientMetadataModifier... Modifiers>
+        requires(sizeof...(Modifiers) > 0)
+    Client &configure(Modifiers &&...modifiers) {
+        auto configured = metadata();
+        detail::apply_modifiers(configured,
+                                std::forward<Modifiers>(modifiers)...);
+        return set_metadata(std::move(configured));
+    }
+
     // Configure before connecting. Advertised in initialize or, for modern
     // peers, in the default capabilities on each request.
     void set_client_extensions(Json extensions);
@@ -1317,6 +1380,10 @@ class MCP_CORE_API Client {
     ToolsState tools_ = ToolsState::not_initialized;
     Json request_metadata_;
     Json client_extensions_ = Json::object();
+    ClientMetadata metadata_;
+    // Published only after the corresponding result is accepted.
+    Json server_info_;
+    std::optional<std::string> instructions_;
     bool resources_ = false;
     bool legacy_resource_subscriptions_ = false;
     bool prompts_ = false;

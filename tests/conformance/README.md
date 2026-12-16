@@ -5,6 +5,40 @@ registra tools de conteúdo e erro, resources e prompts esperados pelo runner.
 O cliente executa os fluxos que o SDK já suporta, usando a revisão e o
 contexto fornecidos pelo runner oficial. Ambos usam Streamable HTTP em loopback.
 
+## Contrato independente das mensagens
+
+[`protocol_contract.py`](protocol_contract.py) valida, com `jsonschema`
+Draft 2020-12, as mensagens que as APIs públicas de cliente e servidor
+escrevem, contra os `schema.json` fixados em [`schemas/`](schemas). O
+[fixture](protocol_fixture.cpp) conecta um `Client` a um `Server` em
+processo, nas duas revisões, em cenários mínimo e completo (com `clientInfo`
+e `serverInfo` completos, instruções e `_meta` da aplicação), além de um
+cenário 2026-07-28 com `serverInfo` publicado só na descoberta.
+
+O [manifesto](coverage_manifest.json) declara os contratos verificados:
+inicialização e descoberta nos dois sentidos, `Implementation` e os campos
+reservados de `_meta`, inclusive `io.modelcontextprotocol/serverInfo`. Cada
+caminho declarado pelo schema deve aparecer nas amostras ou constar de
+[`schema_gaps.json`](schema_gaps.json) com estado (`unexercised`,
+`unsupported`, `passthrough`, `not_applicable` ou `deferred`), motivo e
+referência normativa. Uma exceção cujo caminho passa a ser observado falha,
+assim como um contrato sem amostras. Essa medida cobre as fixtures; um campo
+pode estar implementado e não exercitado.
+
+Na leitura, o script gera um resultado máximo a partir do schema, entrega-o
+ao cliente C++ e confere que as APIs tipadas expõem cada campo modelado.
+Depois troca o tipo de cada campo, um por vez, e exige a rejeição.
+
+```sh
+cmake --build build/stdio --target mcp_protocol_contract_fixture
+python3 tests/conformance/protocol_contract.py build/stdio/mcp_protocol_contract_fixture
+MCP_CONTRACT_REPORT=1 python3 tests/conformance/protocol_contract.py \
+  build/stdio/mcp_protocol_contract_fixture   # relatório por caminho
+```
+
+O CTest `protocol_schema_contract` retorna 77 sem `jsonschema`. Com
+`MCP_REQUIRE_JSONSCHEMA=1`, como nos workflows, a dependência ausente é erro.
+
 ## Execução
 
 ```sh

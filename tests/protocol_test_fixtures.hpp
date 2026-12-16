@@ -111,5 +111,11 @@ void test_tasks();
 void test_task_lifecycle();
 void test_dynamic_task_definition();
 void test_custom_task_storage();
+void test_server_instructions();
+void test_server_metadata_configuration();
+void test_client_server_metadata();
+void test_client_metadata_validation();
+void test_client_info_configuration();
+void test_server_result_metadata();
 
 } // namespace mcp_test

@@ -28,7 +28,19 @@ jobs:
             -DMCP_ENABLE_HTTP=ON -DMCP_BUILD_CONFORMANCE_FIXTURE=ON \
             -DMCP_BUILD_EXAMPLES=ON -DMCP_BUILD_TESTS=OFF -DMCP_INSTALL=OFF
           cmake --build build/conformance --parallel 2 --target \
-            mcp_conformance_fixture mcp_http_server mcp_http_client_demo
+            mcp_conformance_fixture mcp_http_server mcp_http_client_demo \
+            mcp_protocol_contract_fixture
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/requirements-sdk.txt
+      - name: Check wire messages against the pinned MCP schemas
+        env:
+          MCP_REQUIRE_JSONSCHEMA: "1"
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r tests/requirements-sdk.txt
+          python tests/conformance/protocol_contract.py build/conformance/mcp_protocol_contract_fixture
       - name: Install pinned conformance runner
         run: |
           mkdir -p build/conformance-npm

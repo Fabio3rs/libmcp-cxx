@@ -75,8 +75,8 @@ No fluxo moderno os ponteiros vêm diretamente dos campos reservados de
 de `clientInfo` deixa o ponteiro nulo. Nenhum valor é herdado da descoberta
 ou da requisição anterior. O contexto mantém os ponteiros públicos originais
 nas duas revisões. Uma view copiada continua emprestada pelo prazo do callback.
-O snapshot tipado retém apenas os cinco campos de apresentação e exige nome e
-versão textuais. `copy_json()` inclui as extensões. Nenhuma dessas cópias
+O snapshot tipado retém os campos de apresentação, inclusive os ícones bem
+formados, e exige nome e versão textuais. `copy_json()` inclui as extensões. Nenhuma dessas cópias
 retém callbacks, credenciais ou o token de cancelamento do contexto.
 
 `ClientCapabilitiesView` aplica as mesmas regras usadas no despacho para
@@ -86,6 +86,60 @@ No legado, uma rodada que exige URL é recusada antes do primeiro pedido
 reverso, mesmo quando inclui formulários. A consulta genérica de extensão
 lê o anúncio bruto, inclusive para IDs desconhecidos. As consultas específicas
 consideram a revisão e o formato suportado. O host autoriza a operação.
+
+### Metadados e instruções do servidor
+
+`ServerMetadata` é a configuração canônica dos campos opcionais de
+`Implementation` (título, descrição, site e ícones) e das instruções. O
+construtor com modificadores, `configure`, `set_metadata` e `set_instructions`
+alimentam o mesmo valor. `configure` aplica os modificadores a uma cópia fora
+de locks e publica o resultado por `set_metadata`, de modo que um modificador
+que lança exceção ou uma configuração inválida não altera o servidor. A
+publicação usa `registry_mutex` e falha depois de `seal()` ou do primeiro
+dispatch, inclusive em `ToolRegistration::while_serving`: o registro dinâmico
+de tools não torna os metadados mutáveis. Depois disso o dispatch lê os
+campos sem lock, pela mesma publicação que congela as demais configurações.
+
+`ServerMetadata::meta` é o `_meta` da aplicação nos resultados de
+`initialize` e `server/discover`; chaves reservadas pelo MCP são rejeitadas
+na configuração, para que a aplicação não possa forjar `serverInfo` ou
+campos de protocolo. `server_info_publication` escolhe entre o padrão da
+especificação 2026-07-28, `serverInfo` em todo resultado, e
+`discovery_only`, a configuração explícita que a mesma regra permite; o
+`initialize` legado sempre o inclui porque o campo é obrigatório.
+
+Os modificadores de texto são instâncias de `detail::PresentationText`,
+parametrizado pelo campo e restrito por requires-expression ao tipo de
+metadados que o possui. `server_args` e `client_args` reutilizam a mesma
+implementação, e `server_args::Instructions` não satisfaz
+`ClientMetadataModifier`, pois o cliente não tem instruções.
+
+O servidor mantém o objeto `serverInfo` já construído. A resposta moderna
+copia esse JSON para `_meta["io.modelcontextprotocol/serverInfo"]`; o
+`initialize` legado e o `server/discover` usam os codecs de
+`InitializeResult` e `DiscoverResult` em `src/protocol_messages.hpp`, que
+são os únicos que escrevem `instructions`. O envelope comum moderno
+(`resultType`, hints de cache e `_meta`) continua no caminho compartilhado
+de sucesso do servidor. As instruções não acompanham chamadas e catálogos.
+
+`clientInfo` e `serverInfo` compartilham o mesmo leitor de `Implementation`,
+que valida `name`, `version`, os textos opcionais e a estrutura dos ícones nas
+duas direções e nas duas revisões. As views públicas `ClientInfoView` e
+`ServerInfoView` compartilham os acessores internos; elas continuam tipos
+distintos para não alterar os símbolos exportados de `ClientInfoView`.
+
+`ClientMetadata` segue as mesmas regras no `Client`: `configure` aplica
+modificadores a uma cópia e `set_metadata` valida antes de publicar. A
+configuração só é aceita antes da conexão, e o `clientInfo` escrito em
+`initialize` e no `_meta` moderno usa o mesmo codec de `Implementation`.
+Os requests modernos herdam o `clientInfo` completo gravado na descoberta.
+
+O cliente valida o resultado de `initialize` ou de `server/discover` por
+completo antes de publicar `server_info()` e `instructions()`. No legado, a
+publicação ocorre depois do envio de `notifications/initialized`. Uma
+descoberta rejeitada, uma nova tentativa ou o fallback para `initialize`
+não deixam dados de uma tentativa anterior. Respostas posteriores não
+substituem os valores registrados na conexão.
 
 ### Observação da inicialização
 

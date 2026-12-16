@@ -1,0 +1,67 @@
+{
+  "description": "Contracts checked by protocol_contract.py. Paths are JSON pointers relative to the captured message; '*' stands for any array item. Opaque paths are checked as values but not expanded: their members belong to future contracts.",
+  "schemas": {
+    "2025-11-25": {
+      "commit": "38c84e9f93ad191d9eb26d92b945d17bd0efcaf3",
+      "sha256": "1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a"
+    },
+    "2026-07-28": {
+      "commit": "5f5440bb26a62e2cf3440b92da5a667efa03b267",
+      "sha256": "ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203"
+    }
+  },
+  "write_contracts": [
+    {
+      "revision": "2025-11-25",
+      "direction": "client_to_server",
+      "type": "InitializeRequest",
+      "opaque": ["/params/capabilities"]
+    },
+    {
+      "revision": "2025-11-25",
+      "direction": "server_to_client",
+      "type": "InitializeResult",
+      "opaque": ["/capabilities"]
+    },
+    {
+      "revision": "2026-07-28",
+      "direction": "client_to_server",
+      "type": "DiscoverRequest",
+      "opaque": ["/params/_meta/io.modelcontextprotocol~1clientCapabilities"]
+    },
+    {
+      "revision": "2026-07-28",
+      "direction": "server_to_client",
+      "type": "DiscoverResult",
+      "opaque": ["/capabilities"]
+    },
+    {
+      "revision": "2026-07-28",
+      "direction": "server_to_client",
+      "type": "CallToolResult",
+      "include": ["/_meta"]
+    }
+  ],
+  "read_contracts": [
+    {
+      "revision": "2025-11-25",
+      "type": "InitializeResult",
+      "opaque": ["/capabilities"],
+      "overrides": {"/protocolVersion": "2025-11-25"},
+      "exposes": {
+        "/instructions": "/instructions",
+        "/serverInfo": "/serverInfo"
+      }
+    },
+    {
+      "revision": "2026-07-28",
+      "type": "DiscoverResult",
+      "opaque": ["/capabilities"],
+      "overrides": {"/resultType": "complete", "/supportedVersions": ["2026-07-28"]},
+      "exposes": {
+        "/instructions": "/instructions",
+        "/_meta/io.modelcontextprotocol~1serverInfo": "/serverInfo"
+      }
+    }
+  ]
+}

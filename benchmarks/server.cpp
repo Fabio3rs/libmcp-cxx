@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -324,6 +325,104 @@ void benchmark_context(std::size_t samples) {
     }
 }
 
+// Cost of optional server metadata. Instructions belong to initialize and
+// discovery only; serverInfo is repeated in every modern response.
+void benchmark_metadata(std::size_t samples) {
+    using mcp::Json;
+    using namespace mcp::server_args;
+    struct Scenario {
+        std::string_view name;
+        std::function<void(mcp::Server &)> configure;
+    };
+    const auto url_icons = Icons{{
+        mcp::Icon{.src = "https://example.test/icon-48.png",
+                  .mime_type = "image/png",
+                  .sizes = std::vector<std::string>{"48x48"}},
+        mcp::Icon{.src = "https://example.test/icon.svg",
+                  .mime_type = "image/svg+xml",
+                  .sizes = std::vector<std::string>{"any"},
+                  .theme = mcp::IconTheme::dark},
+    }};
+    const std::string data_uri =
+        "data:image/png;base64," + std::string(100 * 1024, 'A');
+    const std::vector<Scenario> scenarios{
+        {"none", [](mcp::Server &) {}},
+        {"instructions_1k",
+         [](mcp::Server &server) {
+             server.set_instructions(std::string(1024, 'i'));
+         }},
+        {"instructions_16k",
+         [](mcp::Server &server) {
+             server.set_instructions(std::string(16 * 1024, 'i'));
+         }},
+        {"server_info_url_icons",
+         [&](mcp::Server &server) {
+             server.configure(
+                 Title{"Example CAD"}, Description{"Parametric CAD editor"},
+                 WebsiteUrl{"https://example.test/cad"}, url_icons);
+         }},
+        {"server_info_data_uri_100k",
+         [&](mcp::Server &server) {
+             server.configure(
+                 Title{"Example CAD"},
+                 Icons{{mcp::Icon{.src = data_uri, .mime_type = "image/png"}}});
+         }},
+        {"server_info_data_uri_100k_discovery_only",
+         [&](mcp::Server &server) {
+             server.configure(
+                 Title{"Example CAD"},
+                 Icons{{mcp::Icon{.src = data_uri, .mime_type = "image/png"}}},
+                 PublishServerInfo{mcp::ServerInfoPublication::discovery_only});
+         }},
+    };
+    const auto modern = [](std::string_view method,
+                           Json params = Json::object()) {
+        auto message = request(method, std::move(params));
+        message["params"]["_meta"] = {
+            {"io.modelcontextprotocol/protocolVersion", "2026-07-28"},
+            {"io.modelcontextprotocol/clientCapabilities", Json::object()}};
+        return message;
+    };
+    const auto init = request(
+        "initialize", {{"protocolVersion", mcp::protocol_version},
+                       {"capabilities", Json::object()},
+                       {"clientInfo", {{"name", "bench"}, {"version", "1"}}}});
+    const auto discover = modern("server/discover");
+    const auto call = modern("tools/call", {{"name", "noop"}});
+    for (const auto &scenario : scenarios) {
+        mcp::Server server{"metadata", "1"};
+        server.add_tool(mcp::make_tool("noop", mcp::arguments(), [] {
+                            return 1;
+                        }).execution(mcp::ToolExecution::Concurrent));
+        scenario.configure(server);
+        mcp::Session session;
+        const auto size = [&](const Json &message) {
+            mcp::Session copy;
+            const auto reply = server.dispatch(copy, message);
+            if (!reply || !reply->contains("result")) {
+                throw std::runtime_error("metadata benchmark dispatch failed");
+            }
+            return reply->dump().size();
+        };
+        const auto run = [&](std::string_view operation, const Json &message,
+                             bool serialize) {
+            const auto bytes = size(message);
+            std::string name{scenario.name};
+            name += ':';
+            name += operation;
+            measure("metadata", name, bytes, 500, samples, [&](auto) {
+                mcp::Session copy;
+                auto reply = server.dispatch(copy, message);
+                return serialize ? reply->dump().size() : reply->size();
+            });
+        };
+        run("initialize_legacy", init, false);
+        run("discover_modern", discover, false);
+        run("tools_call_modern", call, false);
+        run("tools_call_modern_serialized", call, true);
+    }
+}
+
 void ready(const mcp::Server &server, mcp::Session &session) {
     const auto response = server.dispatch(
         session,
@@ -580,9 +679,24 @@ int main(int argc, char **argv) {
             benchmark_context(samples);
             return EXIT_SUCCESS;
         }
+        if ((argc == 2 || argc == 3) &&
+            std::string_view(argv[1]) == "--metadata") {
+            const auto samples = argc == 3 ? sample_count(argv[2]) : 25;
+            std::cout << "workload,operation,response_bytes,warmup,iterations,"
+                         "samples,"
+#ifdef MCP_BENCH_ALLOCATIONS
+                      << "cpp_allocations_per_op,cpp_allocated_bytes_per_op\n"
+#else
+                      << "p50_ns_per_op,p95_ns_per_op\n"
+#endif
+                      << std::fixed << std::setprecision(2);
+            benchmark_metadata(samples);
+            return EXIT_SUCCESS;
+        }
         if (argc > 2) {
             throw std::invalid_argument(
-                "usage: mcp_server_bench [samples | --context [samples] | --stdio | --http]");
+                "usage: mcp_server_bench [samples | --context [samples] | "
+                "--metadata [samples] | --stdio | --http]");
         }
         const auto samples = argc == 2 ? sample_count(argv[1]) : 25;
         verify_sax_reader();

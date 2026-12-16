@@ -147,7 +147,7 @@ For format-independent codecs, see the [Reader/Writer contracts](docs/DESIGN.md)
 
 | Example | What it shows |
 | --- | --- |
-| [Minimal stdio server](examples/minimal_stdio.cpp) | Free functions, inferred arguments, and a typed `std::expected` error. Uses `ToolError` when the standard library lacks `std::expected`. |
+| [Minimal stdio server](examples/minimal_stdio.cpp) | Free functions, inferred arguments, a typed `std::expected` error, and Markdown server instructions. Uses `ToolError` when the standard library lacks `std::expected`. |
 | [Typed stdio server](examples/typed_stdio.cpp) | Reflected structs, a custom codec, and a stateful tool. |
 | [HTTP server](examples/http_server.cpp) | MCP at `/mcp` alongside a `/health` route. |
 | [Stdio client](examples/stdio_client.cpp) | Typed calls, binding, and dynamic discovery with `--dynamic`. |
@@ -336,6 +336,88 @@ executar depois as funções que já estavam em sua fila. Uma falha de
 escrita também fecha a admissão e sinaliza os workers, mesmo enquanto
 a entrada continua bloqueada. Se o stream pertence ao host, o retorno
 de `run_stdio` ainda depende de a leitura desbloquear.
+
+### Metadados e instruções do servidor
+
+O nome e a versão continuam obrigatórios no construtor. Título, descrição,
+site, ícones e instruções são opcionais e ficam em `mcp::ServerMetadata`.
+As instruções são texto livre que o cliente pode incluir no contexto do
+modelo; a decisão é do cliente, e as tools continuam responsáveis por
+validar suas próprias invariantes. Um raw string literal mantém Markdown
+legível sem escapes:
+
+```cpp
+namespace cad {
+inline constexpr std::string_view instructions = R"md(
+# Example CAD
+
+- Inspect the document before editing.
+- Resolve positioning through constraints.
+)md";
+}
+
+using namespace mcp::server_args;
+mcp::Server server{"example-cad", "1.0.0",
+                   Title{"Example CAD"},
+                   Description{"Parametric CAD editor"},
+                   WebsiteUrl{"https://example.test/cad"},
+                   Instructions{cad::instructions}};
+
+// Forma simples equivalente, também encadeável:
+server.set_instructions(cad::instructions);
+```
+
+Os modificadores de `server_args` e os callables da aplicação que recebem
+`mcp::ServerMetadata&` alimentam a mesma configuração. Eles executam na
+ordem dos argumentos e a última repetição prevalece. `server.configure(...)`
+aplica modificadores sobre a configuração atual, `set_metadata` substitui
+tudo e `metadata()` devolve uma cópia. O texto é copiado pelo servidor,
+inclusive quando vem de `std::string_view` ou de uma string temporária.
+
+```cpp
+struct CadDefaults {
+    void operator()(mcp::ServerMetadata &metadata) const {
+        metadata.title = "Example CAD";
+        metadata.instructions = std::string{cad::instructions};
+    }
+};
+mcp::Server dev{"example-cad", "1.0.0", CadDefaults{},
+                mcp::server_args::Title{"Example CAD (dev)"}};
+```
+
+| Situação | Comportamento |
+| --- | --- |
+| Campo opcional omitido | Ausente no JSON. |
+| `Instructions{""}` ou `Title{""}` | String vazia explícita. |
+| `Icons{}` | Array vazio explícito. |
+| `WebsiteUrl{""}` ou ícone com `src` vazio | `std::invalid_argument`; a configuração anterior é preservada. |
+| Modificador que lança exceção | A exceção é propagada e a configuração anterior é preservada. |
+| Configuração após `seal()` ou após o primeiro dispatch | `std::logic_error`, também com `ToolRegistration::while_serving`. |
+| `Metadata{...}` que não é objeto ou usa chave reservada do MCP | `std::invalid_argument`; a configuração anterior é preservada. |
+
+Em MCP 2025-11-25 os campos aparecem em `InitializeResult.serverInfo` e as
+instruções em `InitializeResult.instructions`. Em MCP 2026-07-28 as
+instruções aparecem somente em `server/discover`, enquanto
+`_meta["io.modelcontextprotocol/serverInfo"]` acompanha toda resposta
+moderna. Prefira ícones por URL: um ícone em data URI é repetido em cada
+resposta moderna. [Custos medidos](docs/PERFORMANCE.md#server-metadata).
+
+Dois modificadores ajustam a publicação. `Metadata{json}` acrescenta `_meta`
+da aplicação aos resultados de `initialize` e `server/discover`, sem chaves
+reservadas como `io.modelcontextprotocol/...` ou `progressToken`; em
+2026-07-28 o `serverInfo` é inserido no mesmo objeto. Como a especificação
+2026-07-28 permite que o servidor seja configurado para não repetir
+`serverInfo`, `PublishServerInfo{mcp::ServerInfoPublication::discovery_only}`
+o mantém somente em `server/discover`. O `initialize` legado sempre o envia,
+porque o campo é obrigatório ali.
+
+```cpp
+mcp::Server cad{"example-cad", "1.0.0",
+                Title{"Example CAD"},
+                Icons{{mcp::Icon{.src = large_data_uri, .mime_type = "image/png"}}},
+                Metadata{{{"com.example/build", "2026.12"}}},
+                PublishServerInfo{mcp::ServerInfoPublication::discovery_only}};
+```
 
 ### Modificadores de registro
 
@@ -1148,7 +1230,8 @@ server.add_tool("whoami", "Return the client name", mcp::arguments(),
 
 `ctx.client()` retorna uma `ClientInfoView`. Os métodos `name()`, `version()`,
 `title()`, `description()` e `website_url()` devolvem
-`std::optional<std::string_view>`. Uma string vazia continua presente.
+`std::optional<std::string_view>`; `icons()` devolve uma cópia tipada dos
+ícones bem formados. Uma string vazia continua presente.
 `display_name()` escolhe o primeiro texto não vazio entre título e nome.
 `ctx.client_name()` e `ctx.client_version()` são atalhos. Use `ctx.auth`
 para a identidade autenticada. O próprio cliente declara os dados de apresentação.
@@ -1173,6 +1256,57 @@ e `extension(id)` devolve seu ponteiro emprestado ou `nullptr`.
 O servidor ainda precisa habilitar o recurso e o transporte correspondente.
 
 Ao atualizar para a alpha.3, veja a [migração de Session](docs/PACKAGING.md#migração-de-session-na-alpha3).
+
+### Informações do cliente
+
+O nome e a versão continuam nos argumentos de `connect`, `connect_auto` e
+`initialize`. Título, descrição, site e ícones ficam em `mcp::ClientMetadata`
+e são enviados no `clientInfo` do `initialize` (2025-11-25) e no
+`_meta["io.modelcontextprotocol/clientInfo"]` de cada requisição moderna.
+Os modificadores de `mcp::client_args` seguem as regras de
+`server_args`: ordem dos argumentos, última repetição prevalece, campos
+omitidos ficam ausentes, strings e arrays vazios são explícitos, e site ou
+`src` vazio lança `std::invalid_argument` preservando o valor anterior.
+Configure antes de conectar; depois disso `configure` e `set_metadata`
+lançam `std::logic_error`.
+
+```cpp
+mcp::Client client(std::move(transport));
+client.configure(mcp::client_args::Title{"My Agent"},
+                 mcp::client_args::WebsiteUrl{"https://example.test/agent"});
+auto result = client.connect_auto("my-agent", "1.0");
+```
+
+Um servidor recebe esses campos em `ctx.client()` (`ClientInfoView`). Eles
+são declarados pelo cliente e não substituem a autenticação.
+
+### Informações do servidor no cliente
+
+Depois de `connect`, `connect_auto` ou `initialize`, o cliente expõe o que o
+servidor declarou. Os dados pertencem ao `Client` e as views valem enquanto
+ele existir. Antes da conexão ou após uma tentativa rejeitada, ambos estão
+vazios. Não chame esses métodos em paralelo com uma conexão.
+
+```cpp
+auto result = client.connect_auto("my-agent", "1.0");
+if (auto instructions = client.instructions()) {
+    agent.add_system_context(*instructions);
+}
+auto server = client.server_info();
+std::println("{} {}", server.display_name().value_or("MCP server"),
+             server.version().value_or("?"));
+```
+
+`ServerInfoView` tem os mesmos métodos de `ClientInfoView`, incluindo
+`icons()`, `snapshot()` (`std::optional<mcp::ServerInfo>`), `raw()` e
+`copy_json()`, que preserva campos desconhecidos. Em 2026-07-28 a view usa o
+`serverInfo` do resultado da descoberta e fica vazia se o servidor o omitiu;
+resultados posteriores sem `serverInfo` não a alteram. O cliente rejeita
+`instructions`, `_meta` que não seja objeto ou campos conhecidos de
+`serverInfo` com tipo inválido, e mantém o JSON original, inclusive o `_meta`
+da aplicação, no retorno da conexão. Os dados são
+declarados pelo próprio servidor; use-os para exibição e diagnóstico, não
+para autorização.
 
 ### Progresso por requisição
 

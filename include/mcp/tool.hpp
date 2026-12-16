@@ -48,7 +48,6 @@ template <> struct tool_error_traits<ToolError> {
 };
 
 enum class ContentRole { user, assistant };
-enum class IconTheme { light, dark };
 
 struct ContentAnnotations {
     std::optional<std::vector<ContentRole>> audience{};
@@ -90,13 +89,6 @@ struct AudioContent {
     [[nodiscard]] std::size_t encoded_size() const noexcept {
         return data.size();
     }
-};
-
-struct Icon {
-    std::string src;
-    std::optional<std::string> mime_type{};
-    std::optional<std::vector<std::string>> sizes{};
-    std::optional<IconTheme> theme{};
 };
 
 struct ResourceLink {

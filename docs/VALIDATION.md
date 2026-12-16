@@ -1,5 +1,66 @@
 # Validação executada
 
+## Metadados de cliente e servidor, instruções e contrato de schemas
+
+Executado localmente em Linux x86-64 (Ryzen 9 5900X), sobre `b927ae5`, com
+dependências locais e `MCP_FETCH_DEPENDENCIES=OFF`. A baseline `b927ae5`
+passou 111/111 no preset `stdio` antes da alteração.
+
+| Configuração | Resultado |
+| --- | --- |
+| Preset `stdio`, GCC 14 Debug | 118/118, incluindo `protocol_schema_contract` e o smoke do exemplo mínimo |
+| Preset `http`, GCC 13.3 | 140/140 |
+| Clang 23.1.2 Release, módulos e bibliotecas compartilhadas | 119/119, incluindo `module_import` |
+| Clang 23.1.2, ASan e UBSan, HTTP | 140/140 |
+| Clang 23.1.2, TSan, HTTP | 140/140 |
+| `scripts/verify.py --offline --http --shared --python-sdk`, Clang 23.1.2 | 147/147, sete testes do SDK Python 2.3.0, `schema_contract.py`, instalação relocada, consumidores CMake e pkg-config. O SDK Python leu `instructions` e `serverInfo.title` dos exemplos tipados em `initialize` e `server/discover`, por stdio e HTTP |
+| Runner oficial 0.2.0-alpha.12, fixture GCC 14 Release | Quatro baselines, gates adicionais e nove cenários de Tasks confirmados; permanecem os dois avisos e os dois checks ignorados do baseline de 2026-07-28 e as extensões OAuth não pontuadas |
+| `tests/typescript_sdk.mjs` com o SDK TypeScript 1.32.2 | Interoperabilidade aprovada nos dois papéis |
+
+Os seis casos novos de [`protocol_metadata_tests.cpp`](../tests/protocol_metadata_tests.cpp)
+cobrem as duas revisões: instruções em Markdown literal, campos ausentes,
+string vazia, array vazio de ícones, ordem e repetição de modificadores,
+modificadores move-only e da aplicação, exceção em modificador, configuração
+inválida, imutabilidade após `seal()` e após o primeiro dispatch (inclusive
+com `while_serving`), ausência de instruções em chamadas e catálogos, cliente
+com e sem `serverInfo`, rejeição de tipos inválidos, nova tentativa de
+descoberta e fallback para `initialize`. Também cobrem o `clientInfo`
+completo anunciado pelo cliente e lido pelos handlers do servidor, inclusive
+no fallback e nos requests modernos seguintes, o `_meta` da aplicação em
+`initialize` e `server/discover`, a rejeição de chaves reservadas, o modo
+`discovery_only` e a rejeição de `_meta` que não seja objeto no `initialize`.
+Com a cópia do título removida de `client_implementation`, o caso
+`client_info_configuration` falhou. Sob ASan/UBSan e TSan, esses casos,
+os casos existentes de `clientInfo`, descoberta e fallback, o contrato e os
+smoke tests passaram dez repetições consecutivas.
+
+O [contrato independente](../tests/conformance/README.md#contrato-independente-das-mensagens)
+validou 32 mensagens capturadas com `jsonschema` 4.26.0 (Draft 2020-12),
+inclusive o cenário 2026-07-28 com `serverInfo` só na descoberta. Dos 95
+caminhos declarados nos cinco contratos, 91 foram observados e quatro não se
+aplicam (`_meta` e `progressToken` do `initialize`, `progressToken` e
+`logLevel` da descoberta); não há lacunas adiadas. A leitura fez 32
+verificações: as APIs tipadas expuseram cada campo modelado e o cliente
+rejeitou cada campo com tipo trocado.
+
+Para confirmar que o verificador detecta as lacunas, o mesmo fixture,
+adaptado sem a API nova, foi compilado contra `b927ae5`. O resultado falhou
+com 32 caminhos não classificados (`instructions` nas duas revisões e os
+campos opcionais de `serverInfo` em `InitializeResult`, `DiscoverResult` e
+`CallToolResult`) e 29 falhas de leitura, entre elas a aceitação de
+`instructions` e de campos de `serverInfo` com tipo inválido.
+
+```sh
+cmake --preset stdio && cmake --build --preset stdio --parallel 2
+ctest --preset stdio --no-tests=error
+MCP_REQUIRE_JSONSCHEMA=1 python3 tests/conformance/protocol_contract.py \
+  build/stdio/mcp_protocol_contract_fixture
+```
+
+As medições de custo estão em
+[PERFORMANCE](PERFORMANCE.md#server-metadata). MSVC, WinLibs e macOS não
+foram executados nesta rodada; a validação hospedada depende dos workflows.
+
 ## Aprovação externa, inicialização e schemas da alpha.4
 
 O MCP Native Lab executou o CTest em Linux x86-64 com dependências

@@ -5,11 +5,13 @@
 
 #include <mcp/server.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -224,6 +226,11 @@ inline const Json &empty_object() {
     return value;
 }
 
+inline bool optional_object_member(const Json &object, std::string_view key) {
+    const auto member = object.find(key);
+    return member == object.end() || member->is_object();
+}
+
 inline const std::string *read_string(const Json &object,
                                       std::string_view key) {
     const auto it = object.find(key);
@@ -305,9 +312,16 @@ inline Incoming read_envelope(const Json &wire) {
     return Notification{operation};
 }
 
+// Shared by clientInfo and serverInfo in both revisions. Strings borrow the
+// parsed message or the configured server metadata. icons is only used when
+// writing; readers validate it and leave typed access to the public views.
 struct Implementation {
     std::string_view name;
     std::string_view version;
+    std::optional<std::string_view> title{};
+    std::optional<std::string_view> description{};
+    std::optional<std::string_view> website_url{};
+    const std::vector<Icon> *icons = nullptr;
 };
 struct ClientCapabilities {
     // This view borrows the parsed message for the duration of dispatch.
@@ -331,22 +345,23 @@ struct InitializeRequest {
     Implementation client;
 };
 
-inline std::optional<Implementation> read_implementation(const Json &object) {
-    const auto *name = read_string(object, "name");
-    const auto *version = read_string(object, "version");
-    if ((name == nullptr) || (version == nullptr)) {
-        return std::nullopt;
+inline std::optional<IconTheme> read_icon_theme(const Json &theme) {
+    if (theme == "light") {
+        return IconTheme::light;
     }
-    return Implementation{.name = *name, .version = *version};
+    if (theme == "dark") {
+        return IconTheme::dark;
+    }
+    return std::nullopt;
 }
 
-inline bool valid_client_icon(const Json &icon) {
+inline bool valid_icon(const Json &icon) {
     if (!read_string(icon, "src") ||
         (icon.contains("mimeType") && !read_string(icon, "mimeType"))) {
         return false;
     }
     if (const auto theme = icon.find("theme");
-        theme != icon.end() && *theme != "light" && *theme != "dark") {
+        theme != icon.end() && !read_icon_theme(*theme)) {
         return false;
     }
     const auto sizes = icon.find("sizes");
@@ -356,28 +371,104 @@ inline bool valid_client_icon(const Json &icon) {
                 *sizes, [](const Json &size) { return size.is_string(); }));
 }
 
-inline std::optional<Implementation> read_client_info(const Json &object) {
-    const auto client = read_implementation(object);
-    if (!client) {
+inline bool valid_icons(const Json &icons) {
+    return icons.is_array() && std::ranges::all_of(icons, valid_icon);
+}
+
+// Owning conversion of an array accepted by valid_icons.
+inline std::vector<Icon> read_icons(const Json &icons) {
+    std::vector<Icon> result;
+    result.reserve(icons.size());
+    for (const auto &icon : icons) {
+        auto &item =
+            result.emplace_back(Icon{.src = icon.at("src").get<std::string>()});
+        if (const auto *mime = read_string(icon, "mimeType")) {
+            item.mime_type = *mime;
+        }
+        if (const auto sizes = icon.find("sizes"); sizes != icon.end()) {
+            item.sizes = sizes->get<std::vector<std::string>>();
+        }
+        if (const auto theme = icon.find("theme"); theme != icon.end()) {
+            item.theme = read_icon_theme(*theme);
+        }
+    }
+    return result;
+}
+
+inline Json write_icon(const Icon &icon) {
+    Json result{{"src", icon.src}};
+    if (icon.mime_type) {
+        result.emplace("mimeType", *icon.mime_type);
+    }
+    if (icon.sizes) {
+        result.emplace("sizes", *icon.sizes);
+    }
+    if (icon.theme) {
+        result.emplace("theme",
+                       *icon.theme == IconTheme::light ? "light" : "dark");
+    }
+    return result;
+}
+
+inline Json write_icons(std::span<const Icon> icons) {
+    auto result = Json::array();
+    for (const auto &icon : icons) {
+        result.push_back(write_icon(icon));
+    }
+    return result;
+}
+
+// Validates every field the revision defines. Unknown fields remain in the
+// original object for callers that expose raw JSON.
+inline std::optional<Implementation> read_implementation(const Json &object) {
+    if (!object.is_object()) {
         return std::nullopt;
     }
-    for (const auto key : {"title", "description", "websiteUrl"}) {
+    const auto *name = read_string(object, "name");
+    const auto *version = read_string(object, "version");
+    if ((name == nullptr) || (version == nullptr)) {
+        return std::nullopt;
+    }
+    for (const std::string_view key : {"title", "description", "websiteUrl"}) {
         if (const auto field = object.find(key);
             field != object.end() && !field->is_string()) {
             return std::nullopt;
         }
     }
     if (const auto icons = object.find("icons");
-        icons != object.end() &&
-        (!icons->is_array() ||
-         !std::ranges::all_of(*icons, valid_client_icon))) {
+        icons != object.end() && !valid_icons(*icons)) {
         return std::nullopt;
     }
-    return client;
+    const auto text =
+        [&](std::string_view key) -> std::optional<std::string_view> {
+        if (const auto *value = read_string(object, key)) {
+            return *value;
+        }
+        return std::nullopt;
+    };
+    return Implementation{.name = *name,
+                          .version = *version,
+                          .title = text("title"),
+                          .description = text("description"),
+                          .website_url = text("websiteUrl")};
 }
 
 inline Json write_implementation(const Implementation &implementation) {
-    return {{"name", implementation.name}, {"version", implementation.version}};
+    Json result{{"name", implementation.name},
+                {"version", implementation.version}};
+    if (implementation.title) {
+        result.emplace("title", *implementation.title);
+    }
+    if (implementation.description) {
+        result.emplace("description", *implementation.description);
+    }
+    if (implementation.website_url) {
+        result.emplace("websiteUrl", *implementation.website_url);
+    }
+    if (implementation.icons) {
+        result.emplace("icons", write_icons(*implementation.icons));
+    }
+    return result;
 }
 
 inline std::optional<InitializeRequest> read_initialize(const Json &params) {
@@ -389,7 +480,7 @@ inline std::optional<InitializeRequest> read_initialize(const Json &params) {
         !client->is_object()) {
         return std::nullopt;
     }
-    const auto implementation = read_client_info(*client);
+    const auto implementation = read_implementation(*client);
     if (!implementation) {
         return std::nullopt;
     }
@@ -1108,7 +1199,25 @@ struct InitializeResult {
     ProtocolVersion version;
     ServerCapabilities capabilities;
     Implementation server;
+    // Absent and empty are distinct. The reader borrows the parsed result.
+    std::optional<std::string_view> instructions{};
+    // Application _meta, written only. Null when absent.
+    const Json *meta = nullptr;
 };
+
+// Absent: nullopt inside the outer optional. Malformed: outer nullopt.
+inline std::optional<std::optional<std::string_view>>
+read_instructions(const Json &result) {
+    const auto field = result.find("instructions");
+    if (field == result.end()) {
+        return std::optional<std::string_view>{};
+    }
+    if (!field->is_string()) {
+        return std::nullopt;
+    }
+    return std::optional<std::string_view>{
+        field->get_ref<const std::string &>()};
+}
 
 inline std::optional<InitializeResult>
 read_initialize_result(const Json &wire) {
@@ -1123,7 +1232,9 @@ read_initialize_result(const Json &wire) {
         return std::nullopt;
     }
     const auto implementation = read_implementation(*server);
-    if (!implementation) {
+    const auto instructions = read_instructions(wire);
+    if (!implementation || !instructions ||
+        !optional_object_member(wire, "_meta")) {
         return std::nullopt;
     }
 
@@ -1155,6 +1266,7 @@ read_initialize_result(const Json &wire) {
     std::optional<InitializeResult> result(std::in_place);
     result->version = *version;
     result->server = *implementation;
+    result->instructions = *instructions;
     auto &offered = result->capabilities;
     offered.resources = resources != capabilities->end();
     offered.prompts = prompts != capabilities->end();
@@ -1202,14 +1314,102 @@ inline Json write_result(const InitializeResult &result) {
         }
         capabilities.emplace("tools", std::move(advertised));
     }
-    return {
+    Json wire{
         {"protocolVersion", protocol_version_name(result.version)},
         {"capabilities", std::move(capabilities)},
         {"serverInfo", write_implementation(result.server)},
     };
+    if (result.instructions) {
+        wire.emplace("instructions", *result.instructions);
+    }
+    if (result.meta != nullptr) {
+        wire.emplace("_meta", *result.meta);
+    }
+    return wire;
 }
 
-inline Json write_icon(const Icon &icon);
+// The common modern envelope (resultType, cache hints and _meta serverInfo)
+// is added by the shared success path of the server.
+struct DiscoverResult {
+    Json capabilities;
+    std::optional<std::string_view> instructions{};
+    // Application _meta; the server adds serverInfo to the same object.
+    const Json *meta = nullptr;
+};
+
+inline Json write_result(DiscoverResult result) {
+    Json wire{
+        {"supportedVersions", supported_versions()},
+        {"capabilities", std::move(result.capabilities)},
+    };
+    if (result.instructions) {
+        wire.emplace("instructions", *result.instructions);
+    }
+    if (result.meta != nullptr) {
+        wire.emplace("_meta", *result.meta);
+    }
+    return wire;
+}
+
+// Borrowed fields of a validated MCP 2026-07-28 discovery result.
+struct DiscoveredServer {
+    const Json *capabilities = nullptr;
+    std::optional<std::string_view> instructions{};
+    // Null when the optional serverInfo metadata was omitted.
+    const Json *server_info = nullptr;
+};
+
+// _meta is a ResultMetaObject. A present serverInfo must be an Implementation.
+inline std::optional<const Json *> read_result_server_info(const Json &result) {
+    const auto meta = result.find("_meta");
+    if (meta == result.end()) {
+        return static_cast<const Json *>(nullptr);
+    }
+    if (!meta->is_object()) {
+        return std::nullopt;
+    }
+    const auto info = meta->find(server_info_key);
+    if (info == meta->end()) {
+        return static_cast<const Json *>(nullptr);
+    }
+    if (!read_implementation(*info)) {
+        return std::nullopt;
+    }
+    return &*info;
+}
+
+inline std::optional<DiscoveredServer>
+read_discover_result(const Json &result) {
+    const auto type = result.find("resultType");
+    const auto versions = result.find("supportedVersions");
+    const auto caps = result.find("capabilities");
+    if (!result.is_object() || type == result.end() || *type != "complete" ||
+        versions == result.end() || !versions->is_array() ||
+        std::ranges::none_of(*versions,
+                             [](const Json &item) {
+                                 return item.is_string() &&
+                                        item.get_ref<const std::string &>() ==
+                                            protocol_version_name(
+                                                ProtocolVersion::v2026_07_28);
+                             }) ||
+        caps == result.end() || !caps->is_object()) {
+        return std::nullopt;
+    }
+    for (const std::string_view key :
+         {"tools", "resources", "prompts", "logging", "completions"}) {
+        if (!optional_object_member(*caps, key)) {
+            return std::nullopt;
+        }
+    }
+    const auto instructions = read_instructions(result);
+    const auto server_info = read_result_server_info(result);
+    if (!instructions || !server_info) {
+        return std::nullopt;
+    }
+    return DiscoveredServer{.capabilities = &*caps,
+                            .instructions = *instructions,
+                            .server_info = *server_info};
+}
 
 struct ToolDescriptor {
     std::string name;
@@ -1234,11 +1434,7 @@ inline Json write_tool(const ToolDescriptor &tool, ProtocolVersion version) {
         result.emplace("title", *tool.title);
     }
     if (!tool.icons.empty()) {
-        auto icons = Json::array();
-        for (const auto &icon : tool.icons) {
-            icons.push_back(write_icon(icon));
-        }
-        result.emplace("icons", std::move(icons));
+        result.emplace("icons", write_icons(tool.icons));
     }
     if (tool.metadata) {
         result.emplace("_meta", *tool.metadata);
@@ -1315,11 +1511,6 @@ struct ListedTool {
     // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members)
     const Json &descriptor;
 };
-
-inline bool optional_object_member(const Json &object, std::string_view key) {
-    const auto member = object.find(key);
-    return member == object.end() || member->is_object();
-}
 
 inline std::optional<ListedTool> read_listed_tool(const Json &descriptor) {
     const auto *name = read_string(descriptor, "name");
@@ -1568,21 +1759,6 @@ inline Json write_content(const AudioContent &content) {
         content.metadata);
 }
 
-inline Json write_icon(const Icon &icon) {
-    Json result{{"src", icon.src}};
-    if (icon.mime_type) {
-        result.emplace("mimeType", *icon.mime_type);
-    }
-    if (icon.sizes) {
-        result.emplace("sizes", *icon.sizes);
-    }
-    if (icon.theme) {
-        result.emplace("theme",
-                       *icon.theme == IconTheme::light ? "light" : "dark");
-    }
-    return result;
-}
-
 inline Json write_content(const ResourceLink &link) {
     Json result{
         {"type", "resource_link"},
@@ -1602,11 +1778,7 @@ inline Json write_content(const ResourceLink &link) {
         result.emplace("size", *link.size);
     }
     if (link.icons) {
-        auto icons = Json::array();
-        for (const auto &icon : *link.icons) {
-            icons.push_back(write_icon(icon));
-        }
-        result.emplace("icons", std::move(icons));
+        result.emplace("icons", write_icons(*link.icons));
     }
     return with_content_metadata(std::move(result), link.metadata);
 }

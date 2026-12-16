@@ -27,8 +27,10 @@ int main(int argc, char **argv) {
         }
     }
     try {
-        auto rpc =
-            std::make_shared<mcp::Server>("typed-http-prototype", "0.1.0");
+        auto rpc = std::make_shared<mcp::Server>(
+            "typed-http-prototype", "0.1.0",
+            mcp::server_args::Title{"Typed HTTP prototype"},
+            mcp::server_args::Instructions{demo::instructions});
         demo::register_tools(*rpc);
         httplib::Server http;
         http.set_read_timeout(5, 0);

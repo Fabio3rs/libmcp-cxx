@@ -1,26 +1,5 @@
 ---
-# Régua de análise estática do Lumi (AGENTS.md §7, "análise estática limpa").
-#
-# Ordem importa: `-*` primeiro zera, o resto liga. Na versão anterior o `-*`
-# vinha DEPOIS de `clang-diagnostic-*`, que portanto nunca ficava ligado —
-# corrigido aqui.
-#
-# Checks desligados e por quê:
-#   modernize-use-trailing-return-type ...... estilo; o projeto usa o clássico.
-#   readability-identifier-length ........... 30% dos achados na amostra de
-#       2026-08-04. Código de matemática e geometria usa `u`, `v`, `q`, `dx`
-#       legitimamente; renomear pioraria a leitura.
-#   readability-function-cognitive-complexity  se sobrepõe à Frente A do plano
-#       de estabilização, que cobra tamanho/responsabilidade por contrato
-#       revisável. Duas réguas para a mesma coisa, uma delas sem contexto.
-#   bugprone-easily-swappable-parameters ..... ruidoso em construtores de
-#       domínio (width/height, posU/posV) onde a ordem é a do vocabulário.
-#   readability-redundant-member-init ........ os defaults explícitos evitam
-#       -Wmissing-designated-field-initializers em aggregates parcialmente
-#       designados e documentam o estado nil/vazio do domínio.
-#   readability-convert-member-functions-to-static  Engines/resolvers são
-#       colaboradores injetáveis; tornar métodos static enfraquece esse
-#       contrato e força chamadas qualificadas por tipo em todos os clientes.
+# A lista começa com `-*` para habilitar apenas os checks selecionados abaixo.
 Checks:          '-*,clang-diagnostic-*,clang-analyzer-*,bugprone-*,cppcoreguidelines-*,modernize-*,performance-*,readability-*,-modernize-use-trailing-return-type,-readability-identifier-length,-readability-function-cognitive-complexity,-bugprone-easily-swappable-parameters,-readability-redundant-member-init,-readability-convert-member-functions-to-static,-cppcoreguidelines-avoid-do-while'
 WarningsAsErrors: ''
 HeaderFileExtensions:
@@ -34,9 +13,7 @@ ImplementationFileExtensions:
   - cc
   - cpp
   - cxx
-# Keep diagnostics inside first-party code. Main translation units are scoped
-# separately by run-clang-tidy.sh because header filters never suppress the
-# main file from a compilation database entry.
+# Os filtros se aplicam aos headers. O arquivo principal é sempre analisado.
 HeaderFilterRegex: '.*/(include|src|parsers_investigation|tests|wasmsrc)/.*'
 ExcludeHeaderFilterRegex: '.*/(vendor|build[^/]*|whitakers-words)/.*'
 FormatStyle:     none

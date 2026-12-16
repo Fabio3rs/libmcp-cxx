@@ -32,8 +32,17 @@ double reciprocal(int value) {
 }
 #endif
 
+// Raw string literals keep Markdown guidance free of escapes. Clients may add
+// it to the model context; the tools still enforce their own preconditions.
+inline constexpr std::string_view instructions = R"md(
+# Minimal
+
+- Call `reciprocal` only with a nonzero integer.
+)md";
+
 int main() {
-    mcp::Server server{"minimal", "1"};
+    mcp::Server server{"minimal", "1", mcp::server_args::Title{"Minimal"},
+                       mcp::server_args::Instructions{instructions}};
     server.tool("reciprocal", "Return the reciprocal of a nonzero integer",
                 mcp::args("value"), reciprocal);
     return mcp::run_stdio(server);

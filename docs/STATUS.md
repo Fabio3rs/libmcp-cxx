@@ -22,6 +22,18 @@ cópia JSON permitem reter dados após o retorno do handler.
 O SDK aceita elicitation por formulário nas duas revisões. A consulta de
 suporte a URL acompanha o fluxo de entrada de 2026-07-28.
 
+O servidor publica título, descrição, site, ícones e instruções configurados
+por `ServerMetadata`, nos dois transportes e nas duas revisões: `serverInfo`
+e `instructions` no `initialize` legado, `instructions` em `server/discover` e
+`serverInfo` em `_meta` de toda resposta moderna. O cliente expõe
+`server_info()` e `instructions()` após a conexão. O cliente anuncia título,
+descrição, site e ícones em `clientInfo` por `ClientMetadata` e
+`client_args`. O servidor aceita `_meta` da aplicação em `initialize` e
+`server/discover` e pode publicar `serverInfo` só na descoberta. O contrato
+de schemas não tem mais lacunas adiadas; restam quatro caminhos
+`not_applicable` em
+[`schema_gaps.json`](../tests/conformance/schema_gaps.json).
+
 O observer `Server::on_initialized` recebe a sessão legada pronta em stdio e
 HTTP. A revisão moderna mantém o contexto por requisição. Tools dinâmicas
 com ou sem Tasks aceitam `output_schema()` quando o contrato de saída ainda
@@ -130,6 +142,7 @@ Qt instalado cobre a entrega assíncrona no event loop.
 | G0.1–G0.2. Baseline, matriz por revisão e gates | [Workflow de conformidade](../.github/workflows/conformance.yml), [baseline por papel e revisão](../tests/conformance/README.md), [gates de sanitizers e Conan](../.github/workflows/ci.yml) e [execuções locais](VALIDATION.md). | Os relatórios oficiais mantêm dois avisos conhecidos e dois checks ignorados em 2026-07-28. |
 | G0.3–G0.4. Lifecycle e documentação | [Testes de Tasks](../tests/protocol_task_tests.cpp), [pool stdio e falha de escrita](../tests/protocol_tests.cpp), matriz acima e [contratos de integração](DESIGN.md). | O cancelamento de handlers em execução é cooperativo. |
 | G1.1–G1.7. Modificadores e argumentos | [Composição](../include/mcp/configuration.hpp), [API cliente](../include/mcp/client.hpp), [parâmetros dinâmicos](../include/mcp/arguments.hpp), [testes de módulo](../tests/module_tests.cpp) e [precedência e exemplos](../README.md). | A API de cache expõe hints ao consumidor, que controla retenção e reuso de resultados. |
+| Metadados do servidor e contrato de schemas | [Configuração](../include/mcp/server.hpp), [views](../include/mcp/protocol.hpp), [codecs](../src/protocol_messages.hpp), [testes](../tests/protocol_metadata_tests.cpp), [teste de módulo](../tests/module_tests.cpp) e [contrato independente](../tests/conformance/README.md#contrato-independente-das-mensagens). | O contrato cobre inicialização, descoberta, `Implementation` e `_meta` reservado; o restante do protocolo será incluído depois. |
 | G2.1–G2.4. Implantação, identidade e mTLS | [Políticas e testes HTTP](../tests/http_session_tests.cpp), [testes TLS](../tests/http_mtls_tests.cpp), [admissão por identidade em stdio e no dispatcher](../tests/protocol_tests.cpp) e [exports e Conan](PACKAGING.md). | O host autentica a origem nos transportes próprios e configura o listener ou proxy. |
 | G3.1–G3.4. OAuth cliente e resource server | [Opções e providers](../include/mcp/http_oauth.hpp), [testes de discovery, PKCE, registro e cache](../tests/http_session_tests.cpp) e [cenários de conformidade](../tests/conformance/README.md). | O host fornece o verificador JWT/JWKS ou de introspecção e o armazenamento das credenciais. |
 | G4.1–G4.2. Execução, deadlines e shutdown | [Testes de admissão, executor, cancelamento e fechamento](../tests/protocol_tests.cpp) e [multiplexação validada no Native Lab](VALIDATION.md). | Conexões HTTP independentes executam em paralelo. A multiplexação no mesmo par de pipes usa stdio por descritores. |

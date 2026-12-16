@@ -29,6 +29,8 @@ using ::mcp::CacheOperation;
 using ::mcp::CacheScope;
 using ::mcp::read_cache_hint;
 using ::mcp::Client;
+using ::mcp::ClientMetadata;
+using ::mcp::ClientMetadataModifier;
 using ::mcp::ClientCapabilitiesView;
 using ::mcp::ClientExecutor;
 using ::mcp::ClientInfo;
@@ -109,6 +111,11 @@ using ::mcp::rpc_error;
 using ::mcp::run_stdio;
 using ::mcp::SchemaCompatibility;
 using ::mcp::Server;
+using ::mcp::ServerInfo;
+using ::mcp::ServerInfoPublication;
+using ::mcp::ServerInfoView;
+using ::mcp::ServerMetadata;
+using ::mcp::ServerMetadataModifier;
 using ::mcp::Session;
 using ::mcp::SessionContext;
 using ::mcp::stdio_client_transport;
@@ -295,6 +302,23 @@ using ::mcp::stdio_args::MaxMessageBytes;
 using ::mcp::stdio_args::MaxParallelClientRequests;
 using ::mcp::stdio_args::MaxResponseBytes;
 } // namespace mcp::stdio_args
+
+export namespace mcp::server_args {
+using ::mcp::server_args::Description;
+using ::mcp::server_args::Icons;
+using ::mcp::server_args::Instructions;
+using ::mcp::server_args::Metadata;
+using ::mcp::server_args::PublishServerInfo;
+using ::mcp::server_args::Title;
+using ::mcp::server_args::WebsiteUrl;
+} // namespace mcp::server_args
+
+export namespace mcp::client_args {
+using ::mcp::client_args::Description;
+using ::mcp::client_args::Icons;
+using ::mcp::client_args::Title;
+using ::mcp::client_args::WebsiteUrl;
+} // namespace mcp::client_args
 
 export namespace mcp::subscription_args {
 using ::mcp::subscription_args::MaxActive;

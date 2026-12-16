@@ -1,0 +1,41 @@
+{
+  "description": "Justified exceptions for protocol_contract.py. States: unexercised (no fixture yet), unsupported (confirmed missing), passthrough (kept as raw JSON), not_applicable, deferred (consciously postponed). A gap that becomes observed fails the check.",
+  "gaps": [
+    {
+      "revision": "2025-11-25",
+      "direction": "client_to_server",
+      "type": "InitializeRequest",
+      "path": "/params/_meta",
+      "state": "not_applicable",
+      "reason": "The client sends no request metadata with initialize; _meta is optional.",
+      "reference": "https://github.com/modelcontextprotocol/modelcontextprotocol/blob/38c84e9f93ad191d9eb26d92b945d17bd0efcaf3/schema/2025-11-25/schema.ts (InitializeRequestParams)"
+    },
+    {
+      "revision": "2025-11-25",
+      "direction": "client_to_server",
+      "type": "InitializeRequest",
+      "path": "/params/_meta/progressToken",
+      "state": "not_applicable",
+      "reason": "initialize has no progress to report; the token is optional.",
+      "reference": "https://github.com/modelcontextprotocol/modelcontextprotocol/blob/38c84e9f93ad191d9eb26d92b945d17bd0efcaf3/schema/2025-11-25/schema.ts (RequestParams)"
+    },
+    {
+      "revision": "2026-07-28",
+      "direction": "client_to_server",
+      "type": "DiscoverRequest",
+      "path": "/params/_meta/io.modelcontextprotocol~1logLevel",
+      "state": "not_applicable",
+      "reason": "Discovery does not opt in to log notifications; absence means no notifications/message for the request.",
+      "reference": "https://github.com/modelcontextprotocol/modelcontextprotocol/blob/5f5440bb26a62e2cf3440b92da5a667efa03b267/schema/2026-07-28/schema.ts (RequestMetaObject)"
+    },
+    {
+      "revision": "2026-07-28",
+      "direction": "client_to_server",
+      "type": "DiscoverRequest",
+      "path": "/params/_meta/progressToken",
+      "state": "not_applicable",
+      "reason": "server/discover has no progress to report; the token is optional.",
+      "reference": "https://github.com/modelcontextprotocol/modelcontextprotocol/blob/5f5440bb26a62e2cf3440b92da5a667efa03b267/schema/2026-07-28/schema.ts (RequestMetaObject)"
+    }
+  ]
+}

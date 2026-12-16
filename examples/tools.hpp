@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace demo {
@@ -114,6 +115,15 @@ struct CountCalls {
   private:
     std::unique_ptr<Output> counter = std::make_unique<Output>(0);
 };
+
+// Guidance that MCP clients may add to the model context. The tools still
+// validate their own inputs.
+inline constexpr std::string_view instructions = R"md(
+# Typed tools
+
+- `sum` adds two 32-bit integers.
+- `search` returns matches for a nonempty query.
+)md";
 
 inline void register_tools(mcp::Server &server) {
     // Prototype 1: argument names are explicit; types/schema/decoder are

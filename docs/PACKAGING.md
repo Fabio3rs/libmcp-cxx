@@ -13,6 +13,29 @@ Essa escolha mantém a configuração atual de Conan, pkg-config e CMake. A ABI
 experimental mudou com as opções stdio e o contexto de requisição. Recompile
 os consumidores e os módulos junto com esta revisão.
 
+## Metadados do servidor e ABI
+
+`mcp::Client` ganhou membros privados para `server_info()`,
+`instructions()` e `ClientMetadata`; `mcp::ClientInfo` ganhou o campo
+opcional `icons` e `mcp::ServerMetadata` ganhou `meta` e
+`server_info_publication`. Os layouts mudaram:
+recompile o core, os transportes, os módulos e os consumidores juntos.
+`Icon` e `IconTheme` passaram de `<mcp/tool.hpp>` para `<mcp/protocol.hpp>`,
+que `tool.hpp` continua incluindo; o nome qualificado não mudou.
+`ServerMetadata`, `ServerMetadataModifier`, `ServerInfoPublication`,
+`server_args`, `ServerInfo` e `ServerInfoView` estão em `<mcp/server.hpp>` ou
+`<mcp/protocol.hpp>`; `ClientMetadata`, `ClientMetadataModifier` e
+`client_args` estão em `<mcp/client.hpp>`. Todos são exportados por
+`import mcp;`. A implementação compartilhada das views fica em
+`src/implementation_info.cpp`, parte de `mcp::core`; Conan, pkg-config e o
+módulo não mudaram de dependências.
+
+O cliente passou a rejeitar resultados de `initialize` cujo `serverInfo`
+tenha `title`, `description`, `websiteUrl` ou `icons` com tipo inválido, e
+resultados de `server/discover` com `instructions` inválido, `_meta` que não
+seja objeto ou `serverInfo` malformado, e resultados de `initialize` com
+`_meta` que não seja objeto. Antes esses campos eram ignorados.
+
 ## Migração de Session na alpha.3
 
 O layout de `mcp::Session` mudou. Recompile o core, os transportes,

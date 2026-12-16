@@ -183,7 +183,7 @@ async def open_session(connection):
                 assert initialized.protocol_version == "2025-11-25"
                 assert initialized.capabilities.tools is not None
                 await session.send_ping()
-            yield session
+            yield session, initialized
 
 
 async def check_stdio_progress(connection, modern):
@@ -235,6 +235,9 @@ async def modern_tools(connection):
         async with ClientSession(*streams, read_timeout_seconds=5) as session:
             discovery = await session.discover()
             assert "2026-07-28" in discovery.supported_versions
+            assert discovery.instructions.startswith("\n# Typed tools\n")
+            server_info = discovery.meta["io.modelcontextprotocol/serverInfo"]
+            assert server_info["title"].startswith("Typed ")
             listing = await session.list_tools()
             tool = next(item for item in listing.tools if item.name == "sum")
             assert tool.output_schema["type"] == "integer"
@@ -244,7 +247,9 @@ async def modern_tools(connection):
 
 
 async def run_matrix(connection):
-    async with open_session(connection) as session:
+    async with open_session(connection) as (session, initialized):
+        assert initialized.instructions.startswith("\n# Typed tools\n")
+        assert initialized.server_info.title.startswith("Typed ")
         await matrix(session)
 
 
@@ -316,7 +321,7 @@ def fuzz_compound_codecs(connect, hypothesis_settings, run_seed):
     if run_seed is not None:
         exercise = seed(run_seed)(exercise)
     with start_blocking_portal() as portal:
-        with portal.wrap_async_context_manager(open_session(connect())) as session:
+        with portal.wrap_async_context_manager(open_session(connect())) as (session, _):
             tool, = (tool for tool in portal.call(session.list_tools).tools
                      if tool.name == "echo_values")
             assert tool.name == "echo_values"
@@ -421,7 +426,7 @@ def main():
     if args.seed is not None:
         fuzz_tools = seed(args.seed)(fuzz_tools)
     with start_blocking_portal() as portal:
-        with portal.wrap_async_context_manager(open_session(connect())) as session:
+        with portal.wrap_async_context_manager(open_session(connect())) as (session, _):
             tools = {tool.name: tool for tool in portal.call(session.list_tools).tools}
             Draft202012Validator.check_schema(tools["sum"].input_schema)
             sum_schema = Draft202012Validator(tools["sum"].input_schema)

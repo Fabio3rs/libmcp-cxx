@@ -102,6 +102,82 @@ counters run separately in each worker. With 64 KiB padding the combined
 throughput was 1.58 million calls/s and per-call p50/p95/p99 were
 2.33/2.87/4.26 µs. Scheduling affects these local figures.
 
+## Server metadata
+
+Hypothesis: instructions only cost something in `initialize` and
+`server/discover`, while every optional `serverInfo` field is paid by every
+MCP 2026-07-28 response, because `_meta["io.modelcontextprotocol/serverInfo"]`
+is repeated on each result. The `--metadata` mode measures in-process
+dispatch of already parsed requests, with a fresh `Session` per operation:
+
+```sh
+cmake -S . -B build/perf -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DMCP_BUILD_BENCHMARKS=ON -DMCP_BUILD_TESTS=OFF -DMCP_ENABLE_HTTP=OFF
+cmake --build build/perf --target mcp_server_bench mcp_server_alloc_bench
+taskset -c 2-5 build/perf/mcp_server_bench --metadata 25 > build/perf/metadata.csv
+taskset -c 2-5 build/perf/mcp_server_alloc_bench --metadata 5 > build/perf/metadata-alloc.csv
+```
+
+Measured on the working tree over `b927ae5`, Ryzen 9 5900X, Linux x86-64
+6.14, Clang 23.1.2 with the GCC 13.3 libstdc++, Ninja Release (`-O3 -DNDEBUG`,
+static, HTTP off, nlohmann/json 3.12.0). The first scenario of a cold run was
+up to twice as slow; the reported runs followed a warm run. Time is the median of the p50 of three runs
+(25 samples of 500 operations after 100 warmups). `_serialized` rows also
+dump the response to text, as a transport would. Allocations count C++
+allocation requests per operation.
+
+| Scenario:operation | Response bytes | p50 µs | Allocations | Allocated bytes |
+| --- | ---: | ---: | ---: | ---: |
+| `none:initialize_legacy` | 160 | 2.03 | 62 | 2,704 |
+| `none:discover_modern` | 249 | 1.82 | 58 | 2,749 |
+| `none:tools_call_modern` | 217 | 2.42 | 65 | 3,910 |
+| `none:tools_call_modern_serialized` | 217 | 3.15 | 71 | 4,909 |
+| `instructions_1k:initialize_legacy` | 1,202 | 2.11 | 66 | 4,033 |
+| `instructions_1k:discover_modern` | 1,291 | 1.97 | 61 | 3,886 |
+| `instructions_1k:tools_call_modern_serialized` | 217 | 3.18 | 71 | 4,909 |
+| `instructions_16k:initialize_legacy` | 16,562 | 5.95 | 66 | 19,393 |
+| `instructions_16k:discover_modern` | 16,651 | 2.40 | 61 | 19,246 |
+| `instructions_16k:tools_call_modern_serialized` | 217 | 3.13 | 71 | 4,909 |
+| `server_info_url_icons:discover_modern` | 541 | 2.50 | 91 | 4,291 |
+| `server_info_url_icons:tools_call_modern` | 509 | 3.12 | 98 | 5,452 |
+| `server_info_url_icons:tools_call_modern_serialized` | 509 | 4.63 | 106 | 7,893 |
+| `server_info_data_uri_100k:discover_modern` | 102,737 | 3.76 | 69 | 105,676 |
+| `server_info_data_uri_100k:tools_call_modern` | 102,705 | 4.38 | 76 | 106,837 |
+| `server_info_data_uri_100k:tools_call_modern_serialized` | 102,705 | 274.96 | 91 | 425,176 |
+| `server_info_data_uri_100k_discovery_only:discover_modern` | 102,737 | 3.91 | 69 | 105,676 |
+| `server_info_data_uri_100k_discovery_only:tools_call_modern` | 136 | 2.14 | 55 | 3,203 |
+| `server_info_data_uri_100k_discovery_only:tools_call_modern_serialized` | 136 | 2.62 | 61 | 4,202 |
+
+Instructions did not change `tools/call`: same bytes, allocations and time
+as the scenario without metadata. Title, description, site and two icons by
+URL added 292 bytes and 33 allocations to every modern call, +47% serialized
+time for this trivial tool. A single 100 KiB data URI icon made every modern
+call carry about 100 KiB and serialize in about 275 µs, roughly 87 times the
+baseline. Prefer icon URLs. With
+`PublishServerInfo{ServerInfoPublication::discovery_only}`, allowed by the
+2026-07-28 SHOULD, the same icon stays in `server/discover` and each modern
+call drops to 136 bytes and 2.62 µs serialized, below the scenario without
+metadata, which still sends name and version. The `discovery_only` rows come
+from three later runs of the same build, where `none` serialized `tools/call`
+measured 3.04–3.10 µs.
+
+### Comparison with alpha.3
+
+The same program, a server without metadata dispatching and serializing
+each request, was compiled against `b927ae5` and against the working tree
+with `g++ -O3 -DNDEBUG` and linked to each Release `libmcp_core.a`. Medians
+of 40 samples of 2,000 operations, three alternating runs (µs):
+
+| Operation | b927ae5 | Working tree |
+| --- | --- | --- |
+| `initialize` 2025-11-25 | 2.46–2.52 | 2.52–2.60 |
+| `server/discover` 2026-07-28 | 2.73–2.85 | 2.64–2.74 |
+| `tools/call` 2026-07-28 | 3.27–3.36 | 3.10–3.18 |
+
+Modern responses copy the prebuilt `serverInfo` object instead of building
+it per response, which was slightly faster in this run. Legacy `initialize`
+stayed within about 3%, consistent with run-to-run variation.
+
 ## Consolidation baseline
 
 Compared `a8f21eb` and `d04a7a6` on an AMD Ryzen 9 5900X, Linux x86-64

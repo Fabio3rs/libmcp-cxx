@@ -11,6 +11,24 @@ cobrem os bytes de `schema/<revisão>/schema.ts` (definição normativa) e
 | [2025-11-25](https://github.com/modelcontextprotocol/modelcontextprotocol/tree/38c84e9f93ad191d9eb26d92b945d17bd0efcaf3/schema/2025-11-25) | `38c84e9f93ad191d9eb26d92b945d17bd0efcaf3` | `0845473b20273dae35df6651b831540be3d5866a42d0ad324e4a06caaa398a07` | `1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a` |
 | [2026-07-28](https://github.com/modelcontextprotocol/modelcontextprotocol/tree/5f5440bb26a62e2cf3440b92da5a667efa03b267/schema/2026-07-28) | `5f5440bb26a62e2cf3440b92da5a667efa03b267` | `742750af0bb8c716e7030c4977c992b55d1adc4407e9e66997db5846baedc2cd` | `ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203` |
 
+O verificador independente de contratos
+([`protocol_contract.py`](../tests/conformance/protocol_contract.py)) usa
+cópias desses dois `schema.json` em `tests/conformance/schemas/<revisão>/`.
+O [manifesto de cobertura](../tests/conformance/coverage_manifest.json)
+registra os mesmos commits e SHA-256 da tabela, e o script recusa um arquivo
+com hash diferente. Atualizar uma revisão exige trocar o arquivo, o pin e a
+análise de compatibilidade correspondente.
+
+Nas duas revisões, `Implementation` (`clientInfo` e `serverInfo`) tem `name`
+e `version` obrigatórios e `title`, `description`, `websiteUrl` e `icons`
+opcionais. `instructions` é um campo opcional de `InitializeResult`
+(2025-11-25) e de `DiscoverResult` (2026-07-28); o cliente decide se o usa.
+Em 2026-07-28, `ResultMetaObject` reserva
+`io.modelcontextprotocol/serverInfo`, que o servidor SHOULD incluir em toda
+resposta salvo configuração em contrário, e `RequestMetaObject` reserva
+`io.modelcontextprotocol/clientInfo`. Ambos são autodeclarados e não devem
+orientar decisões de segurança.
+
 O RC de julho corresponde a `9d700ed62dcf86cb77475c9b81930611a9182f46`.
 As regras de negociação, metadados e transporte usadas aqui pertencem à
 [especificação final](https://modelcontextprotocol.io/specification/2026-07-28)

@@ -299,59 +299,6 @@ CacheHint adjust_cache_hint(CacheHint hint, const AuthContext *auth,
 
 } // namespace
 
-std::optional<std::string_view>
-ClientInfoView::string_field(std::string_view key) const {
-    if (const auto *value =
-            info_ ? protocol::read_string(*info_, key) : nullptr) {
-        return *value;
-    }
-    return std::nullopt;
-}
-
-std::optional<std::string_view> ClientInfoView::name() const {
-    return string_field("name");
-}
-
-std::optional<std::string_view> ClientInfoView::version() const {
-    return string_field("version");
-}
-
-std::optional<std::string_view> ClientInfoView::title() const {
-    return string_field("title");
-}
-
-std::optional<std::string_view> ClientInfoView::description() const {
-    return string_field("description");
-}
-
-std::optional<std::string_view> ClientInfoView::website_url() const {
-    return string_field("websiteUrl");
-}
-
-std::optional<std::string_view> ClientInfoView::display_name() const {
-    if (auto text = title(); text && !text->empty()) {
-        return text;
-    }
-    auto text = name();
-    return text && !text->empty() ? text : std::nullopt;
-}
-
-std::optional<ClientInfo> ClientInfoView::snapshot() const {
-    const auto client_name = name();
-    const auto client_version = version();
-    if (!client_name || !client_version) {
-        return std::nullopt;
-    }
-    return ClientInfo{std::string{*client_name}, std::string{*client_version},
-                      std::optional<std::string>{title()},
-                      std::optional<std::string>{description()},
-                      std::optional<std::string>{website_url()}};
-}
-
-Json ClientInfoView::copy_json() const {
-    return info_ ? *info_ : Json(nullptr);
-}
-
 bool ClientCapabilitiesView::supports_sampling() const {
     return protocol::object_member(capabilities_, "sampling") != nullptr;
 }
@@ -760,6 +707,33 @@ struct Server::Impl {
         return !resources.empty() || !resource_templates.empty();
     }
     std::string name, version;
+    ServerMetadata metadata;
+    // Rebuilt by set_metadata and copied into each modern response.
+    Json server_info;
+    protocol::Implementation implementation() const {
+        const auto text = [](const std::optional<std::string> &value)
+            -> std::optional<std::string_view> {
+            if (value) {
+                return *value;
+            }
+            return std::nullopt;
+        };
+        return {.name = name,
+                .version = version,
+                .title = text(metadata.title),
+                .description = text(metadata.description),
+                .website_url = text(metadata.website_url),
+                .icons = metadata.icons ? &*metadata.icons : nullptr};
+    }
+    std::optional<std::string_view> instructions() const {
+        if (metadata.instructions) {
+            return *metadata.instructions;
+        }
+        return std::nullopt;
+    }
+    const Json *result_meta() const {
+        return metadata.meta ? &*metadata.meta : nullptr;
+    }
     std::shared_ptr<TaskStorage> tasks;
     const ToolRegistration registration;
     std::atomic<bool> serving = false;
@@ -1247,7 +1221,9 @@ struct Server::Impl {
     // Published under registry_mutex after the last possible insertion.
     mutable std::atomic<bool> sealed = false;
     Impl(std::string n, std::string v, ToolRegistration policy)
-        : name(std::move(n)), version(std::move(v)), registration(policy) {}
+        : name(std::move(n)), version(std::move(v)), registration(policy) {
+        server_info = protocol::write_implementation(implementation());
+    }
 };
 
 Server::Server(std::string name, std::string version)
@@ -1263,6 +1239,66 @@ Server::Server(std::string name, std::string version,
     }
 }
 Server::~Server() = default;
+
+ServerMetadata Server::metadata() const {
+    std::shared_lock lock(impl_->registry_mutex);
+    return impl_->metadata;
+}
+
+Server &Server::set_metadata(ServerMetadata metadata) {
+    if ((metadata.website_url && metadata.website_url->empty()) ||
+        (metadata.icons &&
+         std::ranges::any_of(*metadata.icons, [](const Icon &icon) {
+             return icon.src.empty();
+         }))) {
+        throw std::invalid_argument(
+            "Server websiteUrl and icon sources cannot be empty");
+    }
+    if (metadata.meta) {
+        if (!metadata.meta->is_object()) {
+            throw std::invalid_argument(
+                "Server result metadata must be an object");
+        }
+        for (const auto &[key, value] : metadata.meta->items()) {
+            if (protocol::reserved_meta_key(key)) {
+                throw std::invalid_argument(
+                    "Reserved MCP server result metadata key");
+            }
+        }
+    }
+    if (metadata.server_info_publication !=
+            ServerInfoPublication::every_result &&
+        metadata.server_info_publication !=
+            ServerInfoPublication::discovery_only) {
+        throw std::invalid_argument("Invalid serverInfo publication");
+    }
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Configure server metadata before serving");
+    }
+    // implementation() reads the stored metadata: swap it in, build the
+    // serverInfo object, and restore the previous value if that throws.
+    std::swap(impl_->metadata, metadata);
+    try {
+        impl_->server_info =
+            protocol::write_implementation(impl_->implementation());
+    } catch (...) {
+        std::swap(impl_->metadata, metadata);
+        throw;
+    }
+    lock.unlock();
+    return *this;
+}
+
+Server &Server::set_instructions(std::string_view text) {
+    std::string owned{text};
+    std::unique_lock lock(impl_->registry_mutex);
+    if (impl_->serving.load() || impl_->sealed.load()) {
+        throw std::logic_error("Configure server metadata before serving");
+    }
+    impl_->metadata.instructions = std::move(owned);
+    return *this;
+}
 Server::Server(Server &&) noexcept = default;
 Server &Server::operator=(Server &&) noexcept = default;
 
@@ -1673,11 +1709,7 @@ Server::add_interactive_prompt(PromptDescriptor descriptor,
     }
     info.emplace("arguments", std::move(arguments));
     if (!descriptor.icons.empty()) {
-        auto icons = Json::array();
-        for (const auto &icon : descriptor.icons) {
-            icons.push_back(protocol::write_icon(icon));
-        }
-        info.emplace("icons", std::move(icons));
+        info.emplace("icons", protocol::write_icons(descriptor.icons));
     }
     std::unique_lock lock(impl_->registry_mutex);
     if (impl_->serving.load() || impl_->sealed.load()) {
@@ -2128,7 +2160,7 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
         }
         if (const auto info = meta->find(protocol::client_info_key);
             info != meta->end()) {
-            if (!protocol::read_client_info(*info)) {
+            if (!protocol::read_implementation(*info)) {
                 return fail(detail::protocol::error_code::invalid_params,
                             "Invalid clientInfo");
             }
@@ -2165,11 +2197,14 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
             }
             result.get_ref<Json::object_t &>().insert_or_assign("resultType",
                                                                 type);
-            auto &meta_object = *result.emplace("_meta", Json::object()).first;
-            meta_object.get_ref<Json::object_t &>().insert_or_assign(
-                std::string(protocol::server_info_key),
-                protocol::write_implementation(
-                    {.name = impl_->name, .version = impl_->version}));
+            if (impl_->metadata.server_info_publication ==
+                    ServerInfoPublication::every_result ||
+                method == protocol::Method::discover) {
+                auto &meta_object =
+                    *result.emplace("_meta", Json::object()).first;
+                meta_object.get_ref<Json::object_t &>().insert_or_assign(
+                    std::string(protocol::server_info_key), impl_->server_info);
+            }
         }
         return protocol::write_success(id, std::move(result));
     };
@@ -2203,10 +2238,11 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
                                            {"subscribe", true}};
             }
         }
-        return success({
-            {"supportedVersions", protocol::supported_versions()},
-            {"capabilities", std::move(advertised)},
-        });
+        return success(protocol::write_result(protocol::DiscoverResult{
+            .capabilities = std::move(advertised),
+            .instructions = impl_->instructions(),
+            .meta = impl_->result_meta(),
+        }));
     }
     if (method == protocol::Method::listen) {
         if (!modern || !session.can_listen || !impl_->subscriptions_options ||
@@ -2324,7 +2360,9 @@ std::optional<Json> Server::dispatch_message(Session &session, const Json &reque
                 .logging = impl_->logging,
                 .resource_subscriptions = static_cast<bool>(session.legacy_subscriptions),
             },
-            .server = {.name = impl_->name, .version = impl_->version},
+            .server = impl_->implementation(),
+            .instructions = impl_->instructions(),
+            .meta = impl_->result_meta(),
         });
         if (!impl_->extensions.empty()) {
             result["capabilities"]["extensions"] = impl_->extensions;

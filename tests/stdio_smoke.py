@@ -30,6 +30,8 @@ def main():
         ]
         responses = exchange(handshake + calls)
         assert len(responses) == 4
+        assert responses[0]["result"]["serverInfo"]["title"] == "Minimal"
+        assert "`reciprocal`" in responses[0]["result"]["instructions"]
         tool, = responses[1]["result"]["tools"]
         assert tool["name"] == "reciprocal"
         assert tool["outputSchema"]["properties"]["value"]["type"] == "number"

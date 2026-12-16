@@ -78,7 +78,7 @@ function(mcp_configure_library target component)
   add_library(mcp::${component} ALIAS ${target})
 endfunction()
 
-set(_mcp_core_sources src/server.cpp src/schema_compatibility.cpp src/tasks.cpp src/client.cpp src/deadline_scheduler.cpp src/content.cpp src/apps.cpp src/apps_client.cpp)
+set(_mcp_core_sources src/server.cpp src/implementation_info.cpp src/schema_compatibility.cpp src/tasks.cpp src/client.cpp src/deadline_scheduler.cpp src/content.cpp src/apps.cpp src/apps_client.cpp)
 add_library(mcp_core ${_mcp_library_type} ${_mcp_core_sources})
 mcp_configure_library(mcp_core core)
 target_link_libraries(mcp_core PUBLIC
@@ -143,6 +143,12 @@ if(MCP_BUILD_CONFORMANCE_FIXTURE)
   add_executable(mcp_conformance_fixture tests/conformance/fixture.cpp)
   find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
   target_link_libraries(mcp_conformance_fixture PRIVATE mcp::http OpenSSL::Crypto)
+endif()
+
+# Captures client and server messages for tests/conformance/protocol_contract.py.
+if(MCP_BUILD_TESTS OR MCP_BUILD_CONFORMANCE_FIXTURE)
+  add_executable(mcp_protocol_contract_fixture tests/conformance/protocol_fixture.cpp)
+  target_link_libraries(mcp_protocol_contract_fixture PRIVATE mcp::core)
 endif()
 
 if(MCP_BUILD_EXAMPLES)
@@ -270,12 +276,22 @@ if(MCP_BUILD_TESTS)
   endif()
   add_executable(mcp_protocol_tests
     tests/protocol_tests.cpp
+    tests/protocol_metadata_tests.cpp
     tests/protocol_mrtr_tests.cpp
     tests/protocol_task_tests.cpp)
   target_link_libraries(mcp_protocol_tests PRIVATE mcp::stdio)
   add_test(NAME protocol COMMAND mcp_protocol_tests)
   set_tests_properties(protocol PROPERTIES TIMEOUT 120)
   mcp_add_test_cases(protocol mcp_protocol_tests)
+  # Independent Draft 2020-12 check of captured messages against the pinned
+  # MCP schemas. Skips (77) without jsonschema unless MCP_REQUIRE_JSONSCHEMA=1.
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME protocol_schema_contract COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/conformance/protocol_contract.py"
+      $<TARGET_FILE:mcp_protocol_contract_fixture>)
+    set_tests_properties(protocol_schema_contract PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+  endif()
   foreach(group IN ITEMS client_deadlines stdio_write_failure resource_templates
       cache_hints catalog_pagination registry_publication input_continuations tasks runtime_observers)
     add_test(NAME ${group} COMMAND mcp_protocol_tests ${group})
