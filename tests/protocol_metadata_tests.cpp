@@ -145,7 +145,7 @@ void test_server_instructions() {
                     mcp::arguments(), [] { return std::string{"1.0.0"}; });
     mcp::Session session;
     const auto legacy = legacy_initialize(server, session);
-    check(legacy.at("instructions") == cad_instructions,
+    check(legacy.at("instructions") == Json(cad_instructions),
           "legacy initialize publishes literal Markdown instructions");
     check(legacy.at("serverInfo") ==
               Json{{"name", "example-cad"},
@@ -155,7 +155,7 @@ void test_server_instructions() {
           "legacy serverInfo carries configured presentation fields only");
 
     const auto discovered = modern(server, "server/discover");
-    check(discovered.at("instructions") == cad_instructions &&
+    check(discovered.at("instructions") == Json(cad_instructions) &&
               discovered.at("_meta").at("io.modelcontextprotocol/serverInfo") ==
                   legacy.at("serverInfo"),
           "modern discovery publishes instructions and the same serverInfo");
@@ -384,7 +384,7 @@ void test_client_server_metadata() {
                   snapshot->title == "Example CAD" && snapshot->icons &&
                   snapshot->icons->front().src == "data:image/png;base64,AA==",
               "client exposes instructions and serverInfo in both revisions");
-        check(raw.at("instructions") == cad_instructions,
+        check(raw.at("instructions") == Json(cad_instructions),
               "connection still returns the raw result");
         const auto *text = client.instructions()->data();
         (void)client.list_tools();
